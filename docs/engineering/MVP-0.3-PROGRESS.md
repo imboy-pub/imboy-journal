@@ -221,3 +221,14 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - Added `imboy_journal:overview/0` to expose state-machine capacity counters and configured limits for operational monitoring.
 - Both legacy and WAL state machines expose partition watermarks; WAL overview includes pending event count, logical payload bytes, retained metadata, partition count, and required consumer IDs.
 - The PostgreSQL projector is not implemented yet; these APIs establish the minimal discovery/monitoring contract it needs.
+## 24. WAL checkpoint Snapshot 等待条件与测试隔离 / WAL checkpoint snapshot wait conditions and test isolation
+
+- Fixed the snapshot integration test to wait for the required snapshot index rather than accepting any pre-existing snapshot. The post-checkpoint assertion now waits for a snapshot at or beyond the checkpoint command index before checking segment reclamation.
+- Isolated Journal integration tests with unique Ra System/Cluster names and restored application environment after each test. The three-member test now starts/stops the local Journal supervisor directly instead of relying on shared application-controller state.
+- Backend integration contract now explicitly defines two-level checkpoints: PG business projection + PG cursor commit atomically in one PostgreSQL transaction first; Journal retention checkpoint is advanced only after that PG commit. Never advance Journal retention before PG commit.
+- Journal API documentation now states WAL page reads currently use a Ra `process_command` to execute the log-read effect, so page reads add Ra log traffic; consumers must use bounded pages and avoid tight polling.
+- CI: [run 47280638213](https://github.com/imboy-pub/imboy-journal/actions/runs/47280638213), commit `a91b000a59d37f5199c3363bbc8dbf28d0e2c460`.
+- OTP 28: compile PASS; EUnit 23 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 23 tests / 0 failures; xref PASS.
+
+**仍未达到 MVP 0.3 / MVP 0.3 remains incomplete:** PostgreSQL Projector executable implementation, PG transaction/cursor integration, Backend durable C2C vertical slice, authorization lease, disk physical-watermark backpressure, multi-node WAL snapshot install/recovery, leader change during WAL payload read, and 30-minute outage/catch-up drill remain outstanding.
