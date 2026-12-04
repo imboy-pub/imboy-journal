@@ -8,6 +8,7 @@
     query_partition_metadata/4,
     query_checkpoint/3,
     query_live_indexes/1,
+    query_partitions/1,
     live_indexes/1,
     overview/1
 ]).
@@ -293,6 +294,10 @@ live_indexes(State) ->
      || Entries <- maps:values(maps:get(partition_index, State)),
         {_Seq, {_EventId, RaIndex}} <- maps:to_list(Entries)
     ])).
+
+-spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
+query_partitions(State) ->
+    lists:sort(maps:to_list(maps:get(partition_seq, State))).
 
 -spec overview(map()) -> map().
 overview(State) ->
