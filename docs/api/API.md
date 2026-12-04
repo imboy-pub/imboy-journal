@@ -30,7 +30,8 @@
 | `data_dir` | 路径 / Path | Journal 数据根目录；支持相对路径和绝对路径 |
 | `max_events` | 条 / Events | 当前状态机事件总数硬上限，不是保留天数 |
 | `max_payload_bytes` | Byte | 单条事件 payload 的最大二进制字节数；1,048,576 Byte = 1 MiB |
-| `default_timeout` | 毫秒 / ms | 预期默认 Ra 操作等待时间；当前公共 API 尚未读取此配置，调用方仍须显式传入 Timeout |
+| `default_timeout` | 毫秒 / ms | 默认 Ra 操作等待时间；`append/1`、`get_event/1`、`read_partition/2` 使用该值，显式超时重载可覆盖；启动时校验正整数 |
+| `max_read_page_size` | 条 / Events | 单次分页查询最大返回事件数；默认 1000，超过上限返回 `page_size_exceeded` |
 
 **`data_dir` 路径解析 / Path resolution**
 
