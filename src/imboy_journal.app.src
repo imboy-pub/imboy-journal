@@ -26,7 +26,8 @@
       {max_payload_bytes, 1048576},
 
       %% 预期的默认 Ra 操作等待超时，单位：毫秒（ms）。
-      %% 注意：当前公共 API 要求调用方显式传入 Timeout，本配置尚未接入默认值逻辑。
+      %% append/1、get_event/1 和 read_partition/2 使用此默认值；
+      %% 显式传入 Timeout 的 API 可覆盖此配置。
       {default_timeout, 5000}
   ]},
   {modules, []}
