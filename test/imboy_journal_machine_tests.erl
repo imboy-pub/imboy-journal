@@ -53,6 +53,19 @@ partition_page_is_bounded_and_ordered_test() ->
     ?assertEqual([<<"e1">>, <<"e2">>], [maps:get(event_id, E) || E <- FirstPage]),
     ?assertEqual([<<"e3">>], [maps:get(event_id, E) || E <- SecondPage]).
 
+partition_page_size_is_capped_test() ->
+    S0 = imboy_journal_machine:init(#{name => test, max_read_page_size => 2}),
+    ?assertEqual(
+        {error, page_size_exceeded},
+        imboy_journal_machine:query_partition_page(<<"c1">>, 1, 3, S0)
+    ).
+
+client_cannot_set_server_partition_sequence_test() ->
+    S0 = imboy_journal_machine:init(#{name => test}),
+    E = (event(<<"e1">>, <<"k1">>, <<"c1">>))#{partition_seq => 999},
+    {S0, {error, reserved_field}} =
+        imboy_journal_machine:apply(#{}, {append, E}, S0).
+
 capacity_is_bounded_test() ->
     S0 = imboy_journal_machine:init(#{name => test, max_events => 1}),
     {S1, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
