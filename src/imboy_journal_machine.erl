@@ -113,10 +113,11 @@ validate_event(Event, State) ->
                 is_integer(SchemaVersion) andalso SchemaVersion > 0 andalso
                 is_binary(EventType) andalso byte_size(EventType) > 0 andalso
                 is_binary(Payload),
+            MaxPayloadBytes = maps:get(max_payload_bytes, State),
             case Valid of
                 false ->
                     {error, invalid_event};
-                true when byte_size(Payload) > maps:get(max_payload_bytes, State) ->
+                true when byte_size(Payload) > MaxPayloadBytes ->
                     {error, payload_too_large};
                 true ->
                     ok
