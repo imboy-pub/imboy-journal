@@ -1,10 +1,13 @@
 -module(imboy_journal).
 
 -export([
+    append/1,
     append/2,
     append/3,
+    get_event/1,
     get_event/2,
     get_event/3,
+    read_partition/2,
     read_partition/3,
     read_partition/4,
     health/0,
@@ -14,6 +17,7 @@
 
 -type server_id() :: {atom(), node()}.
 -type event() :: map().
+-type timeout_ms() :: pos_integer() | infinity.
 
 -spec server_id() -> {ok, server_id()} | {error, term()}.
 server_id() ->
@@ -22,11 +26,15 @@ server_id() ->
         exit:_ -> {error, not_started}
     end.
 
--spec append(event(), timeout()) -> term().
+-spec append(event()) -> term().
+append(Event) ->
+    append(Event, default_timeout()).
+
+-spec append(event(), timeout_ms()) -> term().
 append(Event, Timeout) ->
     with_server(fun(ServerId) -> append(ServerId, Event, Timeout) end).
 
--spec append(server_id(), event(), timeout()) -> term().
+-spec append(server_id(), event(), timeout_ms()) -> term().
 append(ServerId, Event, Timeout) ->
     case validate(Event) of
         ok ->
@@ -35,19 +43,27 @@ append(ServerId, Event, Timeout) ->
             Error
     end.
 
--spec get_event(binary(), timeout()) -> term().
+-spec get_event(binary()) -> term().
+get_event(EventId) ->
+    get_event(EventId, default_timeout()).
+
+-spec get_event(binary(), timeout_ms()) -> term().
 get_event(EventId, Timeout) ->
     with_server(fun(ServerId) -> get_event(ServerId, EventId, Timeout) end).
 
--spec get_event(server_id(), binary(), timeout()) -> term().
+-spec get_event(server_id(), binary(), timeout_ms()) -> term().
 get_event(ServerId, EventId, Timeout) ->
     ra:leader_query(ServerId, {imboy_journal_machine, query_event, [EventId]}, Timeout).
 
--spec read_partition(binary(), pos_integer(), timeout()) -> term().
+-spec read_partition(binary(), pos_integer()) -> term().
+read_partition(Partition, FromSeq) ->
+    read_partition(Partition, FromSeq, default_timeout()).
+
+-spec read_partition(binary(), pos_integer(), timeout_ms()) -> term().
 read_partition(Partition, FromSeq, Timeout) ->
     with_server(fun(ServerId) -> read_partition(ServerId, Partition, FromSeq, Timeout) end).
 
--spec read_partition(server_id(), binary(), pos_integer(), timeout()) -> term().
+-spec read_partition(server_id(), binary(), pos_integer(), timeout_ms()) -> term().
 read_partition(ServerId, Partition, FromSeq, Timeout) ->
     ra:leader_query(
         ServerId,
@@ -62,6 +78,10 @@ health() ->
 -spec health(server_id()) -> term().
 health(ServerId) ->
     ra:members(ServerId).
+
+-spec default_timeout() -> timeout_ms().
+default_timeout() ->
+    application:get_env(imboy_journal, default_timeout, 5000).
 
 with_server(Fun) ->
     case server_id() of
