@@ -14,6 +14,8 @@
     checkpoint/3,
     checkpoint/4,
     checkpoint_position/2,
+    list_partitions/0,
+    overview/0,
     storage_engine/0,
     health/0,
     health/1,
@@ -148,6 +150,30 @@ checkpoint_position(ConsumerId, Partition) ->
                 end
             )
     end.
+
+-spec list_partitions() -> term().
+list_partitions() ->
+    with_server(
+        fun(ServerId) ->
+            Machine = case storage_engine() of
+                legacy -> imboy_journal_machine;
+                wal -> imboy_journal_wal_machine
+            end,
+            ra:leader_query(ServerId, {Machine, query_partitions, []}, default_timeout())
+        end
+    ).
+
+-spec overview() -> term().
+overview() ->
+    with_server(
+        fun(ServerId) ->
+            Machine = case storage_engine() of
+                legacy -> imboy_journal_machine;
+                wal -> imboy_journal_wal_machine
+            end,
+            ra:leader_query(ServerId, {Machine, overview, []}, default_timeout())
+        end
+    ).
 
 -spec storage_engine() -> legacy | wal.
 storage_engine() ->
