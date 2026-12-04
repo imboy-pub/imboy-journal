@@ -1,0 +1,103 @@
+-module(imboy_journal_cluster_quorum_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+three_member_cluster_commits_with_one_follower_down_test_() ->
+    {timeout, 120, fun three_member_cluster_commits_with_one_follower_down/0}.
+
+three_member_cluster_commits_with_one_follower_down() ->
+    ok = ensure_distribution(),
+    Suffix = integer_to_list(erlang:unique_integer([positive])),
+    SystemName = list_to_atom("journal_quorum_system_" ++ Suffix),
+    ClusterName = list_to_atom("journal_quorum_cluster_" ++ Suffix),
+    BaseDir = filename:join("/tmp", "imboy-journal-quorum-" ++ Suffix),
+    LocalNode = node(),
+    Peer1Name = list_to_atom("journal_peer_a_" ++ Suffix),
+    Peer2Name = list_to_atom("journal_peer_b_" ++ Suffix),
+    {ok, Peer1, Node1} = start_peer(Peer1Name),
+    {ok, Peer2, Node2} = start_peer(Peer2Name),
+    Members = [{ClusterName, LocalNode}, {ClusterName, Node1}, {ClusterName, Node2}],
+    try
+        ok = ensure_ra_system_local(SystemName, filename:join(BaseDir, "local")),
+        ok = ensure_ra_system_remote(Node1, SystemName, filename:join(BaseDir, "peer-a")),
+        ok = ensure_ra_system_remote(Node2, SystemName, filename:join(BaseDir, "peer-b")),
+        Machine = {module, imboy_journal_machine,
+                   #{name => ClusterName, max_events => 1000,
+                     max_payload_bytes => 4096, max_read_page_size => 100}},
+        {ok, Started, []} = ra:start_cluster(SystemName, ClusterName, Machine, Members),
+        ?assertEqual(3, length(Started)),
+        LocalServer = {ClusterName, LocalNode},
+        Event1 = event(<<"quorum-event-1">>, <<"quorum-key-1">>),
+        {ok, {ok, committed, <<"quorum-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
+            ra:process_command(LocalServer, {append, Event1}, 15000),
+        {ok, _RaMembers, Leader} = ra:members(LocalServer),
+        FollowerPeer =
+            case Leader of
+                {ClusterName, Node1} -> Peer2;
+                _ -> Peer1
+            end,
+        ok = peer:stop(FollowerPeer),
+        timer:sleep(1000),
+        Event2 = event(<<"quorum-event-2">>, <<"quorum-key-2">>),
+        {ok, {ok, committed, <<"quorum-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
+            ra:process_command(LocalServer, {append, Event2}, 15000)
+    after
+        _ = catch ra_system:stop(SystemName),
+        _ = catch peer:stop(Peer1),
+        _ = catch peer:stop(Peer2),
+        _ = file:del_dir_r(BaseDir)
+    end.
+
+ensure_distribution() ->
+    case node() of
+        nonode@nohost ->
+            case net_kernel:start([imboy_journal_quorum_test, shortnames]) of
+                {ok, _Pid} -> ok;
+                {error, {already_started, _Pid}} -> ok;
+                {error, Reason} -> {error, {distribution_start_failed, Reason}}
+            end;
+        _ ->
+            ok
+    end.
+
+start_peer(Name) ->
+    Paths = code:get_path(),
+    PathArgs = lists:append([["-pa", Path] || Path <- Paths]),
+    Args = ["-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
+    peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
+
+ensure_ra_system_local(SystemName, DataDir) ->
+    ok = filelib:ensure_dir(filename:join(DataDir, ".keep")),
+    Config = ra_system_config(SystemName, DataDir),
+    case ra_system:start(Config) of
+        {ok, _Pid} -> ok;
+        {error, {already_started, _Pid}} -> ok;
+        {error, Reason} -> error({local_ra_system_start_failed, Reason})
+    end.
+
+ensure_ra_system_remote(Node, SystemName, DataDir) ->
+    ok = rpc:call(Node, filelib, ensure_dir, [filename:join(DataDir, ".keep")]),
+    Config = ra_system_config(SystemName, DataDir),
+    case rpc:call(Node, ra_system, start, [Config], 10000) of
+        {ok, _Pid} -> ok;
+        {error, {already_started, _Pid}} -> ok;
+        Other -> error({remote_ra_system_start_failed, Node, Other})
+    end.
+
+ra_system_config(SystemName, DataDir) ->
+    #{
+        name => SystemName,
+        names => ra_system:derive_names(SystemName),
+        data_dir => filename:absname(DataDir),
+        wal_data_dir => filename:join(filename:absname(DataDir), "wal"),
+        wal_sync_method => datasync
+    }.
+
+event(EventId, IdempotencyKey) ->
+    #{
+        event_id => EventId,
+        idempotency_key => IdempotencyKey,
+        partition_key => <<"conversation-1">>,
+        schema_version => 1,
+        event_type => <<"message.created">>,
+        payload => <<"ciphertext">>
+    }.
