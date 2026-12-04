@@ -176,7 +176,7 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 _ ->
                     case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
-                        {ok, Started, NotStarted} when length(Started) >= 2 ->
+                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
                             {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                         {ok, Started, NotStarted} ->
                             {error, {cluster_quorum_not_started, Started, NotStarted}};
