@@ -606,3 +606,11 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Backend integration contract now documents that `imboy.consumer_id` must equal an entry in Journal `imboy_journal.required_consumers`.
 - This prevents a default deployment mismatch that would reject Projector startup or break the intended WAL retention registration. CI has not yet run for the latest changes.
 - This is a configuration consistency fix only. Production Projector callback/atomic checkpoint, Journal ownership epoch, Delivery Consumer, Offline Reader, Authorization Lease, and 30-minute PG outage test remain incomplete.
+## 67. First concrete C2C PostgreSQL projector callback / 首个具体 C2C PostgreSQL 投影回调
+
+- Backend adds `msg_journal_c2c_projector_callback:project_batch/3` and migration `00000298_msg_journal_projector_checkpoint`.
+- The callback uses one PostgreSQL transaction per batch: lock/create PG checkpoint, decode Schema v1 events, load active cutover mapping, map Journal partition sequence into legacy conv_seq, verify existing staging/formal/archive identities for idempotent replay, insert new rows into existing `msg_store_staging`, and update PG checkpoint atomically.
+- The generic Projector advances the Journal checkpoint only after callback success. Replayed pages after a crash are verified against PG checkpoint and existing message identity.
+- Backend commits: migration up `df8862485bd044556d4364a5d233a3dd55f9e673`, down `9f22acf5293f9d82195f336ef5d346c004831d64`, callback `c7494459503386e52043ee0976ac69767d2a078b`, contract `22d09b8677dca6d5149ea474cf168891d2006d35`.
+- This is the first concrete callback implementation, but it has not been compiled or run against PostgreSQL CI. It remains opt-in; no production supervisor wiring or C2C acceptance cutover is enabled.
+- Required validation remains: migration fresh-install/rollback safety, duplicate replay, conflicting message identity, transaction rollback, crash after PG commit before Journal checkpoint, and existing msg_store_worker processing of projected staging.
