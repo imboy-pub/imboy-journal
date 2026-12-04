@@ -40,7 +40,7 @@ partition_read_is_ordered_test() ->
     {S1, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
     {S2, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e2">>, <<"k2">>, <<"c2">>)}, S1),
     {S3, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e3">>, <<"k3">>, <<"c1">>)}, S2),
-    Read = imboy_journal_machine:query_partition(S3, <<"c1">>, 1),
+    Read = imboy_journal_machine:query_partition(<<"c1">>, 1, S3),
     ?assertEqual([<<"e1">>, <<"e3">>], [maps:get(event_id, E) || E <- Read]).
 
 capacity_is_bounded_test() ->
