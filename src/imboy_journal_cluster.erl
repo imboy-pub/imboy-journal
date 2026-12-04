@@ -139,8 +139,10 @@ start_cluster_node() ->
     MaxPayloadBytes = application:get_env(imboy_journal, max_payload_bytes, 1048576),
     DefaultTimeout = application:get_env(imboy_journal, default_timeout, 5000),
     MaxReadPageSize = application:get_env(imboy_journal, max_read_page_size, 1000),
+    BootstrapTimeout = application:get_env(imboy_journal, cluster_bootstrap_timeout, 60000),
     case valid_cluster_config(SystemName, ClusterName, DataDir0, Members, SeedNode,
-                              MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize) of
+                              MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize,
+                              BootstrapTimeout) of
         ok ->
             DataDir = filename:absname(DataDir0),
             RaDataDir = filename:join(DataDir, "ra"),
@@ -150,7 +152,7 @@ start_cluster_node() ->
                     case ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir)) of
                         ok ->
                             start_cluster_member(SystemName, ClusterName, Machine,
-                                                 DataDir, Members, SeedNode);
+                                                 DataDir, Members, SeedNode, BootstrapTimeout);
                         {error, _} = Error ->
                             Error
                     end;
@@ -161,7 +163,8 @@ start_cluster_node() ->
             Error
     end.
 
-start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNode) ->
+start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNode,
+                     BootstrapTimeout) ->
     ServerId = {ClusterName, node()},
     ServerIds = [{ClusterName, SeedNode} |
                  [{ClusterName, N} || N <- lists:delete(SeedNode, Members)]],
@@ -175,14 +178,47 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                 {ok, _ExistingMembers, _Leader} ->
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 _ ->
-                    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
-                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
-                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                        {ok, Started, NotStarted} ->
-                            {error, {cluster_quorum_not_started, Started, NotStarted}};
-                        {error, Reason} ->
-                            {error, {ra_cluster_start_failed, Reason}}
+                    case wait_for_member_systems(SystemName, Members, BootstrapTimeout) of
+                        ok ->
+                            case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
+                                {ok, Started, _NotStarted} when length(Started) >= 2 ->
+                                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                                {ok, Started, NotStarted} ->
+                                    {error, {cluster_quorum_not_started, Started, NotStarted}};
+                                {error, Reason} ->
+                                    {error, {ra_cluster_start_failed, Reason}}
+                            end;
+                        {error, _} = Error ->
+                            Error
                     end
+            end
+    end.
+
+wait_for_member_systems(SystemName, Members, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_member_systems_until(SystemName, Members, Deadline).
+
+wait_for_member_systems_until(SystemName, Members, Deadline) ->
+    Ready = lists:all(
+        fun(MemberNode) ->
+            case rpc:call(MemberNode, ra_system, fetch, [SystemName], 500) of
+                System when is_map(System) -> true;
+                _ -> false
+            end
+        end,
+        Members
+    ),
+    case Ready of
+        true ->
+            ok;
+        false ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true ->
+                    timer:sleep(erlang:min(500, Remaining)),
+                    wait_for_member_systems_until(SystemName, Members, Deadline);
+                false ->
+                    {error, {cluster_members_not_ready, Members}}
             end
     end.
 
@@ -215,14 +251,16 @@ valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes,
     end.
 
 valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
-                     MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize) ->
+                     MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize,
+                     BootstrapTimeout) ->
     BaseValid =
         is_atom(SystemName) andalso is_atom(ClusterName) andalso
         is_list(DataDir) andalso DataDir =/= [] andalso
         is_integer(MaxEvents) andalso MaxEvents > 0 andalso
         is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
         is_integer(DefaultTimeout) andalso DefaultTimeout > 0 andalso
-        is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0,
+        is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0 andalso
+        is_integer(BootstrapTimeout) andalso BootstrapTimeout > 0,
     MembersValid =
         is_list(Members) andalso length(Members) =:= 3 andalso
         lists:all(fun is_atom/1, Members) andalso
