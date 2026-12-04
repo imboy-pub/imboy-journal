@@ -34,9 +34,9 @@
       %% Ra 实际数据目录为 <data_dir>/ra，WAL 目录为 <data_dir>/ra/wal。
       {data_dir, "data/imboy_journal"},
 
-      %% 当前状态机可保留的事件总数上限，单位：条 Journal Event。
-      %% 这是当前原型的硬容量上限，不是按时间计算的保留策略；
-      %% 达到上限后新事件 append 会被拒绝。
+      %% 事件数量上限，单位：条 Journal Event。
+      %% legacy 模式：状态机累计事件总数上限；wal 模式：尚未被所有必要消费者 checkpoint 的待处理事件上限。
+      %% 这是硬容量上限，不是按时间计算的保留策略；达到上限后新事件 append 会被拒绝。
       {max_events, 100000},
 
       %% 单条事件 payload 的最大长度，单位：Byte（字节）。
