@@ -104,11 +104,9 @@ read_partition_page(Partition, FromSeq, Limit, Timeout) ->
                         Timeout
                     );
                 wal ->
-                    ra:process_command(
-                        ServerId,
-                        {read_partition_page, Partition, FromSeq, Limit},
-                        Timeout
-                    )
+                    wal_read_command(ServerId, fun(Ref) ->
+                        {read_partition_page, Partition, FromSeq, Limit, self(), Ref}
+                    end, Timeout)
             end
         end
     ).
@@ -180,6 +178,21 @@ storage_engine() ->
     try imboy_journal_cluster:storage_engine()
     catch
         exit:_ -> application:get_env(imboy_journal, storage_engine, legacy)
+    end.
+
+wal_read_command(ServerId, CommandFun, Timeout) ->
+    Ref = make_ref(),
+    Command = CommandFun(Ref),
+    case ra:process_command(ServerId, Command, Timeout) of
+        {ok, {ok, read_accepted}, _Leader} ->
+            receive
+                {imboy_journal_wal_reply, Ref, Result} ->
+                    {ok, Result, ServerId}
+            after Timeout ->
+                {timeout, ServerId}
+            end;
+        Other ->
+            Other
     end.
 
 max_read_page_size() ->
