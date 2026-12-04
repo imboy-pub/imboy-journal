@@ -51,11 +51,7 @@ wal_payload_read_and_checkpoint_recovery() ->
 
         %% The replicated state machine stores metadata only; payloads are fetched from Ra log.
         {ok, {ok, [Event1, Event2]}, _} =
-            ra:process_command(
-                ServerId,
-                {read_partition_page, <<"conversation-1">>, 1, 10},
-                5000
-            ),
+            read_partition_page(ServerId, <<"conversation-1">>, 1, 10, 5000),
         {ok, {_Meta1, [Metadata1, Metadata2]}, _} =
             ra:leader_query(
                 ServerId,
@@ -81,11 +77,7 @@ wal_payload_read_and_checkpoint_recovery() ->
             ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
         ?assertEqual(LiveIndexes, LiveAfterSnapshot),
         {ok, {ok, [Event1, Event2]}, _} =
-            ra:process_command(
-                ServerId,
-                {read_partition_page, <<"conversation-1">>, 1, 10},
-                5000
-            ),
+            read_partition_page(ServerId, <<"conversation-1">>, 1, 10, 5000),
 
         %% A required consumer checkpoint releases payload metadata only after its own durable progress.
         {ok, {ok, checkpointed, 2}, _} =
@@ -137,6 +129,23 @@ wal_payload_read_and_checkpoint_recovery() ->
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)
+    end.
+
+read_partition_page(ServerId, Partition, FromSeq, Limit, Timeout) ->
+    Ref = make_ref(),
+    Command = {read_partition_page, Partition, FromSeq, Limit, self(), Ref},
+    case ra:process_command(ServerId, Command, Timeout) of
+        {ok, {ok, read_accepted}, _Leader} ->
+            receive
+                {imboy_journal_wal_reply, Ref, {ok, Events}} ->
+                    {ok, {ok, Events}, ServerId};
+                {imboy_journal_wal_reply, Ref, Error} ->
+                    {ok, Error, ServerId}
+            after Timeout ->
+                {timeout, ServerId}
+            end;
+        Other ->
+            Other
     end.
 
 wait_for_snapshot(ServerId, MinimumIndex, Timeout) ->
