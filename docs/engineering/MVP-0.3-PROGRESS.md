@@ -241,3 +241,14 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 **English:** The partition sequence index has been changed from a plain Map to `gb_trees`. Page lookup uses ordered-tree access; checkpoint reclamation repeatedly takes the smallest sequence and visits only the reclaimable prefix instead of scanning the entire partition index on every checkpoint. This reduces work for high-backlog consumers and still requires OTP 28/29 CI plus multi-member WAL integration validation.
 
 A remaining capacity issue is now explicit: WAL checkpoint reclaims payload metadata and partition indexes, but `event_ids` and `idempotency` tombstones are retained forever to preserve duplicate responses for historical retries. These maps still grow without bound with lifetime event count. ADR-0004 records the need to define the producer retry horizon and implement bounded tombstone retention; until then, Journal state-machine metadata is not fully bounded.
+## 20. WAL log-effect reply protocol correction / WAL log-effect 响应协议修正
+
+**中文：** CI 47283389142 显示 WAL 读取路径在 Ra Leader 内触发 `case_clause, none`。根因是原型把 `Meta.from` 当作可直接用于 deferred reply 的句柄，但该路径下该值可能为 `none`。已改为显式携带调用进程 PID 和 request reference：Ra `log` effect 读取 WAL 后通过 `{send_msg, Pid, {imboy_journal_wal_reply, Ref, Result}}` 返回结果；公共 API 先等待 Ra 命令提交确认，再按 reference 等待读取结果。此方式允许超时后用新的只读请求重试，不把不存在的 Ra reply handle 交给 Leader。
+
+**English:** CI 47283389142 showed `case_clause, none` on the WAL read path inside the Ra leader. The prototype incorrectly treated `Meta.from` as a usable deferred-reply handle, although it may be `none` on this path. The code now carries the caller PID and request reference explicitly: after reading the WAL, the Ra `log` effect sends `{imboy_journal_wal_reply, Ref, Result}` to that PID. The public API first waits for the Ra command commit acknowledgement, then waits for the correlated read result. A timed-out read can be retried as a new read-only request without passing a missing Ra reply handle to the leader.
+
+**另一个测试修复 / Additional test fix:** WAL cluster test now accepts `{error, {already_loaded, imboy_journal}}` when the EUnit process has already loaded the application.
+
+- Fix commits: `b9803eb`, `17b924e`, `b5672a3`, plus the already-loaded test fix `aa94d9e`.
+- New CI: [run 47285250971](https://github.com/imboy-pub/imboy-journal/actions/runs/47285250971), pending at the time this note was written.
+- No claim of WAL correctness or 30-minute PostgreSQL autonomy until this CI and the full WAL cluster recovery tests pass.
