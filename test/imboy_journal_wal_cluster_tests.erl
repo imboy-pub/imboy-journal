@@ -118,7 +118,10 @@ start_peer(Name) ->
     peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
 
 start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
-    ok = rpc:call(Node, application, load, [imboy_journal]),
+    case rpc:call(Node, application, load, [imboy_journal]) of
+        ok -> ok;
+        {error, {already_loaded, imboy_journal}} -> ok
+    end,
     ok = set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir),
     case rpc:call(Node, application, ensure_all_started, [imboy_journal], 30000) of
         {ok, _Apps} -> ok;
