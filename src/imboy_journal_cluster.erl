@@ -210,15 +210,15 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                     %% First boot: the seed owns initial cluster formation.
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 {error, name_not_registered} ->
-                    %% The BEAM node itself was restarted, so its in-memory Ra
-                    %% server registry is gone. Recreate the local server using
-                    %% the persisted Ra data directory and the known membership.
-                    case ra:start_server(SystemName, ClusterName, ServerId, Machine, ServerIds) of
-                        ok ->
-                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                        {error, Reason} ->
-                            {error, {ra_member_recreate_failed, ServerId, Reason}}
-                    end;
+                    %% A fresh Ra system has no local server registration yet.
+                    %% Do not independently create this member with start_server/5:
+                    %% that generates a per-node UID and conflicts with the
+                    %% seed's start_cluster/4, which must assign one coherent
+                    %% initial membership/UID set to all members.
+                    %% The seed owns first cluster formation. For a returning
+                    %% member, the seed's Ra cluster recovery path must restart
+                    %% the persisted member using its recorded identity.
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 {error, Reason} ->
                     {error, {ra_member_restart_failed, ServerId, Reason}}
             end;
