@@ -10,6 +10,7 @@
     read_partition/2,
     read_partition/3,
     read_partition/4,
+    read_partition_page/4,
     health/0,
     health/1,
     server_id/0
@@ -69,6 +70,18 @@ read_partition(ServerId, Partition, FromSeq, Timeout) ->
         ServerId,
         {imboy_journal_machine, query_partition, [Partition, FromSeq]},
         Timeout
+    ).
+
+-spec read_partition_page(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+read_partition_page(Partition, FromSeq, Limit, Timeout) ->
+    with_server(
+        fun(ServerId) ->
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_machine, query_partition_page, [Partition, FromSeq, Limit]},
+                Timeout
+            )
+        end
     ).
 
 -spec health() -> term().
