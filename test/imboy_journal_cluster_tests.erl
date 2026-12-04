@@ -41,7 +41,7 @@ single_node_cluster_persists_across_system_restart() ->
         ?assertEqual(Event#{partition_seq => 1}, Stored),
         stop_supervisor(Sup2)
     after
-        _ = catch ra_system:stop(SystemName),
+        _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)
     end.
 
