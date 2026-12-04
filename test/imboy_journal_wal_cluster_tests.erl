@@ -41,10 +41,10 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
-        ok = trigger_compaction_all(ClusterName, Members),
-        ok = wait_for_all_member_snapshots(ClusterName, Members, 2, 20000),
+        %% No retention cursor may advance before the required consumer checkpoint.
         {ok, {ok, checkpointed, 2}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 2, 15000),
+        %% Checkpoint emits the release-cursor effect; compaction is requested only afterwards.
         ok = trigger_compaction_all(ClusterName, Members),
         ok = wait_for_all_member_snapshots(ClusterName, Members, 4, 20000),
         {ok, {_Meta, []}, _} =
