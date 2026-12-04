@@ -229,13 +229,18 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                 _ ->
                     case wait_for_member_systems(SystemName, Members, BootstrapTimeout) of
                         ok ->
-                            case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
-                                {ok, Started, _NotStarted} when length(Started) >= 2 ->
-                                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                                {ok, Started, NotStarted} ->
-                                    {error, {cluster_quorum_not_started, Started, NotStarted}};
-                                {error, Reason} ->
-                                    {error, {ra_cluster_start_failed, Reason}}
+                            case ensure_cluster_mesh(Members, BootstrapTimeout) of
+                                ok ->
+                                    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
+                                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
+                                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                                        {ok, Started, NotStarted} ->
+                                            {error, {cluster_quorum_not_started, Started, NotStarted}};
+                                        {error, Reason} ->
+                                            {error, {ra_cluster_start_failed, Reason}}
+                                    end;
+                                {error, _} = Error ->
+                                    Error
                             end;
                         {error, _} = Error ->
                             Error
@@ -268,6 +273,45 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
                     wait_for_member_systems_until(SystemName, Members, Deadline);
                 false ->
                     {error, {cluster_members_not_ready, Members}}
+            end
+    end.
+
+ensure_cluster_mesh(Members, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    ensure_cluster_mesh_until(Members, Deadline).
+
+ensure_cluster_mesh_until(Members, Deadline) ->
+    Connected = lists:all(
+        fun(NodeA) ->
+            lists:all(
+                fun(NodeB) ->
+                    NodeA =:= NodeB orelse
+                    case rpc:call(NodeA, net_kernel, connect_node, [NodeB], 1000) of
+                        true -> true;
+                        false -> false;
+                        _ -> false
+                    end
+                end,
+                Members
+            )
+        end,
+        Members
+    ),
+    case Connected of
+        true ->
+            lists:foreach(
+                fun(Node) -> _ = rpc:call(Node, global, sync, [], 2000) end,
+                Members
+            ),
+            ok;
+        false ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true ->
+                    timer:sleep(erlang:min(250, Remaining)),
+                    ensure_cluster_mesh_until(Members, Deadline);
+                false ->
+                    {error, {cluster_distribution_mesh_incomplete, Members}}
             end
     end.
 
