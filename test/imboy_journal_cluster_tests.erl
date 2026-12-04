@@ -39,7 +39,7 @@ single_node_cluster_persists_across_system_restart() ->
         ?assertEqual({ok, ServerId}, imboy_journal:server_id()),
         {ok, {_Meta, {ok, Stored}}, _Leader2} =
             imboy_journal:get_event(<<"event-1">>, 5000),
-        ?assertEqual(Event#{partition_seq => 1}, Stored),
+        ?assertEqual(Event#{partition_seq => 1, journal_seq => 1}, Stored),
         {ok, {_PageMeta, [PageEvent]}, _PageLeader} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
         ?assertEqual(<<"event-1">>, maps:get(event_id, PageEvent)),

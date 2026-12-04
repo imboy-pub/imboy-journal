@@ -6,29 +6,17 @@
 
 ## 项目状态 / Project status
 
-**中文：** 本仓库处于 MVP 开发阶段。生产共识引擎确定为 RabbitMQ Ra。目标能力包括：
+**中文：** 当前已实现基于 RabbitMQ Ra 3.3.0 的 Journal 库，完整 MVP 0.3 尚未验收。实现包括单成员/三成员生命周期、提交确认与冲突检测、有界分片和消费页读取、必要消费者 checkpoint、Snapshot、消费者约束下的显式回收及可选磁盘水位准入。正文保存在 Ra WAL/segment 中，复制状态机仅保留必要元数据。
 
-- 单节点和三成员部署模式。
-- 可靠追加及明确的提交确认。
-- 幂等事件接收。
-- 分片内顺序。
-- 消费者 offset 与回放。
-- Snapshot 和重启恢复。
-- 有界存储与背压。
+2026-12-04 云电脑上的当前代码候选通过 OTP 28.0 EUnit **34/34** 和 xref。真实 Ra 测试覆盖 Leader/Follower VM 退出、失去多数派后拒绝成功、全部三 VM 重启后在 seed 缺席时恢复、Snapshot/回收后的读取，以及缺失身份时在启动 Ra 前拒绝恢复。测试数据位于 `/tmp` 的 tmpfs；这些结果不证明主机断电后的物理磁盘持久性，也不证明三个独立故障域。当前候选的 OTP 29 CI 和 PostgreSQL 停机 30 分钟端到端演练仍为 **NOT_RUN**。
 
-PostgreSQL 投影和 IMBoy 全量 WebSocket 事件迁移属于后续集成里程碑；本仓库初始化不代表这些能力已经完成。
+Backend 正在集成普通 C2C `text/e2ee` 创建与送达事件、权限租约和 PostgreSQL 原子投影。该接入范围不代表全部 WebSocket 业务迁移已经完成。实测范围、待完成门禁和证据见 [实施进度](./docs/engineering/MVP-0.3-PROGRESS.md) 与 [验收矩阵](./docs/testing/MVP-0.3-acceptance-matrix.md)。
 
-**English:** This repository is in MVP development. RabbitMQ Ra is the selected production consensus engine. Target capabilities include:
+**English:** The Journal library is implemented on RabbitMQ Ra 3.3.0; the complete MVP 0.3 acceptance is still pending. It includes single-member/three-member lifecycle, commit acknowledgement and conflict detection, bounded partition and consumer reads, required-consumer checkpoints, snapshots, explicit consumer-gated reclamation, and optional disk-watermark admission. Payloads remain in Ra WAL/segment files; the replicated machine retains only necessary metadata.
 
-- Single-node and three-member deployment modes.
-- Durable append with explicit commit acknowledgement.
-- Idempotent event acceptance.
-- Ordering within a partition.
-- Consumer offsets and replay.
-- Snapshots and restart recovery.
-- Bounded storage and backpressure.
+The current code candidate passed OTP 28.0 EUnit **34/34** and xref on the cloud computer on 2026-12-04. Real Ra tests cover leader/follower VM exits, no successful acceptance after quorum loss, recovery after all three VMs restart with the seed absent, reads after snapshots/reclamation, and missing-identity refusal before Ra starts. Test data resides on `/tmp` tmpfs; these results do not prove physical-disk durability across host power loss or three independent failure domains. OTP 29 CI for this candidate and the 30-minute PostgreSQL outage end-to-end drill remain **NOT_RUN**.
 
-PostgreSQL projection and migration of all IMBoy WebSocket business events are later integration milestones; repository initialization does not mean those capabilities are already implemented.
+Backend integration is in progress for ordinary C2C `text/e2ee` creation and delivery events, authorization leases, and atomic PostgreSQL projection. This scope does not imply migration of all WebSocket business events. See [implementation progress](./docs/engineering/MVP-0.3-PROGRESS.md) and the [acceptance matrix](./docs/testing/MVP-0.3-acceptance-matrix.md) for measured scope, outstanding gates, and evidence.
 
 ## 设计约束 / Design constraints
 
@@ -56,7 +44,8 @@ Journal 不实现通用 SQL、任意业务查询、关系连接、报表、用�
 
 PostgreSQL 继续作为关系型业务数据和查询投影存储。Backend 决定业务规则，Journal 保存已接受事件，Projector 将事件幂等地投影到 PostgreSQL。
 
-所有 WebSocket **业务事件**通过统一 Journal 入口，但按明确策略区分：
+目标架构要求所有 WebSocket **业务事件**通过统一 Journal 入口；当前 Backend 接入范围见上文。事件按明确策略区分：
+
 - **durable：** 消息创建/编辑/撤回、反应、必要回执及改变业务状态的会话/群组事件；必须满足 Ra 可靠提交合同后才能确认。
 - **ephemeral/coalescible：** typing、在线状态变化和临时信令可合并或设置 TTL，但必须明确标记为非持久化语义，不得冒充 durable ACK。
 - **protocol control：** ping/pong 等传输控制帧不进入 Journal。
@@ -71,7 +60,8 @@ The Journal does not implement general SQL, arbitrary business queries, relation
 
 PostgreSQL remains the relational business-data and query-projection store. Backend owns business rules, the Journal records accepted events, and Projectors idempotently materialize events into PostgreSQL.
 
-All WebSocket **business events** pass through the unified Journal ingress, but are classified by explicit policy:
+The target architecture requires all WebSocket **business events** to pass through unified Journal ingress; the current Backend integration scope is described above. Events are classified by explicit policy:
+
 - **durable:** message creation/edit/recall, reactions, required receipts, and conversation/group events that change business state; acknowledgement requires the Ra durability contract.
 - **ephemeral/coalescible:** typing, presence changes, and transient signaling may be coalesced or TTL-bound, but must have explicit non-durable semantics and must never be represented as a durable ACK.
 - **protocol control:** transport control frames such as ping/pong do not enter the Journal.
@@ -80,9 +70,19 @@ Durability classes are selected by a server-side allowlist/schema policy; client
 
 ## 开发 / Development
 
-**中文：** 开发命令、测试矩阵、接口说明和运维流程将在对应功能实现时同步补充。不得将尚未执行的测试描述为通过。
+**中文：** 使用 Erlang/OTP 28+ 和 Rebar3，按顺序执行以下命令。公共接口、精确配置默认值、超时和回收语义见 [API](./docs/api/API.md)，存储决策见 [ADR-0004](./docs/architecture/ADR-0004-ra-wal-payload-storage.md)。普通依赖解析使用 `rebar.config` 和 `rebar.lock`；云电脑此次使用经 Hex SHA256 校验的官方源码 checkout，具体限制见验收矩阵。
 
-**English:** Build commands, test matrices, API references, and operational procedures will be added alongside their implementation. Tests that have not been run must never be reported as passing.
+```sh
+rebar3 compile
+rebar3 eunit
+rebar3 xref
+```
+
+三成员首次创建必须显式启用 `cluster_allow_bootstrap`，正常恢复保持关闭；每成员使用独立持久化目录。旧原型磁盘格式明确拒绝，不自动迁移或重置。磁盘水位默认关闭，启用时必须指定目录预算和可用空间余量；它不能代替文件系统配额。启用日志回收前，调用方必须证明所有必要消费者、客户端重试和离线补拉均不再依赖被回收正文。
+
+**English:** Use Erlang/OTP 28+ and Rebar3, then run the commands above in sequence. See the [API reference](./docs/api/API.md) for public interfaces, exact configuration defaults, timeout behavior, and reclamation semantics, and [ADR-0004](./docs/architecture/ADR-0004-ra-wal-payload-storage.md) for the storage decision. Normal dependency resolution uses `rebar.config` and `rebar.lock`; this cloud run used official source checkouts verified against Hex SHA256 values, with limitations recorded in the acceptance matrix.
+
+Initial three-member creation explicitly requires `cluster_allow_bootstrap`; keep it disabled for normal recovery. Each member needs its own persistent directory. Old prototype disk formats are explicitly refused, without automatic migration or reset. Disk-watermark admission defaults off and requires explicit directory and free-space budgets when enabled; it does not replace a filesystem quota. Before enabling reclamation, callers must establish that all required consumers, client retries, and offline backfill no longer depend on reclaimed payloads.
 
 ## 许可证 / License
 

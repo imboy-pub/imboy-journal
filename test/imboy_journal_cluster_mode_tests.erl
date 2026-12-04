@@ -20,9 +20,14 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
                                   filename:join(BaseDir, "peer-a")),
         ok = start_remote_journal(Node2, SystemName, ClusterName, Members, node(),
                                   filename:join(BaseDir, "peer-b")),
+        ?assertEqual(false, rpc:call(Node1, imboy_journal_cluster, admission_ready, [ClusterName])),
+        ?assertEqual(false, rpc:call(Node2, imboy_journal_cluster, admission_ready, [ClusterName])),
+        ?assertEqual({error, member_not_ready}, rpc:call(Node1, imboy_journal, server_id, [])),
         ok = configure_local_journal(SystemName, ClusterName, Members, node(),
                                      filename:join(BaseDir, "local")),
         {ok, _StartedApps} = application:ensure_all_started(imboy_journal),
+        ?assert(lists:all(fun(N) -> rpc:call(N, imboy_journal_cluster, admission_ready,
+                                          [ClusterName]) =:= true end, Members)),
         {ok, ServerId} = imboy_journal:server_id(),
         Event1 = event(<<"app-cluster-event-1">>, <<"app-cluster-key-1">>),
         {ok, {ok, committed, <<"app-cluster-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
@@ -35,10 +40,14 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
                 {ClusterName, Node2} -> {Peer2, Node2};
                 {ClusterName, _LocalNode} ->
                     ok = ra:transfer_leadership(ServerId, {ClusterName, Node1}, 15000),
+                    ok = wait_for_leader(ServerId, {ClusterName, Node1}, 15000),
                     {Peer1, Node1}
             end,
+        {ok, _, {ClusterName, LeaderNode}} = imboy_journal:health(),
+        verify_remote_leader_disk_guard(ServerId, LeaderNode),
         ok = peer:stop(LeaderPeer),
-        {ok, _MembersAfterElection, NewLeader} = wait_for_new_leader(ServerId, LeaderNode, 15000),
+        {ok, _MembersAfterElection, NewLeader} =
+            wait_for_new_leader(ServerId, {ClusterName, LeaderNode}, 15000),
         ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
         Event2 = event(<<"app-cluster-event-2">>, <<"app-cluster-key-2">>),
         {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
@@ -48,13 +57,45 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         timer:sleep(1000),
         Event3 = event(<<"app-cluster-event-3">>, <<"app-cluster-key-3">>),
         NoQuorumResult = imboy_journal:append(Event3, 2000),
-        ?assertNotMatch({ok, {ok, committed, _, _, _}, _}, NoQuorumResult),
+        ?assertMatch({timeout, _}, NoQuorumResult),
         ?assertEqual({ok, ServerId}, imboy_journal:server_id())
     after
         _ = try application:stop(imboy_journal) catch _:_ -> ok end,
+        _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir)
+    end.
+
+verify_remote_leader_disk_guard(ServerId, LeaderNode) ->
+    %% The controller retains the disabled default; the remote member decides.
+    ?assertEqual(false, application:get_env(imboy_journal, disk_guard_enabled, false)),
+    ok = rpc:call(LeaderNode, application, set_env, [imboy_journal, disk_guard_enabled, true]),
+    RejectedEvent = event(<<"must-not-enter-log">>, <<"disk-full-key">>),
+    ?assertEqual({error, disk_guard_unavailable}, imboy_journal:append(ServerId, RejectedEvent, 5000)),
+    Env = [{disk_max_bytes, 1}, {disk_min_free_bytes, 0}, {disk_probe_timeout_ms, 3000},
+           {disk_snapshot_max_age_ms, 5000}],
+    lists:foreach(fun({Key, Value}) ->
+        ok = rpc:call(LeaderNode, application, set_env, [imboy_journal, Key, Value])
+    end, Env),
+    Spec = #{id => imboy_journal_disk_guard,
+             start => {imboy_journal_disk_guard, start_link, []},
+             restart => permanent, shutdown => 5000, type => worker,
+             modules => [imboy_journal_disk_guard]},
+    {ok, _Pid} = rpc:call(LeaderNode, supervisor, start_child, [imboy_journal_sup, Spec]),
+    wait_for_disk_sample(LeaderNode, erlang:monotonic_time(millisecond) + 5000),
+    ?assertEqual({error, disk_capacity_exceeded}, imboy_journal:append(ServerId, RejectedEvent, 5000)),
+    ?assertMatch({ok, {_, error}, _}, imboy_journal:get_event(ServerId, <<"must-not-enter-log">>, 5000)),
+    ok = rpc:call(LeaderNode, application, set_env, [imboy_journal, disk_guard_enabled, false]).
+
+wait_for_disk_sample(Node, Deadline) ->
+    case rpc:call(Node, imboy_journal_disk_guard, status, [], 1000) of
+        #{snapshot := #{used_bytes := Used}} when Used > 1 -> ok;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(20), wait_for_disk_sample(Node, Deadline);
+                false -> error({disk_sample_not_ready, Other})
+            end
     end.
 
 ensure_distribution() ->
@@ -62,7 +103,7 @@ ensure_distribution() ->
         nonode@nohost ->
             _ = os:cmd("epmd -daemon"),
             timer:sleep(100),
-            case net_kernel:start([imboy_journal_app_cluster_test, shortnames]) of
+            case net_kernel:start(['imboy_journal_app_cluster_test@127.0.0.1', longnames]) of
                 {ok, _Pid} -> ok;
                 {error, {already_started, _Pid}} -> ok;
                 {error, Reason} -> error({distribution_start_failed, Reason})
@@ -73,8 +114,9 @@ ensure_distribution() ->
 
 start_peer(Name) ->
     PathArgs = lists:append([["-pa", Path] || Path <- code:get_path()]),
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
-    peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
+    Args = ["+S", "2:2", "+SDcpu", "1", "+SDio", "1",
+            "-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
+    peer:start_link(#{name => Name, host => "127.0.0.1", longnames => true, connection => standard_io, args => Args, wait_boot => 15000}).
 
 start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     ok = rpc:call(Node, application, load, [imboy_journal]),
@@ -85,7 +127,10 @@ start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) 
     end.
 
 configure_local_journal(SystemName, ClusterName, Members, SeedNode, DataDir) ->
-    ok = application:load(imboy_journal),
+    case application:load(imboy_journal) of
+        ok -> ok;
+        {error, {already_loaded, imboy_journal}} -> ok
+    end,
     set_journal_env(node(), SystemName, ClusterName, Members, SeedNode, DataDir).
 
 set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
@@ -96,6 +141,7 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
         {cluster_members, Members},
         {cluster_seed_node, SeedNode},
         {cluster_bootstrap_timeout, 30000},
+        {cluster_allow_bootstrap, true},
         {data_dir, DataDir},
         {max_events, 1000},
         {max_payload_bytes, 4096},
@@ -110,12 +156,28 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     ),
     ok.
 
+wait_for_leader(ServerId, Expected, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_leader_until(ServerId, Expected, Deadline).
+
+wait_for_leader_until(ServerId, Expected, Deadline) ->
+    case ra:members(ServerId, 500) of
+        {ok, _, Expected} -> ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true ->
+                    timer:sleep(50),
+                    wait_for_leader_until(ServerId, Expected, Deadline);
+                false -> error({leadership_transfer_not_observed, Expected})
+            end
+    end.
+
 wait_for_new_leader(ServerId, OldLeader, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
     wait_for_new_leader_until(ServerId, OldLeader, Deadline).
 
 wait_for_new_leader_until(ServerId, OldLeader, Deadline) ->
-    case ra:members(ServerId) of
+    case ra:members(ServerId, 500) of
         {ok, Members, Leader} when Leader =/= undefined, Leader =/= OldLeader ->
             {ok, Members, Leader};
         _ ->

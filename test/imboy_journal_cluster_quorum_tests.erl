@@ -28,7 +28,7 @@ three_member_cluster_commits_with_one_follower_down() ->
         LocalServer = {ClusterName, LocalNode},
         Event1 = event(<<"quorum-event-1">>, <<"quorum-key-1">>),
         {ok, {ok, committed, <<"quorum-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
-            ra:process_command(LocalServer, {append, Event1}, 15000),
+            ra:process_command(LocalServer, {append_v2, Event1}, 15000),
         {ok, _RaMembers, Leader} = ra:members(LocalServer),
         FollowerPeer =
             case Leader of
@@ -39,7 +39,7 @@ three_member_cluster_commits_with_one_follower_down() ->
         timer:sleep(1000),
         Event2 = event(<<"quorum-event-2">>, <<"quorum-key-2">>),
         {ok, {ok, committed, <<"quorum-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
-            ra:process_command(LocalServer, {append, Event2}, 15000)
+            ra:process_command(LocalServer, {append_v2, Event2}, 15000)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
@@ -53,7 +53,7 @@ ensure_distribution() ->
             %% GitHub-hosted Erlang test VMs may not have EPMD started yet.
             _ = os:cmd("epmd -daemon"),
             timer:sleep(100),
-            case net_kernel:start([imboy_journal_quorum_test, shortnames]) of
+            case net_kernel:start(['imboy_journal_quorum_test@127.0.0.1', longnames]) of
                 {ok, _Pid} -> ok;
                 {error, {already_started, _Pid}} -> ok;
                 {error, Reason} -> {error, {distribution_start_failed, Reason}}
@@ -65,8 +65,9 @@ ensure_distribution() ->
 start_peer(Name) ->
     Paths = code:get_path(),
     PathArgs = lists:append([["-pa", Path] || Path <- Paths]),
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
-    peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
+    Args = ["+S", "2:2", "+SDcpu", "1", "+SDio", "1",
+            "-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
+    peer:start_link(#{name => Name, host => "127.0.0.1", longnames => true, connection => standard_io, args => Args, wait_boot => 15000}).
 
 ensure_ra_system_local(SystemName, DataDir) ->
     {ok, _} = application:ensure_all_started(ra),

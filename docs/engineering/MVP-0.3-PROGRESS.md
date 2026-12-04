@@ -1,169 +1,110 @@
 # MVP 0.3 实施进度 / MVP 0.3 Implementation Progress
 
 - **更新日期 / Updated:** 2026-12-04
-- **状态 / Status：** 开发中，尚未达到 MVP 0.3 / In progress; MVP 0.3 not yet achieved
+- **状态 / Status:** Journal 库已实现并完成下述局部验证；完整 MVP 0.3 未验收 / Journal library implemented and locally verified as scoped below; full MVP 0.3 acceptance pending
 - **Journal branch:** `feat/journal-mvp-01`
 - **Backend branch:** `feat/message-journal-mvp-02`
 
-## 1. 已完成 / Completed
+## 中文
 
-| 项目 / Item | 证据 / Evidence |
+### 当前 Journal 能力
+
+本页记录当前状态，不以旧提交的测试结果证明新候选。接口和配置见 [API](../api/API.md)，逐项结果见 [验收矩阵](../testing/MVP-0.3-acceptance-matrix.md)。
+
+| 能力 | 实现与边界 |
 |---|---|
-| Journal 独立仓库、MPL-2.0、双语 Agent 规范 / Independent repository, MPL-2.0, bilingual agent rules | `README.md`, `LICENSE`, `AGENTS.md` |
-| MVP 0.3 目标和验收合同 / MVP 0.3 goal and acceptance contract | ADR-0001, ADR-0002, MVP-0.3 acceptance matrix |
-| Backend WebSocket 初步事件盘点 / Initial Backend WebSocket event inventory | `WEBSOCKET-EVENT-INVENTORY.md` |
-| Backend Ra dependency pin 更新到 v3.3.0 / Backend Ra dependency pin updated to v3.3.0 | Backend `include/deps.mk` on feature branch |
-| Journal OTP 28/29 compile、EUnit、xref / Journal OTP 28/29 compile, EUnit, xref | CI run 47260397406, commit `05dd786` |
-| Ra 3.3.0 上游运行依赖核对 / Ra 3.3.0 upstream runtime dependency review | `RA-VERSION-COMPATIBILITY.md` |
+| Ra 生命周期 | 独立命名 Ra System；`disabled`、单成员和三成员模式；每成员独立目录，配置 `datasync` WAL |
+| 引导与恢复 | 三成员首次引导需显式授权；身份登记同步后才开放 append；原成员独立恢复，不依赖 seed 或全部节点同时在线 |
+| 身份损坏保护 | 非空目录缺少身份时，在启动 Ra WAL 恢复前拒绝；已有 DETS 以只读、禁止修复方式检查，不新建空身份覆盖旧日志 |
+| 接收与幂等 | 六字段 schema 1、服务器序号、完整事件指纹、事件 ID/幂等键冲突拒绝；超时保留结果未知语义 |
+| 正文存储 | 格式 2 状态机仅存有界元数据；正文保留在 Ra WAL/segment；复制 `apply/3` 不做外部 I/O |
+| 有界读取 | 多数派确认的 `consistent_aux` 与公开 `ra_aux:log_fetch/2`；分片页和消费页同时受条数/字节限制，查询不追加命令 |
+| 消费与回收 | 必要消费者持久 checkpoint、单调确认；全部确认后才允许显式分批回收；`live_indexes` 保留 Snapshot 仍依赖的正文 |
+| 容量与准入 | 事件数、单条/总正文、分片、去重条目和压缩批量硬上限；可选 Leader 磁盘水位与预留，缺失/过期测量拒绝写入 |
+| 格式边界 | 新写入使用内部 `append_v2`；旧原型命令/快照明确拒绝，不进行部分重放或自动迁移 |
 
-## 2. 尚未完成 / Not yet completed
+回收保留幂等墓碑，没有自动过期或后台自动压缩。没有必要消费者时禁止回收；释放历史后禁止注册新消费者。磁盘水位不能代替文件系统配额；生产需独占目录与足够余量。多个业务分片目前共用一个 Ra cluster，尚未实现多 Ra cluster 的资源隔离或吞吐扩展。
 
-| 项目 / Item | 状态 / Status |
+### 当前候选的验证结果
+
+2026-12-04 云电脑环境：**OTP 28.0 / ERTS 16.0、Ra 3.3.0、Rebar3 3.28.0、Debian 13.7**。代码候选基于 `728834e774390da36bea452dc6d7e9bba0a5dc04`，验证时尚未提交。该基线 SHA 不是已测试候选 SHA；代码清单和校验和见验收矩阵。
+
+| 检查 | 结果 | 范围 |
+|---|---|---|
+| EUnit，含 warnings-as-errors 编译 | PASS，34 项、0 失败，14.506 秒 | 22 个状态机、6 个磁盘保护、6 个真实 Ra 集成测试 |
+| xref | PASS，退出码 0 | 已配置的未定义、弃用和局部调用检查 |
+| `git diff --check` | PASS | 当前差异无空白错误 |
+| OTP 29 / 新候选远端 CI | NOT_RUN | 历史提交的 OTP 28/29 结果不适用于本候选 |
+| 干净环境依赖解析与 Backend Release 打包 | NOT_RUN | 集成候选需证明只包含一个 Ra 3.3.0 和实际 Journal 版本 |
+
+真实 Ra 测试覆盖单成员 System 重启、正文不驻留于机器状态、有界日志读取、Snapshot 完成后重启、慢消费者阻止回收、回收后恢复与幂等重试、超时后迟到提交、Leader/Follower VM 退出、失去多数派、全部三 VM 退出后使用原目录恢复，以及 seed 缺席时多数派继续提交。身份丢失回归验证：拒绝时 Ra System 未启动；测试中恢复原 UID 后，已确认正文仍可读，重复事件仍可识别。
+
+测试目录位于 `/tmp`，文件系统为 **tmpfs**；工作区 `statfs` 类型为 `ext2/ext3`。三 VM 位于同一宿主机，经 loopback Erlang distribution 通信。测试验证真实 Ra 文件与进程/VM 恢复路径，**不证明主机断电后的物理磁盘持久性、真实 ENOSPC 或三个独立故障域**。网络分区、写入临界点崩溃、文件截断/损坏和 Snapshot 安装中断仍待执行。
+
+普通 Hex registry 请求遇到 HTTP 503；本次使用经官方 Hex release SHA256 核对的原版包 checkout，未修改依赖源码。`proper` 的可选 `covertool` 插件下载仍有警告；EUnit 和 xref 均完成并退出 0，没有覆盖率通过声明。发布前需在正常依赖解析路径重验，并把清单和日志绑定到最终提交。
+
+### Backend 集成与剩余目标
+
+Backend 分支正在集成普通 C2C `text/e2ee` 创建、送达事件、有限时权限租约、预留消息 ID 命名空间、实时投递及 PostgreSQL 业务写入/事件收据/checkpoint 的原子投影。这是代码范围，不是完整产品验收结果。Journal 自身不访问 PostgreSQL，不承担业务授权或任意业务查询。
+
+| 目标 | 验收状态 |
 |---|---|
-| Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | PARTIAL: real single-member Ra System/Cluster startup is implemented; cluster mode is not implemented |
-| 可配置 data_dir / Configurable data_dir | IMPLEMENTED for single-node Ra system |
-| 多 Journal 分片与资源隔离 / Multiple Journal partitions and resource isolation | NOT_IMPLEMENTED |
-| 单节点 Ra 持久化与系统重启恢复 / Single-node Ra persistence and Ra-system restart recovery | PASS in CI integration test; hard VM restart/power-loss not tested |
-| 三节点 Ra cluster formation / Three-member Ra cluster formation | NOT_IMPLEMENTED |
-| Quorum、Leader 故障和 minority partition / Quorum, leader failure, minority partition | NOT_TESTED |
-| 有界 Consumer API 和 checkpoint / Bounded consumer API and checkpoint | NOT_IMPLEMENTED |
-| Snapshot、日志回收和恢复 / Snapshot, log reclamation, and recovery | NOT_IMPLEMENTED |
-| Backend release 实际包含 imboy_journal 和 Ra 3.3.0 / Backend release actually includes imboy_journal and Ra 3.3.0 | BLOCKED |
-| WebSocket durable event vertical slice / WebSocket durable event vertical slice | NOT_IMPLEMENTED |
-| PostgreSQL Projector 与原子 checkpoint / PostgreSQL Projector and atomic checkpoint | NOT_IMPLEMENTED |
-| Authorization lease / 权限租约 | NOT_IMPLEMENTED |
-| PG 停机 30 分钟端到端演练 / 30-minute end-to-end PG outage drill | NOT_RUN |
+| PG 停机 30 分钟仍可接受并投递聊天 | NOT_RUN，等待实际 WebSocket + 三成员 Journal 演练证据 |
+| PG 恢复自动追平且持续接收新消息 | NOT_RUN，需记录事件 ID、数量、checkpoint 与积压变化 |
+| 离线补拉、有限租约、撤权边界 | NOT_RUN（完整端到端门禁），不能由 Journal 单元测试推导 |
+| 全部 WebSocket 业务迁移 | 尚未完成；群聊、编辑/撤回、反应等需逐项接入和验收 |
+| 生产负载与容量规划 | NOT_RUN；需计入每消息事件数、已有积压、恢复流量、正文、元数据和 Ra 文件成本 |
 
-## 3. 关键技术风险 / Critical technical risks
+下一步先完成冻结候选的干净构建与受控端到端演练，再执行剩余故障门、客户端兼容和必要业务迁移。在 30 分钟演练及必要故障门通过前，不宣称已达到“PostgreSQL 停机 30 分钟，IMBoy 核心聊天可靠运行”的完整 MVP 0.3 目标。
 
-1. **Ra dependency graph:** Backend dependency pin is updated, but the current Makefile `DEPS` list does not yet include `ra` or `imboy_journal`; a clean Release must prove exactly one Ra 3.3.0 application is packaged.
-2. **Ra system ownership:** Journal must configure a dedicated data directory/system without restarting or mutating a Ra application already used by other Backend components.
-3. **State machine growth:** Current prototype stores all events and dedup keys in an in-memory state map reconstructed from Ra log. It has a hard event-count cap and no consumer-aware compaction; this is a prototype, not the final retention model.
-4. **Query complexity:** Current partition read scans all events and sorts them; this is not acceptable as the final high-volume read path.
-5. **Delivery semantics:** Current Backend message delivery is triggered by domain logic and includes timers/device ACK handling. It must be migrated behind a Journal committed-event consumer without bypassing existing authorization and E2EE constraints.
-6. **Authorization leases:** No lease implementation exists. It must not be approximated by indefinitely cached permissions.
+## English
 
-## 4. 下一步优先级 / Next priorities
+### Current Journal capabilities
 
-1. Implement and test Ra system startup/configuration with a dedicated data directory.
-2. Implement a real single-node Journal server and restart/recovery integration test.
-3. Add bounded event/query APIs and fix event-ID/idempotency invariants.
-4. Implement a real three-member cluster harness and quorum/failure tests.
-5. Implement consumer read/checkpoint semantics and retention barriers.
-6. Integrate one C2C durable-message vertical slice in Backend.
-7. Implement PostgreSQL projector and authorization lease.
-8. Expand the migration to every audited WebSocket business action.
-9. Run the 30-minute PostgreSQL outage and catch-up drill.
+This page records current status; older test results do not validate the new candidate. See the [API reference](../api/API.md) for interfaces/configuration and the [acceptance matrix](../testing/MVP-0.3-acceptance-matrix.md) for individual results.
 
-## 5. 声明规则 / Claim policy
+| Capability | Implementation and boundary |
+|---|---|
+| Ra lifecycle | Dedicated named Ra System; disabled, single-member, and three-member modes; independent member directories with `datasync` WAL configuration |
+| Bootstrap and recovery | Explicit authorization for initial three-member creation; append opens after identity synchronization; existing members recover without the seed or every node online |
+| Damaged identity protection | Missing identity in a nonempty store is refused before Ra WAL recovery starts; existing DETS is inspected read-only with repair disabled, without replacing old logs with a new empty identity |
+| Acceptance and idempotency | Six-field schema 1, server-assigned sequences, complete-event fingerprints, event-ID/idempotency-key conflict refusal, and unknown-outcome timeout semantics |
+| Payload storage | Format 2 machine state retains bounded metadata only; payloads remain in Ra WAL/segments; replicated `apply/3` performs no external I/O |
+| Bounded reads | Quorum-confirmed `consistent_aux` with public `ra_aux:log_fetch/2`; partition and consumer pages are bounded by count/bytes; queries do not append commands |
+| Consumers and reclamation | Durable required-consumer checkpoints, monotonic acknowledgement, explicit bounded reclamation only after all consumers advance, and `live_indexes` preserving payloads still needed by snapshots |
+| Capacity and admission | Hard event-count, per-event/aggregate-payload, partition, deduplication, and compaction-batch limits; optional Leader disk watermarks/reservations; missing/stale samples reject writes |
+| Format boundary | New writes use internal `append_v2`; old prototype commands/snapshots are explicitly refused without partial replay or automatic migration |
 
-**中文：** 在第 9 项端到端演练和全部必要故障门通过之前，不得宣称 IMBoy 已实现“PostgreSQL 停机 30 分钟，核心聊天可靠运行”。
+Reclamation preserves deduplication tombstones; there is no automatic expiry or background compaction. No required consumers means no reclamation, and released history prevents new consumer registration. Disk watermarks do not replace filesystem quotas; production needs a dedicated directory and headroom. Business partitions currently share one Ra cluster; resource isolation and throughput scaling across multiple Ra clusters are not implemented.
 
-**English:** Do not claim that IMBoy can reliably keep core chat running during a 30-minute PostgreSQL outage until the end-to-end drill in item 9 and all required fault gates have passed.
-## 6. 最新 CI / Latest CI
+### Verification of the current candidate
 
-- [Journal CI run 47260820878](https://github.com/imboy-pub/imboy-journal/actions/runs/47260820878), commit `f946972a7ee1ab02a730377d2035830159f2966f`.
-- OTP 28: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
-- Scope remains state-machine unit tests and static checks. No real Ra node, disk restart, quorum, PostgreSQL projector, or outage drill was run.
-## 7. 真实 Ra 单节点集成测试 / Real Ra single-node integration test
+The 2026-12-04 cloud environment was **OTP 28.0 / ERTS 16.0, Ra 3.3.0, Rebar3 3.28.0, Debian 13.7**. The candidate was an uncommitted working tree based on `728834e774390da36bea452dc6d7e9bba0a5dc04`. That base SHA is not the tested candidate SHA; the acceptance matrix records the code manifest and checksums.
 
-- [Journal CI run 47261572274](https://github.com/imboy-pub/imboy-journal/actions/runs/47261572274), commit `04a3e28358f4726fc9246feb33f59a024af2f6c4`.
-- OTP 28: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
-- The added integration test starts a real Ra system and one-member cluster, commits an event, stops the Journal supervisor and Ra system, restarts them using the same data directory, and reads the event back.
-- This proves a local single-member Ra system restart/recovery path under CI. It is not a hard power-loss test, does not prove three-member quorum, and does not prove PostgreSQL outage autonomy.
-## 8. 单节点代码状态 / Single-node implementation status
+| Check | Result | Scope |
+|---|---|---|
+| EUnit, including warnings-as-errors compilation | PASS, 34 tests, 0 failures, 14.506 seconds | 22 machine, 6 disk-guard, and 6 real Ra integration tests |
+| xref | PASS, exit 0 | Configured undefined, deprecated, and local-call checks |
+| `git diff --check` | PASS | No whitespace errors in current changes |
+| OTP 29 / remote CI for this candidate | NOT_RUN | Historical OTP 28/29 results do not apply to this candidate |
+| Clean dependency resolution and Backend Release packaging | NOT_RUN | The integration candidate must prove it contains exactly one Ra 3.3.0 and the actual Journal version |
 
-**中文：** 当前已实现 `imboy_journal_cluster`，启动独立命名 Ra System，使用配置的数据目录和 `datasync` WAL 策略，并启动单成员 Ra Cluster。`imboy_journal` 提供无需调用方传入 Ra Server ID 的 `append/2`、`get_event/2`、`read_partition/3`、`health/0`。真实 Ra 集成测试已验证 append 后停止 Journal supervisor 和 Ra System，再以相同数据目录重启并读取已提交事件。多节点模式仍显式拒绝启动，避免把未实现的集群能力误报为可用。
+Real Ra tests cover single-member System restart, payload-free machine state, bounded log reads, restart after completed snapshots, slow consumers blocking reclamation, post-reclamation recovery/deduplication, late commit after timeout, leader/follower VM exits, quorum loss, recovery from original directories after all three VMs exit, and majority commits with the seed absent. The missing-identity regression proves refusal does not start Ra; restoring the original UID in the test recovers acknowledged payloads and duplicate recognition.
 
-**English:** `imboy_journal_cluster` is now implemented. It starts a dedicated named Ra System using the configured data directory and `datasync` WAL policy, then starts a single-member Ra cluster. `imboy_journal` exposes `append/2`, `get_event/2`, `read_partition/3`, and `health/0` without requiring callers to provide a Ra server ID. A real Ra integration test appends an event, stops the Journal supervisor and Ra System, restarts them using the same data directory, and reads the committed event back. Multi-node mode still explicitly refuses to start so unimplemented cluster capability is not misrepresented as available.
-## 9. 配置与有界读取增量 / Configuration and bounded-read increments
+Test directories reside on `/tmp` **tmpfs**; workspace `statfs` reports `ext2/ext3`. All three VMs share one host and communicate through loopback Erlang distribution. These tests exercise real Ra files and process/VM recovery, **not physical-disk persistence across host power loss, actual ENOSPC, or three independent failure domains**. Network partitions, crashes at specific write boundaries, file truncation/corruption, and interrupted snapshot installation remain untested.
 
-**中文：**
-- `data_dir` 支持相对和绝对路径；相对路径按 BEAM OS 进程 CWD 解析。生产建议绝对路径。
-- `max_events` 单位为条 Journal Event，是当前原型硬上限，不是保留期限或安全日志回收机制。
-- `max_payload_bytes` 单位 Byte；1,048,576 Byte = 1 MiB。
-- `default_timeout` 单位毫秒；新增 `append/1`、`get_event/1`、`read_partition/2` 使用该配置，显式 Timeout 重载可覆盖。
-- 新增 `read_partition_page/4`，限制每次读取数量，并在状态机维护分片序号索引，避免旧查询路径扫描所有事件并排序。
-- 新增 EUnit 覆盖分页顺序和页大小；真实 Ra 恢复测试同时验证分页读取已恢复事件。
+Normal Hex registry requests returned HTTP 503. This run used unmodified official package checkouts verified against official Hex release SHA256 values. The optional `covertool` plugin used by `proper` still emitted download warnings; EUnit and xref completed with exit 0. No coverage pass is claimed. Before release, rerun normal dependency resolution and bind the manifest/logs to the final commit.
 
-**English:**
-- `data_dir` supports relative and absolute paths; relative paths resolve against the BEAM OS process CWD. Absolute paths are recommended in production.
-- `max_events` is measured in Journal events and is a hard prototype cap, not a retention period or safe log-reclamation mechanism.
-- `max_payload_bytes` is measured in bytes; 1,048,576 bytes = 1 MiB.
-- `default_timeout` is measured in milliseconds. New `append/1`, `get_event/1`, and `read_partition/2` overloads use it; explicit-timeout overloads override it.
-- Added `read_partition_page/4`, which bounds each read and uses a per-partition sequence index instead of scanning and sorting all events.
-- Added EUnit coverage for page ordering/size; the real Ra recovery test also verifies paged reads of recovered events.
+### Backend integration and remaining goals
 
-**限制 / Limitation:** 当前旧版 `read_partition/3` 仍保留无界结果语义以兼容既有 API；新消费者应使用 `read_partition_page/4`。尚未实现 consumer checkpoint、snapshot-aware retention 和安全日志回收。
-**Limitation:** The legacy `read_partition/3` retains unbounded-result semantics for compatibility; new consumers should use `read_partition_page/4`. Consumer checkpoints, snapshot-aware retention, and safe log reclamation remain unimplemented.
-## 10. 最新 CI：默认超时与有界分页 / Latest CI: default timeout and bounded pagination
+The Backend branch is integrating ordinary C2C `text/e2ee` creation, delivery events, time-bounded authorization leases, reserved message-ID namespaces, realtime delivery, and atomic PostgreSQL business-write/event-receipt/checkpoint projection. This describes code scope, not complete product acceptance. Journal neither accesses PostgreSQL nor owns business authorization or arbitrary business queries.
 
-- Workflow: [Journal CI run 47263363037](https://github.com/imboy-pub/imboy-journal/actions/runs/47263363037)
-- Commit: `77e73e464d6a0e5fba6b1e7e453f7ad1e048766f`
-- OTP 28: compile PASS; EUnit 9 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 9 tests / 0 failures; xref PASS.
-- Covers configured default timeout overloads, bounded per-partition page query, and the page query after single-node Ra restart recovery.
-- Does not cover multi-member cluster, consumer checkpoint, log retention, Backend integration, PostgreSQL projector, authorization leases, or the 30-minute outage drill.
-## 11. 分页上限与服务端序号保护 / Page cap and server-owned sequence
+| Goal | Acceptance status |
+|---|---|
+| Accept and deliver chat during a 30-minute PG outage | NOT_RUN; awaiting actual WebSocket plus three-member Journal drill evidence |
+| Automatic PG catch-up while new chat continues | NOT_RUN; event IDs, counts, checkpoints, and backlog changes must be recorded |
+| Offline backfill, bounded leases, and revocation limits | NOT_RUN for complete end-to-end gates; Journal unit tests cannot establish them |
+| Migration of every WebSocket business event | Incomplete; group chat, edits/recalls, reactions, and other actions need individual integration and acceptance |
+| Production load and capacity planning | NOT_RUN; include events per message, existing backlog, recovery traffic, payloads, metadata, and Ra-file cost |
 
-**中文：** 新增 `max_read_page_size`，单位为条 Event，默认 1000；状态机对单次分页查询强制执行上限，超限返回 `page_size_exceeded`。事件入口拒绝客户端传入保留字段 `partition_seq`，该序号只能由 Journal 状态机分配。新增测试覆盖分页上限与序号字段保护。
-
-**English:** Added `max_read_page_size`, measured in events, defaulting to 1000. The state machine enforces the cap on each page query and returns `page_size_exceeded` when exceeded. Event ingress rejects the client-supplied reserved field `partition_seq`; only the Journal state machine may assign this sequence. Tests cover both the page cap and server-owned sequence invariant.
-## 12. 最新容量边界 CI / Latest bounded-capacity CI
-
-- Workflow: [Journal CI run 47263906709](https://github.com/imboy-pub/imboy-journal/actions/runs/47263906709)
-- Tested commit: `ec63d721bda3acde7d6664721501ab1b34c98f43`
-- OTP 28: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
-- Added tests reject client-supplied `partition_seq` and enforce `max_read_page_size`.
-## 13. 三成员集群引导代码 / Three-member cluster bootstrap code
-
-**中文：** 新增 `mode=cluster` 的三成员配置入口：`cluster_members`、`cluster_seed_node`。每个成员节点启动自己的 Ra System 和独立 `data_dir`；仅 seed 节点调用 Ra 集群引导，其他节点等待 seed 引导。当前只允许恰好三个唯一成员，且本节点和 seed 必须在成员列表中。Journal 的状态 API 会返回实际 Ra 成员和 Leader。
-
-**English:** Added a three-member `mode=cluster` configuration using `cluster_members` and `cluster_seed_node`. Each member starts its local Ra system with an independent `data_dir`; only the seed invokes cluster bootstrap while other members wait for the seed. Exactly three unique members are currently required, and both the local node and seed must belong to the member list. Journal status reports the actual Ra members and leader.
-
-**验证限制 / Validation limitation：** 最新 CI 仅证明 OTP 28/29 编译、现有 EUnit 和 xref 通过；尚未启动三个真实 Erlang 分布式节点验证 cluster bootstrap、quorum、Leader 故障、少数派分区或独立节点重启。该模式是已编写但未完成运行验证的实现，不得作为生产 HA 交付。
-
-**Validation limitation:** Latest CI proves OTP 28/29 compilation, existing EUnit tests, and xref only. It has not started three real distributed Erlang nodes to validate cluster bootstrap, quorum, leader failure, minority partition, or independent node restart. This mode is implemented in code but not runtime-validated and must not be treated as production HA.
-## 14. Cluster seed readiness 与 CI / Cluster seed readiness and CI
-
-- Added `cluster_bootstrap_timeout` (milliseconds, default 60000). The seed waits for all configured member Ra systems to become reachable before attempting the initial Ra cluster bootstrap.
-- Cluster bootstrap configuration and readiness code compiled and passed the current unit/static CI: [run 47264657140](https://github.com/imboy-pub/imboy-journal/actions/runs/47264657140), commit `f45729cec0cbdfeeb28bb791884a8090dba4c4e8`.
-- OTP 28 and OTP 29: compile PASS, EUnit PASS, xref PASS.
-- This CI does not start three distributed Erlang nodes. Real cluster formation, quorum, failover, minority partition, and independent node restart remain NOT_TESTED.
-## 15. Journal Application 三节点集成与 Follower 故障 / Three-member application integration and follower failure
-
-- Workflow: [Journal CI run 47265240701](https://github.com/imboy-pub/imboy-journal/actions/runs/47265240701)
-- Commit: `551ae331dd43b7dd34b28657c28157b1dd5651a0`
-- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- `imboy_journal_cluster_mode_tests` starts two real peer BEAM nodes plus the test node, starts Journal applications on all three, lets the seed bootstrap the configured three-member cluster, commits an event, stops one follower peer, then commits a second event through the remaining quorum.
-- This validates the Journal application's three-member bootstrap and continued commit after one BEAM peer is stopped, all on one CI host. It does not prove three independent physical failure domains, minority network partition behaviour, leader loss, disk/power failure, or independent peer restart.
-## 16. Leader 故障转移与少数派拒绝写入 / Leader failover and minority write rejection
-
-- Workflow: [Journal CI run 47265455089](https://github.com/imboy-pub/imboy-journal/actions/runs/47265455089)
-- Commit: `b1b44e746996c1e5e57269d3f66dd8749c76bad3`
-- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- The Journal cluster-mode integration test now transfers leadership to a peer when needed, stops the leader BEAM peer, waits for a new leader, verifies a subsequent durable append, then stops the remaining peer and verifies a single remaining member cannot commit another event.
-- Scope: three BEAM nodes on one CI host. This validates Ra leader failover and quorum rejection under peer-process loss; it does not validate independent physical failure domains, network packet partition, power loss, or disk corruption.
-## 17. 容量架构风险与下一步 / Capacity architecture risk and next step
-
-**中文：** 代码仍把完整 payload 保存在 Ra 状态机 Map 中，`max_events=100000` 是保守硬上限，无法直接证明 30 分钟目标。新增 ADR-0004 提议把事件正文留在 Ra WAL，状态机只保存索引/幂等/分片序号/checkpoint，并利用 Ra `log` effect、`live_indexes/1`、checkpoint 和 release cursor 做按需读取与安全回收。该设计尚未实现，必须先做独立原型和快照/恢复/容量测试。
-
-**English:** The current code still stores complete payloads in the Ra state-machine map; `max_events=100000` is a conservative hard cap and cannot prove the 30-minute objective. New ADR-0004 proposes keeping payloads in the Ra WAL while the state machine stores only indexes/idempotency/partition sequences/checkpoints, using Ra `log` effects, `live_indexes/1`, checkpoints, and release cursors for on-demand reads and safe reclamation. This design is not implemented yet and requires an isolated prototype plus snapshot/recovery/capacity tests.
-## 18. 最新三节点故障 CI / Latest three-member fault CI
-
-- Workflow: [Journal CI run 47265455089](https://github.com/imboy-pub/imboy-journal/actions/runs/47265455089)
-- Tested commit: `b1b44e746996c1e5e57269d3f66dd8749c76bad3`
-- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
-- Covered: cluster-mode bootstrap across three BEAM peers; leadership transfer when needed; stopping the leader peer; election of a new leader; successful append after failover; stopping the remaining peer; rejection of a new durable append without quorum.
-- Limitation: all three BEAM nodes run on one CI host. This is a protocol/failover test, not proof of three independent physical failure domains or network packet partition.
-
-## 19. 下一项存储原型 / Next storage prototype
-
-ADR-0004 proposes keeping event payloads in the replicated Ra WAL and retaining only metadata in the state machine, using `log` effects, `live_indexes/1`, consumer checkpoints, and release cursors. This is the next critical capacity milestone because the current full-payload state map and 100,000-event hard cap cannot substantiate a 30-minute outage at production load.
-ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存元数据，并利用 `log` effect、`live_indexes/1`、消费者 checkpoint 和 release cursor 管理读取与回收。这是下一项关键容量里程碑，因为当前完整 payload 状态 Map 和 100,000 条硬上限无法证明生产负载下的 30 分钟自治能力。
+Next, complete clean builds and a controlled end-to-end drill of the frozen candidate, then remaining fault gates, client compatibility, and necessary business migration. Do not claim the complete MVP 0.3 goal of reliable IMBoy core chat through a 30-minute PostgreSQL outage until the drill and required fault gates pass.
