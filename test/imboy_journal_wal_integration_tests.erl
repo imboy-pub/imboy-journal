@@ -28,7 +28,15 @@ wal_payload_read_and_checkpoint_recovery() ->
     },
     try
         {ok, _RaPid} = ra_system:start(SystemConfig),
-        {ok, [ServerId], []} = ra:start_cluster(SystemName, ClusterName, MachineConf, [ServerId]),
+        ServerConfig = #{
+            cluster_name => ClusterName,
+            id => ServerId,
+            uid => atom_to_binary(ClusterName, utf8),
+            initial_members => [ServerId],
+            machine => MachineConf,
+            log_init_args => #{min_snapshot_interval => 0}
+        },
+        {ok, [ServerId], []} = ra:start_cluster(SystemName, [ServerConfig]),
         Event1 = event(<<"wal-event-1">>, <<"wal-key-1">>, <<"conversation-1">>, <<"ciphertext-1">>),
         Event2 = event(<<"wal-event-2">>, <<"wal-key-2">>, <<"conversation-1">>, <<"ciphertext-2">>),
         {ok, {ok, committed, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
@@ -66,6 +74,8 @@ wal_payload_read_and_checkpoint_recovery() ->
                 {checkpoint, <<"pg_projector">>, <<"conversation-1">>, 2},
                 5000
             ),
+        {ok, OverviewAfterCheckpoint, _} = wait_for_snapshot(ServerId, 15000),
+        ?assert(is_integer(maps:get(snapshot_index, maps:get(log, OverviewAfterCheckpoint)))),
         {ok, {_Meta3, []}, _} =
             ra:leader_query(
                 ServerId,
@@ -101,6 +111,26 @@ wal_payload_read_and_checkpoint_recovery() ->
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)
+    end.
+
+wait_for_snapshot(ServerId, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_snapshot_until(ServerId, Deadline).
+
+wait_for_snapshot_until(ServerId, Deadline) ->
+    case ra:member_overview(ServerId, 5000) of
+        {ok, #{log := #{snapshot_index := SnapshotIndex}} = Overview, _Leader}
+            when is_integer(SnapshotIndex) ->
+            {ok, Overview};
+        _ ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true ->
+                    timer:sleep(100),
+                    wait_for_snapshot_until(ServerId, Deadline);
+                false ->
+                    error(release_cursor_snapshot_timeout)
+            end
     end.
 
 event(Id, Key, Partition, Payload) ->
