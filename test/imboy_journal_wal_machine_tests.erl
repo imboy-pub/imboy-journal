@@ -56,6 +56,15 @@ read_page_emits_correlated_wal_log_effect_test() ->
             S1
         ),
     ?assert(is_function(ReadFun, 1)),
+    ReadFun([{append, E}]),
+    receive
+        {imboy_journal_wal_reply, Ref, {ok, [ReadEvent]}} ->
+            ?assertEqual(1, maps:get(partition_seq, ReadEvent)),
+            ?assertEqual(<<"partition-1">>, maps:get(partition_key, ReadEvent)),
+            ?assertEqual(<<"event-1">>, maps:get(event_id, ReadEvent))
+    after 1000 ->
+        ?assert(false)
+    end,
     ?assertEqual([], imboy_journal_wal_machine:live_indexes(S0)).
 
 checkpoint_requires_all_consumers_test() ->
