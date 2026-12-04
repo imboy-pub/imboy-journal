@@ -149,3 +149,8 @@
 - OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
 - The Journal cluster-mode integration test now transfers leadership to a peer when needed, stops the leader BEAM peer, waits for a new leader, verifies a subsequent durable append, then stops the remaining peer and verifies a single remaining member cannot commit another event.
 - Scope: three BEAM nodes on one CI host. This validates Ra leader failover and quorum rejection under peer-process loss; it does not validate independent physical failure domains, network packet partition, power loss, or disk corruption.
+## 17. 容量架构风险与下一步 / Capacity architecture risk and next step
+
+**中文：** 代码仍把完整 payload 保存在 Ra 状态机 Map 中，`max_events=100000` 是保守硬上限，无法直接证明 30 分钟目标。新增 ADR-0004 提议把事件正文留在 Ra WAL，状态机只保存索引/幂等/分片序号/checkpoint，并利用 Ra `log` effect、`live_indexes/1`、checkpoint 和 release cursor 做按需读取与安全回收。该设计尚未实现，必须先做独立原型和快照/恢复/容量测试。
+
+**English:** The current code still stores complete payloads in the Ra state-machine map; `max_events=100000` is a conservative hard cap and cannot prove the 30-minute objective. New ADR-0004 proposes keeping payloads in the Ra WAL while the state machine stores only indexes/idempotency/partition sequences/checkpoints, using Ra `log` effects, `live_indexes/1`, checkpoints, and release cursors for on-demand reads and safe reclamation. This design is not implemented yet and requires an isolated prototype plus snapshot/recovery/capacity tests.
