@@ -445,3 +445,16 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Backend source re-audit confirms C2C still uses PostgreSQL `msg_store_ds:stage_with_sequence/13` or `/14`; `msg_journal_writer:append/1` is not called from `msg_c2c_logic`.
 - Added Backend checklist `docs/architecture/c2c-journal-vertical-slice-checklist.md` covering the canonical event envelope, safe cutover sequence, required delivery consumer, atomic PG projector/checkpoint, offline backfill, authorization lease, fault tests, and rollback.
 - No C2C cutover, projector, lease, or 30-minute PostgreSQL outage test was implemented in this increment. Do not enable Journal-backed C2C in production.
+## 46. Backend Projector runner scaffold / Backend Projector runner 框架
+
+- Backend branch `feat/message-journal-mvp-02` adds `src/msg_journal_projector.erl` as an opt-in, bounded, at-least-once projection runner.
+- It enumerates Journal partitions, reads bounded pages from the per-consumer checkpoint, calls a configured schema-aware callback, and advances the Journal checkpoint only after callback success.
+- The callback contract requires PostgreSQL projection writes and a PostgreSQL-side `(consumer, partition)` checkpoint to commit in the same transaction. This closes the crash window between PG commit and Journal checkpoint by making replay safe.
+- Added `docs/architecture/journal-projector-callback-contract.md`.
+- Important: no concrete PostgreSQL callback is implemented; the runner is not added to the default supervisor and must remain disabled. C2C still uses PostgreSQL staging. This is a scaffold/contract, not a delivered Projector.
+
+- Backend 分支 `feat/message-journal-mvp-02` 新增 `src/msg_journal_projector.erl`，提供可选、有界、至少一次投影 runner。
+- 它枚举 Journal 分片，从消费者 checkpoint 读取有界分页，调用配置的 schema-aware callback，只有 callback 成功才推进 Journal checkpoint。
+- callback 合同要求 PostgreSQL 投影写入与 `(consumer, partition)` 的 PG checkpoint 在同一事务提交。这样即使 PG commit 后、Journal checkpoint 前进程崩溃，也能安全重放。
+- 新增 `docs/architecture/journal-projector-callback-contract.md`。
+- 重要限制：尚无具体 PostgreSQL callback；runner 未加入默认监督树，必须保持禁用。C2C 仍使用 PostgreSQL staging。这是框架和合同，不是已经交付的 Projector。
