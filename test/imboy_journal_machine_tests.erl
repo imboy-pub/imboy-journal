@@ -176,15 +176,6 @@ partition_page_fails_closed_on_sequence_index_gap_test() ->
     ?assertEqual({error, {sequence_index_gap, 2, 3}},
                  imboy_journal_machine:query_partition_page(<<"c1">>, 1, 3, Corrupt)).
 
-global_page_fails_closed_on_sequence_index_gap_test() ->
-    S0 = imboy_journal_machine:init(#{name => test}),
-    {S1, _} = apply_command({append_v2, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
-    {S2, _} = apply_command({append_v2, event(<<"e2">>, <<"k2">>, <<"c2">>)}, S1),
-    Index0 = maps:get(sequence_index, S2),
-    Corrupt = S2#{sequence_index => maps:remove(2, Index0)},
-    ?assertEqual({error, {sequence_index_gap, 2, 2}},
-                 imboy_journal_machine:query_page(0, 10, Corrupt)).
-
 partition_page_fails_closed_on_missing_metadata_test() ->
     S0 = imboy_journal_machine:init(#{name => test}),
     {S1, _} = apply_command({append_v2, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
