@@ -209,6 +209,10 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                 {error, not_found} ->
                     %% First boot: the seed owns initial cluster formation.
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                {error, name_not_registered} ->
+                    %% The local Ra system has no prior server registration yet.
+                    %% Initial cluster formation remains the seed's responsibility.
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 {error, Reason} ->
                     {error, {ra_member_restart_failed, ServerId, Reason}}
             end;
