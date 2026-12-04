@@ -135,6 +135,18 @@ Reads at most `Limit` events from one partition, starting at `FromSeq`. In legac
 
 从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。legacy 模式使用有界 Leader Query；WAL 模式使用 Ra command、分片序号索引和 `{log, Indexes, Fun}` effect 从保留的 WAL 读取正文。 `Limit` 必须是正整数且不得超过配置的 `max_read_page_size`（默认 1000）；超过时返回 `{error, page_size_exceeded}`。消费者应优先使用此分页接口，避免无界读取。
 
+### `list_partitions/0`
+
+Returns the committed partition watermarks as `[{Partition, LastSequence}]`. WAL consumers use this to discover partitions and resume each partition from its durable consumer checkpoint plus one.
+
+返回已提交分片水位 `[{Partition, LastSequence}]`。WAL 消费者可据此发现分片，并从每个分片持久化 checkpoint 的下一序号继续消费。
+
+### `overview/0`
+
+Returns the state-machine overview. In WAL mode this includes pending event count, pending logical payload bytes, configured pending-byte cap, retained metadata count, partition count, and required consumers.
+
+返回状态机概览。WAL 模式包含待处理事件数、待处理 payload 逻辑字节数、配置的字节上限、保留元数据数量、分片数量和必要消费者列表。
+
 ### `health/0`
 
 Returns Ra member/leader information for the configured local server.
