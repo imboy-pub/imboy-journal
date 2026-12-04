@@ -49,7 +49,7 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         {error, _} = Error -> {State, Error}
     end;
 apply(Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
-    read_partition_page(Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
+    read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
 apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
     read_event(Meta, EventId, ReplyTo, Ref, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
