@@ -379,3 +379,45 @@ Reliability note: the idempotency map currently retains sequence tombstones inde
 ## 41. Backend integration remains a build/runtime scaffold, not message-path cutover / Backend 集成仍是构建与启动基础设施，尚未切换消息链路
 
 Backend branch `feat/message-journal-mvp-02` HEAD is `d63a94983c7a2b084b7614fe982123e62ad482f4`. It includes the Journal dependency/release/startup gate, but `msg_c2c_logic:stage_and_send_c2c/11` still calls PostgreSQL `msg_store_ds:stage_with_sequence`; no C2C Journal writer, PostgreSQL Projector, or authorization lease is implemented. Do not enable `journal_enabled` in production and do not claim PostgreSQL outage autonomy.
+## 42. WAL engine public API, storage-format guard, and three-member recovery / WAL 公共 API、存储格式保护与三成员恢复
+
+- Latest branch HEAD observed: `0e4ea0192fe667e96c34a335c407df5274ab2f13`.
+- CI: [run 47304855474](https://github.com/imboy-pub/imboy-journal/actions/runs/47304855474), conclusion `success`.
+- OTP 28: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+
+**Implemented in the current feature branch / 当前分支已实现：**
+
+1. `storage_engine=wal` is an explicit opt-in; legacy remains the default. A data-root marker `.imboy_journal_storage_engine` prevents reopening the same data directory with a different storage engine. WAL mode refuses to start against a non-empty unmarked Ra directory.
+2. Public API routes append, event read, bounded partition page read, checkpoint, checkpoint-position, partition listing, and overview to the selected machine.
+3. WAL state machine stores payload-free event metadata and Ra log indexes; payload reads use Ra `{log, Indexes, Fun}` effects.
+4. Required consumer checkpoints are monotonic and partition-scoped. Reclamation waits for the minimum checkpoint across all configured required consumers.
+5. `live_indexes/1` retains WAL entries referenced by pending event metadata; checkpoint reclamation emits a release-cursor effect.
+6. Reclaimed sequence requests return an explicit `sequence_reclaimed` error. Idempotency tombstones preserve original event ID and conversation sequence after payload reclamation.
+7. A three-member WAL integration test covers append/read, checkpoint, follower loss, continued quorum commit, follower full-BEAM restart with original member identity, and replay of retained events.
+
+1. `storage_engine=wal` 显式 opt-in，默认仍为 legacy。同一数据根目录写入 `.imboy_journal_storage_engine` 标记，禁止用不同存储引擎重新打开；WAL 模式遇到非空但无标记的 Ra 目录会拒绝启动。
+2. 公共 API 已按所选 machine 路由 append、事件读取、有界分页、checkpoint、checkpoint 查询、分片列表和 overview。
+3. WAL 状态机只保存不含 payload 的事件元数据和 Ra 日志索引；正文通过 Ra `{log, Indexes, Fun}` effect 读取。
+4. 必要消费者 checkpoint 按分片单调递增；只有所有配置的必要消费者最小 checkpoint 才能触发回收。
+5. `live_indexes/1` 保留仍被待处理元数据引用的 WAL 日志；checkpoint 回收会发出 release-cursor effect。
+6. 请求已回收序号时返回明确 `sequence_reclaimed` 错误；幂等 tombstone 在正文回收后仍保留原 event ID 和会话序号。
+7. 三成员 WAL 集成测试覆盖 append/read、checkpoint、Follower 故障后继续多数派提交、Follower 使用原成员身份完整 BEAM 重启，以及保留事件回放。
+
+**Still blocking MVP 0.3 / 仍阻塞 MVP 0.3：**
+
+- WAL is opt-in; legacy remains the default. A production release must explicitly configure WAL and validate the data-root marker and rollback/upgrade procedure.
+- Exact `idempotency` and `event_ids` tombstone maps grow with lifetime accepted events; no bounded retry horizon/compaction policy exists.
+- The Ra WAL read is implemented as a command and adds one Ra log entry per page read; write amplification and throughput need measurement.
+- Disk free-space monitoring and OS/filesystem hard-limit backpressure are not implemented. Logical pending-byte limits do not bound all Ra segment/snapshot overhead.
+- Three BEAM peers in CI do not represent three independent physical failure domains or packet-level network partitions.
+- Backend has a C2C writer adapter and runtime dependency scaffold, but `msg_c2c_logic` still uses PostgreSQL staging. No Journal-backed C2C cutover, PostgreSQL Projector, or authorization lease is implemented.
+- The PostgreSQL 30-minute end-to-end outage drill has not been run.
+
+- WAL 目前仍是 opt-in，legacy 仍是默认。生产 Release 必须显式配置 WAL，并验证数据目录标记、升级与回滚流程。
+- `idempotency` 和 `event_ids` tombstone Map 随累计事件持续增长，尚无有界重试期限/压缩策略。
+- WAL 正文读取当前使用 Ra command，每页读取额外增加一条 Ra 日志；需要测量写放大和吞吐。
+- 尚未实现磁盘剩余空间监控和操作系统/文件系统硬上限背压。逻辑 pending-byte 限制不能覆盖全部 Ra segment/Snapshot 开销。
+- CI 的三个 BEAM peer 不是三个独立物理故障域，也不等于网络包级分区测试。
+- Backend 已有 C2C writer adapter 和运行时依赖基础设施，但 `msg_c2c_logic` 仍使用 PostgreSQL staging；尚无 Journal C2C 切换、PostgreSQL Projector 或权限租约。
+- 尚未执行 PostgreSQL 停机 30 分钟端到端演练。
