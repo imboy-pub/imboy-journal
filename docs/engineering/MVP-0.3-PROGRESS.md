@@ -469,3 +469,15 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 **Important remaining blocker:** the existing C2C Journal writer event is not yet a complete canonical projection envelope, and the current PostgreSQL staging repository allocates its own conversation sequence in a separate acceptance transaction. A real projector must preserve Journal `partition_seq` and atomically write projection rows plus PG-side checkpoint in one transaction. Reusing `msg_store_ds:stage_with_sequence` would allocate a second sequence and is not safe.
 
 **重要阻塞：** 当前 C2C Journal writer 事件还不是完整的 canonical projection envelope；现有 PostgreSQL staging repository 会在独立接受事务中自行分配会话序号。真正的 Projector 必须保留 Journal `partition_seq`，并在同一事务中写入投影行和 PG 侧 checkpoint。直接复用 `msg_store_ds:stage_with_sequence` 会再次分配序号，不安全。
+## 49. Backend Projector WAL retention registration gate / Backend Projector WAL 保留注册门禁
+
+- Backend `msg_journal_projector` now refuses startup unless Journal storage engine is `wal` and its configured consumer ID is registered in `imboy_journal.required_consumers`.
+- This is required for correctness: the WAL machine's safe reclamation watermark is calculated from required consumers. A projector that is not registered could advance its own checkpoint without protecting unprojected payload log entries from reclamation.
+- Empty consumer IDs and legacy storage mode are rejected explicitly.
+- Backend commits: `0abb0554476f0dd425b5c63203e12be6cca86b69`, `1e0757ea1e6010e753c6365bea835736a58af38e`, `89579addb1c99990ad96cf2a1a2714f3ed038801`, `2e3ee12afd0bd8dc0946d4c76bdd9d07c89a05be`.
+- Callback and consumer-registration tests were added, but Backend compile/EUnit has not yet been executed in a connected CI run. This is code-level hardening, not a validated production projector.
+
+- Backend `msg_journal_projector` 现在只有在 Journal 存储引擎为 `wal` 且对应 consumer ID 已登记到 `imboy_journal.required_consumers` 时才允许启动。
+- 这是正确性要求：WAL 安全回收水位由必要消费者集合计算。未登记的 Projector 即使推进自己的 checkpoint，也无法阻止尚未投影的正文日志被回收。
+- 空 consumer ID 和 legacy 存储模式均明确拒绝。
+- 已增加 Callback 和消费者注册门禁测试，但 Backend 尚未在已连接 CI 中执行 compile/EUnit。这是代码级加固，不代表生产投影器已验证。
