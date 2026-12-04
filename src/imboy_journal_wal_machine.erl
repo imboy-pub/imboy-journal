@@ -47,7 +47,15 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         {error, _} = Error -> {State, Error}
     end;
 apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
-    read_event(Meta, EventId, State) when is_binary(EventId) ->
+    read_partition_page(Meta, Partition, FromSeq, Limit, State);
+apply(Meta, {read_event, EventId}, State) ->
+    read_event(Meta, EventId, State);
+apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
+    checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
+apply(_Meta, _Command, State) ->
+    {State, {error, unsupported_command}}.
+
+read_event(Meta, EventId, State) when is_binary(EventId) ->
     case maps:find(EventId, maps:get(events, State)) of
         error ->
             {State, {error, not_found}};
@@ -66,14 +74,6 @@ apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
     end;
 read_event(_Meta, _EventId, State) ->
     {State, {error, invalid_event_id}}.
-
-read_partition_page(Meta, Partition, FromSeq, Limit, State);
-apply(Meta, {read_event, EventId}, State) ->
-    read_event(Meta, EventId, State);
-apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
-    checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
-apply(_Meta, _Command, State) ->
-    {State, {error, unsupported_command}}.
 
 append_event(RaftIndex, Event, State) ->
     EventId = maps:get(event_id, Event),
