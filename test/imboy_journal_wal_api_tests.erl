@@ -10,6 +10,10 @@ wal_engine_is_available_through_public_api() ->
     SystemName = list_to_atom("imboy_journal_wal_api_system_" ++ Suffix),
     ClusterName = list_to_atom("imboy_journal_wal_api_cluster_" ++ Suffix),
     DataDir = filename:join("/tmp", "imboy-journal-wal-api-" ++ Suffix),
+    EnvKeys = [mode, ra_system, cluster_name, data_dir, storage_engine,
+               required_consumers, max_events, max_payload_bytes,
+               max_read_page_size, max_pending_payload_bytes, default_timeout],
+    OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
     ok = application:set_env(imboy_journal, mode, single),
     ok = application:set_env(imboy_journal, ra_system, SystemName),
     ok = application:set_env(imboy_journal, cluster_name, ClusterName),
@@ -64,7 +68,7 @@ wal_engine_is_available_through_public_api() ->
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir),
-        _ = application:set_env(imboy_journal, storage_engine, legacy)
+        restore_env(OldEnv)
     end.
 
 stop_supervisor(Sup) ->
@@ -85,3 +89,12 @@ event(EventId, IdempotencyKey) ->
         event_type => <<"message.created">>,
         payload => <<"ciphertext-body">>
     }.
+
+restore_env(Env) ->
+    lists:foreach(
+        fun
+            ({Key, undefined}) -> application:unset_env(imboy_journal, Key);
+            ({Key, {ok, Value}}) -> application:set_env(imboy_journal, Key, Value)
+        end,
+        Env
+    ).
