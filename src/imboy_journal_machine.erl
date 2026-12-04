@@ -4,17 +4,23 @@
 -export([init/1, apply/3, query_event/2, query_partition/3, overview/1]).
 
 -define(DEFAULT_MAX_EVENTS, 100000).
+-define(DEFAULT_MAX_PAYLOAD_BYTES, 1048576).
 
+-spec init(map()) -> map().
 init(Conf) ->
-    #{name => maps:get(name, Conf),
-      max_events => maps:get(max_events, Conf, ?DEFAULT_MAX_EVENTS),
-      count => 0,
-      events => #{},
-      idempotency => #{},
-      partition_seq => #{}}.
+    #{
+        name => maps:get(name, Conf),
+        max_events => maps:get(max_events, Conf, ?DEFAULT_MAX_EVENTS),
+        max_payload_bytes => maps:get(max_payload_bytes, Conf, ?DEFAULT_MAX_PAYLOAD_BYTES),
+        count => 0,
+        events => #{},
+        idempotency => #{},
+        partition_seq => #{}
+    }.
 
+-spec apply(term(), term(), map()) -> {map(), term()}.
 apply(_Meta, {append, Event}, State) when is_map(Event) ->
-    case validate_event(Event) of
+    case validate_event(Event, State) of
         ok -> append_event(Event, State);
         {error, _} = Error -> {State, Error}
     end;
@@ -26,55 +32,93 @@ append_event(Event, State) ->
     IdemKey = maps:get(idempotency_key, Event),
     Partition = maps:get(partition_key, Event),
     Idem = maps:get(idempotency, State),
+    Events = maps:get(events, State),
     case maps:find(IdemKey, Idem) of
         {ok, ExistingId} ->
-            {State, {ok, duplicate, ExistingId}};
+            Existing = maps:get(ExistingId, Events),
+            case maps:remove(partition_seq, Existing) =:= Event of
+                true -> {State, {ok, duplicate, ExistingId}};
+                false -> {State, {error, idempotency_conflict}}
+            end;
         error ->
-            Count = maps:get(count, State),
-            Max = maps:get(max_events, State),
-            case Count >= Max of
+            case maps:is_key(EventId, Events) of
                 true ->
-                    {State, {error, capacity_exceeded}};
+                    {State, {error, event_id_conflict}};
                 false ->
-                    Seqs = maps:get(partition_seq, State),
-                    Seq = maps:get(Partition, Seqs, 0) + 1,
-                    Stored = Event#{partition_seq => Seq},
-                    Events = maps:put(EventId, Stored, maps:get(events, State)),
-                    {State#{count => Count + 1,
-                            events => Events,
-                            idempotency => maps:put(IdemKey, EventId, Idem),
-                            partition_seq => maps:put(Partition, Seq, Seqs)},
-                     {ok, committed, EventId, Partition, Seq}}
+                    append_new_event(Event, EventId, IdemKey, Partition, State)
             end
     end.
 
+append_new_event(Event, EventId, IdemKey, Partition, State) ->
+    Count = maps:get(count, State),
+    Max = maps:get(max_events, State),
+    case Count >= Max of
+        true ->
+            {State, {error, capacity_exceeded}};
+        false ->
+            Seqs = maps:get(partition_seq, State),
+            Seq = maps:get(Partition, Seqs, 0) + 1,
+            Stored = Event#{partition_seq => Seq},
+            Events = maps:put(EventId, Stored, maps:get(events, State)),
+            Idem = maps:put(IdemKey, EventId, maps:get(idempotency, State)),
+            {State#{
+                count => Count + 1,
+                events => Events,
+                idempotency => Idem,
+                partition_seq => maps:put(Partition, Seq, Seqs)
+            }, {ok, committed, EventId, Partition, Seq}}
+    end.
+
+-spec query_event(map(), binary()) -> {ok, map()} | error.
 query_event(State, EventId) ->
     maps:find(EventId, maps:get(events, State)).
 
+-spec query_partition(map(), binary(), pos_integer()) -> [map()].
 query_partition(State, Partition, FromSeq) ->
     Events = maps:values(maps:get(events, State)),
     lists:sort(
-      fun(A, B) -> maps:get(partition_seq, A) =< maps:get(partition_seq, B) end,
-      [E || E <- Events,
-            maps:get(partition_key, E) =:= Partition,
-            maps:get(partition_seq, E) >= FromSeq]).
+        fun(A, B) -> maps:get(partition_seq, A) < maps:get(partition_seq, B) end,
+        [
+            Event
+         || Event <- Events,
+            maps:get(partition_key, Event) =:= Partition,
+            maps:get(partition_seq, Event) >= FromSeq
+        ]
+    ).
 
+-spec overview(map()) -> map().
 overview(State) ->
-    #{event_count => maps:get(count, State),
-      max_events => maps:get(max_events, State),
-      partitions => map_size(maps:get(partition_seq, State))}.
+    #{
+        event_count => maps:get(count, State),
+        max_events => maps:get(max_events, State),
+        partitions => map_size(maps:get(partition_seq, State))
+    }.
 
-validate_event(Event) ->
+validate_event(Event, State) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
-    case lists:all(fun(K) -> maps:is_key(K, Event) end, Required) of
-        false -> {error, missing_required_field};
+    case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
+        false ->
+            {error, missing_required_field};
         true ->
-            case is_binary(maps:get(event_id, Event))
-                 andalso is_binary(maps:get(idempotency_key, Event))
-                 andalso is_binary(maps:get(partition_key, Event))
-                 andalso is_integer(maps:get(schema_version, Event))
-                 andalso maps:get(schema_version, Event) > 0 of
-                true -> ok;
-                false -> {error, invalid_event}
+            EventId = maps:get(event_id, Event),
+            IdemKey = maps:get(idempotency_key, Event),
+            Partition = maps:get(partition_key, Event),
+            SchemaVersion = maps:get(schema_version, Event),
+            EventType = maps:get(event_type, Event),
+            Payload = maps:get(payload, Event),
+            Valid =
+                is_binary(EventId) andalso byte_size(EventId) > 0 andalso
+                is_binary(IdemKey) andalso byte_size(IdemKey) > 0 andalso
+                is_binary(Partition) andalso byte_size(Partition) > 0 andalso
+                is_integer(SchemaVersion) andalso SchemaVersion > 0 andalso
+                is_binary(EventType) andalso byte_size(EventType) > 0 andalso
+                is_binary(Payload),
+            case Valid of
+                false ->
+                    {error, invalid_event};
+                true when byte_size(Payload) > maps:get(max_payload_bytes, State) ->
+                    {error, payload_too_large};
+                true ->
+                    ok
             end
     end.
