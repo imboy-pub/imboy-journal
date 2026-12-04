@@ -1,0 +1,282 @@
+-module(imboy_journal_wal_machine).
+-behaviour(ra_machine).
+
+-export([
+    init/1,
+    apply/3,
+    query_event_metadata/2,
+    query_partition_metadata/4,
+    live_indexes/1,
+    overview/1
+]).
+
+-define(DEFAULT_MAX_EVENTS, 100000).
+-define(DEFAULT_MAX_PAYLOAD_BYTES, 1048576).
+-define(DEFAULT_MAX_READ_PAGE_SIZE, 1000).
+
+%% Prototype state deliberately excludes event payload binaries.
+-spec init(map()) -> map().
+init(Conf) ->
+    #{
+        name => maps:get(name, Conf),
+        required_consumers => lists:usort(maps:get(required_consumers, Conf, [])),
+        max_events => maps:get(max_events, Conf, ?DEFAULT_MAX_EVENTS),
+        max_payload_bytes => maps:get(max_payload_bytes, Conf, ?DEFAULT_MAX_PAYLOAD_BYTES),
+        max_read_page_size => maps:get(max_read_page_size, Conf, ?DEFAULT_MAX_READ_PAGE_SIZE),
+        pending_count => 0,
+        pending_payload_bytes => 0,
+        events => #{},
+        event_ids => #{},
+        idempotency => #{},
+        partition_seq => #{},
+        partition_index => #{},
+        checkpoints => #{}
+    }.
+
+-spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
+apply(Meta, {append, Event}, State) when is_map(Event) ->
+    case validate_event(Event, State) of
+        ok -> append_event(maps:get(index, Meta), Event, State);
+        {error, _} = Error -> {State, Error}
+    end;
+apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
+    read_partition_page(Meta, Partition, FromSeq, Limit, State);
+apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
+    checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
+apply(_Meta, _Command, State) ->
+    {State, {error, unsupported_command}}.
+
+append_event(RaftIndex, Event, State) ->
+    EventId = maps:get(event_id, Event),
+    IdemKey = maps:get(idempotency_key, Event),
+    Partition = maps:get(partition_key, Event),
+    EventHash = crypto:hash(sha256, term_to_binary(Event)),
+    case maps:find(IdemKey, maps:get(idempotency, State)) of
+        {ok, {ExistingId, ExistingHash}} when ExistingHash =:= EventHash ->
+            {State, {ok, duplicate, ExistingId}};
+        {ok, _} ->
+            {State, {error, idempotency_conflict}};
+        error ->
+            case maps:is_key(EventId, maps:get(event_ids, State)) of
+                true ->
+                    {State, {error, event_id_conflict}};
+                false ->
+                    append_new_event(RaftIndex, Event, EventHash, State)
+            end
+    end.
+
+append_new_event(RaftIndex, Event, EventHash, State) ->
+    PendingCount = maps:get(pending_count, State),
+    PendingBytes = maps:get(pending_payload_bytes, State),
+    MaxEvents = maps:get(max_events, State),
+    Payload = maps:get(payload, Event),
+    PayloadBytes = byte_size(Payload),
+    case PendingCount >= MaxEvents of
+        true ->
+            {State, {error, capacity_exceeded}};
+        false ->
+            Seqs = maps:get(partition_seq, State),
+            Partition = maps:get(partition_key, Event),
+            Seq = maps:get(Partition, Seqs, 0) + 1,
+            EventId = maps:get(event_id, Event),
+            IdemKey = maps:get(idempotency_key, Event),
+            Metadata = maps:without([payload], Event)#{
+                partition_seq => Seq,
+                raft_index => RaftIndex,
+                payload_bytes => PayloadBytes,
+                payload_sha256 => EventHash
+            },
+            Events = maps:put(EventId, Metadata, maps:get(events, State)),
+            EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
+            Idempotency = maps:put(IdemKey, {EventId, EventHash}, maps:get(idempotency, State)),
+            PartitionIndex = maps:get(partition_index, State),
+            PartitionEntries = maps:get(Partition, PartitionIndex, #{}),
+            UpdatedEntries = maps:put(Seq, {EventId, RaftIndex}, PartitionEntries),
+            {State#{
+                pending_count => PendingCount + 1,
+                pending_payload_bytes => PendingBytes + PayloadBytes,
+                events => Events,
+                event_ids => EventIds,
+                idempotency => Idempotency,
+                partition_seq => maps:put(Partition, Seq, Seqs),
+                partition_index => maps:put(Partition, UpdatedEntries, PartitionIndex)
+            }, {ok, committed, EventId, Partition, Seq}}.
+    
+read_partition_page(Meta, Partition, FromSeq, Limit, State)
+    when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
+         is_integer(Limit), Limit > 0 ->
+    MaxPageSize = maps:get(max_read_page_size, State),
+    case Limit =< MaxPageSize of
+        false ->
+            {State, {error, page_size_exceeded}};
+        true ->
+            Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+            Events = maps:get(events, State),
+            Entries = page_entries(FromSeq, Limit, Index, Events, []),
+            case Entries of
+                [] ->
+                    {State, {ok, []}};
+                _ ->
+                    RaIndexes = [RaIndex || {_EventId, RaIndex} <- Entries],
+                    From = maps:get(from, Meta, undefined),
+                    Effect = {log, RaIndexes,
+                        fun(Commands) ->
+                            PayloadEvents = decode_append_commands(Commands),
+                            [{reply, From, {wrap_reply, {ok, PayloadEvents}}}]
+                        end},
+                    {State, '$ra_no_reply', [Effect]}
+            end
+    end;
+read_partition_page(_Meta, _Partition, _FromSeq, _Limit, State) ->
+    {State, {error, invalid_page_request}}.
+
+page_entries(_Seq, 0, _Index, _Events, Acc) ->
+    lists:reverse(Acc);
+page_entries(Seq, Remaining, Index, Events, Acc) ->
+    case maps:find(Seq, Index) of
+        {ok, {EventId, RaIndex}} ->
+            case maps:is_key(EventId, Events) of
+                true -> page_entries(Seq + 1, Remaining - 1, Index, Events,
+                                     [{EventId, RaIndex} | Acc]);
+                false -> lists:reverse(Acc)
+            end;
+        error ->
+            lists:reverse(Acc)
+    end.
+
+decode_append_commands(Commands) ->
+    [Event || {append, Event} <- Commands].
+
+checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State)
+    when is_binary(ConsumerId), is_binary(Partition),
+         is_integer(ThroughSeq), ThroughSeq >= 0 ->
+    Required = maps:get(required_consumers, State),
+    case lists:member(ConsumerId, Required) of
+        false ->
+            {State, {error, unknown_consumer}};
+        true ->
+            Current = maps:get({ConsumerId, Partition}, maps:get(checkpoints, State), 0),
+            MaxSeq = maps:get(Partition, maps:get(partition_seq, State), 0),
+            case ThroughSeq >= Current andalso ThroughSeq =< MaxSeq of
+                false ->
+                    {State, {error, invalid_checkpoint}};
+                true ->
+                    Checkpoints = maps:put(
+                        {ConsumerId, Partition}, ThroughSeq, maps:get(checkpoints, State)
+                    ),
+                    State1 = State#{checkpoints => Checkpoints},
+                    {State2, Reclaimed} = reclaim_partition(Partition, State1),
+                    Effects = case Reclaimed of
+                        true -> [{release_cursor, maps:get(index, Meta), State2}];
+                        false -> []
+                    end,
+                    {State2, {ok, checkpointed, ThroughSeq}, Effects}
+            end
+    end;
+checkpoint(_Meta, _ConsumerId, _Partition, _ThroughSeq, State) ->
+    {State, {error, invalid_checkpoint}}.
+
+reclaim_partition(Partition, State) ->
+    Required = maps:get(required_consumers, State),
+    case Required of
+        [] ->
+            {State, false};
+        _ ->
+            Checkpoints = maps:get(checkpoints, State),
+            Values = [maps:get({Consumer, Partition}, Checkpoints, 0) || Consumer <- Required],
+            SafeThrough = lists:min(Values),
+            reclaim_through(Partition, SafeThrough, State)
+    end.
+
+reclaim_through(_Partition, 0, State) ->
+    {State, false};
+reclaim_through(Partition, ThroughSeq, State) ->
+    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+    Events0 = maps:get(events, State),
+    {Index1, Events1, CountRemoved, BytesRemoved} =
+        maps:fold(
+            fun(Seq, {EventId, _RaIndex}, {IdxAcc, EvAcc, CountAcc, BytesAcc})
+                when Seq =< ThroughSeq ->
+                    case maps:take(EventId, EvAcc) of
+                        {Metadata, EvRest} ->
+                            {maps:remove(Seq, IdxAcc), EvRest, CountAcc + 1,
+                             BytesAcc + maps:get(payload_bytes, Metadata)};
+                        error ->
+                            {maps:remove(Seq, IdxAcc), EvAcc, CountAcc, BytesAcc}
+                    end;
+               (Seq, _Entry, Acc) ->
+                    Acc
+            end,
+            {Index, Events0, 0, 0},
+            Index
+        ),
+    PartitionIndex0 = maps:get(partition_index, State),
+    PartitionIndex1 = case map_size(Index1) of
+        0 -> maps:remove(Partition, PartitionIndex0);
+        _ -> maps:put(Partition, Index1, PartitionIndex0)
+    end,
+    {State#{
+        events => Events1,
+        partition_index => PartitionIndex1,
+        pending_count => maps:get(pending_count, State) - CountRemoved,
+        pending_payload_bytes => maps:get(pending_payload_bytes, State) - BytesRemoved
+    }, CountRemoved > 0}.
+
+-spec query_event_metadata(binary(), map()) -> {ok, map()} | error.
+query_event_metadata(EventId, State) ->
+    maps:find(EventId, maps:get(events, State)).
+
+-spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) -> [map()].
+query_partition_metadata(Partition, FromSeq, Limit, State) ->
+    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+    Events = maps:get(events, State),
+    [maps:get(EventId, Events) || {EventId, _} <-
+        page_entries(FromSeq, Limit, Index, Events, [])].
+
+-spec live_indexes(map()) -> [non_neg_integer()].
+live_indexes(State) ->
+    lists:sort(lists:usort([
+        RaIndex
+     || Entries <- maps:values(maps:get(partition_index, State)),
+        {_Seq, {_EventId, RaIndex}} <- maps:to_list(Entries)
+    ])).
+
+-spec overview(map()) -> map().
+overview(State) ->
+    #{
+        pending_count => maps:get(pending_count, State),
+        pending_payload_bytes => maps:get(pending_payload_bytes, State),
+        retained_events => map_size(maps:get(events, State)),
+        partitions => map_size(maps:get(partition_seq, State)),
+        required_consumers => maps:get(required_consumers, State)
+    }.
+
+validate_event(Event, State) ->
+    Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
+    case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
+        true -> {error, reserved_field};
+        false ->
+            case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
+                false -> {error, missing_required_field};
+                true ->
+                    EventId = maps:get(event_id, Event),
+                    IdemKey = maps:get(idempotency_key, Event),
+                    Partition = maps:get(partition_key, Event),
+                    SchemaVersion = maps:get(schema_version, Event),
+                    EventType = maps:get(event_type, Event),
+                    Payload = maps:get(payload, Event),
+                    Valid =
+                        is_binary(EventId) andalso byte_size(EventId) > 0 andalso
+                        is_binary(IdemKey) andalso byte_size(IdemKey) > 0 andalso
+                        is_binary(Partition) andalso byte_size(Partition) > 0 andalso
+                        is_integer(SchemaVersion) andalso SchemaVersion > 0 andalso
+                        is_binary(EventType) andalso byte_size(EventType) > 0 andalso
+                        is_binary(Payload),
+                    case Valid of
+                        false -> {error, invalid_event};
+                        true when byte_size(Payload) > maps:get(max_payload_bytes, State) ->
+                            {error, payload_too_large};
+                        true -> ok
+                    end
+            end
+    end.
