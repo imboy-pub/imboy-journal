@@ -14,6 +14,7 @@
 -define(DEFAULT_MAX_EVENTS, 100000).
 -define(DEFAULT_MAX_PAYLOAD_BYTES, 1048576).
 -define(DEFAULT_MAX_READ_PAGE_SIZE, 1000).
+-define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Prototype state deliberately excludes event payload binaries.
 -spec init(map()) -> map().
@@ -24,6 +25,9 @@ init(Conf) ->
         max_events => maps:get(max_events, Conf, ?DEFAULT_MAX_EVENTS),
         max_payload_bytes => maps:get(max_payload_bytes, Conf, ?DEFAULT_MAX_PAYLOAD_BYTES),
         max_read_page_size => maps:get(max_read_page_size, Conf, ?DEFAULT_MAX_READ_PAGE_SIZE),
+        max_pending_payload_bytes => maps:get(
+            max_pending_payload_bytes, Conf, ?DEFAULT_MAX_PENDING_PAYLOAD_BYTES
+        ),
         pending_count => 0,
         pending_payload_bytes => 0,
         events => #{},
@@ -71,10 +75,13 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
     MaxEvents = maps:get(max_events, State),
     Payload = maps:get(payload, Event),
     PayloadBytes = byte_size(Payload),
-    case PendingCount >= MaxEvents of
-        true ->
-            {State, {error, capacity_exceeded}};
-        false ->
+    MaxPendingBytes = maps:get(max_pending_payload_bytes, State),
+    case {PendingCount >= MaxEvents, PendingBytes + PayloadBytes =< MaxPendingBytes} of
+        {true, _} ->
+            {State, {error, {capacity_exceeded, event_count}}};
+        {false, false} ->
+            {State, {error, {capacity_exceeded, payload_bytes}}};
+        {false, true} ->
             Seqs = maps:get(partition_seq, State),
             Partition = maps:get(partition_key, Event),
             Seq = maps:get(Partition, Seqs, 0) + 1,
@@ -250,6 +257,7 @@ overview(State) ->
     #{
         pending_count => maps:get(pending_count, State),
         pending_payload_bytes => maps:get(pending_payload_bytes, State),
+        max_pending_payload_bytes => maps:get(max_pending_payload_bytes, State),
         retained_events => map_size(maps:get(events, State)),
         partitions => map_size(maps:get(partition_seq, State)),
         required_consumers => maps:get(required_consumers, State)
