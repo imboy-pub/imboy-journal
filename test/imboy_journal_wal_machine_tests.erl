@@ -60,6 +60,60 @@ checkpoint_requires_all_consumers_test() ->
     ?assertEqual(0, maps:get(pending_count, S3)),
     ?assertEqual(0, maps:get(pending_payload_bytes, S3)).
 
+checkpoint_reclaims_only_the_checkpointed_partition_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        required_consumers => [<<"pg">>]
+    }),
+    EventA = event(<<"event-a">>, <<"key-a">>, <<"partition-a">>, <<"payload-a">>),
+    EventB = event(<<"event-b">>, <<"key-b">>, <<"partition-b">>, <<"payload-bb">>),
+    {S1, {ok, committed, <<"event-a">>, <<"partition-a">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 10}, {append, EventA}, S0),
+    {S2, {ok, committed, <<"event-b">>, <<"partition-b">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 11}, {append, EventB}, S1),
+    {S3, {ok, checkpointed, 1}, [{release_cursor, 12, S3}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 12},
+            {checkpoint, <<"pg">>, <<"partition-a">>, 1},
+            S2
+        ),
+    ?assertEqual([11], imboy_journal_wal_machine:live_indexes(S3)),
+    ?assertEqual(1, maps:get(pending_count, S3)),
+    ?assertEqual(byte_size(<<"payload-bb">>), maps:get(pending_payload_bytes, S3)),
+    {ok, MetadataB} =
+        imboy_journal_wal_machine:query_event_metadata(<<"event-b">>, S3),
+    ?assertNot(maps:is_key(payload, MetadataB)),
+    {S4, {ok, checkpointed, 1}, [{release_cursor, 13, S4}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 13},
+            {checkpoint, <<"pg">>, <<"partition-b">>, 1},
+            S3
+        ),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S4)),
+    ?assertEqual(0, maps:get(pending_count, S4)),
+    ?assertEqual({ok, duplicate, <<"event-a">>},
+        element(2, imboy_journal_wal_machine:apply(#{index => 14}, {append, EventA}, S4))).
+
+checkpoint_rejects_regression_and_unknown_consumers_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        required_consumers => [<<"pg">>]
+    }),
+    E = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 1}, {append, E}, S0),
+    {S2, {ok, checkpointed, 1}, _} =
+        imboy_journal_wal_machine:apply(
+            #{index => 2}, {checkpoint, <<"pg">>, <<"partition-1">>, 1}, S1
+        ),
+    {S2, {error, invalid_checkpoint}} =
+        imboy_journal_wal_machine:apply(
+            #{index => 3}, {checkpoint, <<"pg">>, <<"partition-1">>, 0}, S2
+        ),
+    {S2, {error, unknown_consumer}} =
+        imboy_journal_wal_machine:apply(
+            #{index => 4}, {checkpoint, <<"unknown">>, <<"partition-1">>, 1}, S2
+        ).
+
 pending_payload_byte_budget_is_enforced_test() ->
     S0 = imboy_journal_wal_machine:init(#{
         name => test,
