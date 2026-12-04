@@ -52,7 +52,7 @@
 
 - `max_events` counts Journal events in the current state machine. It is a hard prototype cap; appends are rejected when reached. It is not a time-based retention policy.
 - `max_payload_bytes` is measured using binary byte size, not character count.
-- `default_timeout` is expressed in milliseconds. It is currently a reserved configuration value and is not wired into the public API; callers must pass an explicit timeout.
+- `default_timeout` is expressed in milliseconds. `append/1`, `get_event/1`, and `read_partition/2` use it; overloads with an explicit timeout override it. Startup rejects non-positive or non-integer values.
 
 **中文：** `mode=single` 是当前唯一已实现的启动模式。`mode=cluster` 目前明确返回 `cluster_mode_not_implemented`，不得用于生产部署。`max_events` 是当前原型状态机的硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝，直到未来实现安全回收。
 
@@ -85,7 +85,19 @@ Typical Ra result shape:
 
 **Important:** A timeout is an unknown outcome. Retry with the same idempotency key; do not generate a new key for the same logical event. The current API passes through Ra's raw result and does not yet normalize all result variants.
 
-**重要：** 超时代表结果未知。必须使用相同幂等键重试；同一逻辑事件不得重新生成幂等键。当前 API 透传 Ra 原始结果，尚未统一归一化所有返回类型。
+**重要：** 超时代表结果未知。必须使用相同幂等键重试；同一逻辑事件不得重新生成幂等键。当前 API 透传 Ra 原始结果，尚未统一归一化所有返回类型。`append/1` 使用配置项 `default_timeout`；`append/2` 使用显式毫秒超时。
+
+### 默认超时 API / Default-timeout API
+
+- `append(Event)`：使用 `default_timeout`。
+- `get_event(EventId)`：使用 `default_timeout`。
+- `read_partition(Partition, FromSeq)`：使用 `default_timeout`。
+- 对应的显式 Timeout 重载允许调用方覆盖默认值。
+
+- `append(Event)`: uses `default_timeout`.
+- `get_event(EventId)`: uses `default_timeout`.
+- `read_partition(Partition, FromSeq)`: uses `default_timeout`.
+- Overloads accepting an explicit timeout allow callers to override the configured default.
 
 ### `get_event(EventId, Timeout)`
 
