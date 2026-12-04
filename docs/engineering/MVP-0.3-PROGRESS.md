@@ -59,3 +59,9 @@
 **中文：** 在第 9 项端到端演练和全部必要故障门通过之前，不得宣称 IMBoy 已实现“PostgreSQL 停机 30 分钟，核心聊天可靠运行”。
 
 **English:** Do not claim that IMBoy can reliably keep core chat running during a 30-minute PostgreSQL outage until the end-to-end drill in item 9 and all required fault gates have passed.
+## 6. 最新 CI / Latest CI
+
+- [Journal CI run 47260820878](https://github.com/imboy-pub/imboy-journal/actions/runs/47260820878), commit `f946972a7ee1ab02a730377d2035830159f2966f`.
+- OTP 28: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
+- Scope remains state-machine unit tests and static checks. No real Ra node, disk restart, quorum, PostgreSQL projector, or outage drill was run.
