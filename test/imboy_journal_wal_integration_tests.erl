@@ -34,7 +34,10 @@ wal_payload_read_and_checkpoint_recovery() ->
             uid => atom_to_binary(ClusterName, utf8),
             initial_members => [ServerId],
             machine => MachineConf,
-            log_init_args => #{min_snapshot_interval => 0}
+            log_init_args => #{
+                uid => atom_to_binary(ClusterName, utf8),
+                min_snapshot_interval => 0
+            }
         },
         {ok, [ServerId], []} = ra:start_cluster(SystemName, [ServerConfig]),
         Event1 = event(<<"wal-event-1">>, <<"wal-key-1">>, <<"conversation-1">>, <<"ciphertext-1">>),
