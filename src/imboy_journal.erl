@@ -13,6 +13,7 @@
     read_partition_page/4,
     checkpoint/3,
     checkpoint/4,
+    checkpoint_position/2,
     storage_engine/0,
     health/0,
     health/1,
@@ -122,6 +123,23 @@ checkpoint(ConsumerId, Partition, ThroughSeq, Timeout) ->
             )
     end.
 
+-spec checkpoint_position(binary(), binary()) -> term().
+checkpoint_position(ConsumerId, Partition) ->
+    case storage_engine() of
+        legacy ->
+            {error, unsupported_storage_engine};
+        wal ->
+            with_server(
+                fun(ServerId) ->
+                    ra:leader_query(
+                        ServerId,
+                        {imboy_journal_wal_machine, query_checkpoint, [ConsumerId, Partition]},
+                        default_timeout()
+                    )
+                end
+            )
+    end.
+
 -spec storage_engine() -> legacy | wal.
 storage_engine() ->
     application:get_env(imboy_journal, storage_engine, legacy).
@@ -151,7 +169,9 @@ with_server(Fun) ->
 
 validate(Event) when is_map(Event) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
-    case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
+    case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
+        true -> {error, reserved_field};
+        false -> case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
         true -> ok;
         false -> {error, missing_required_field}
     end;
