@@ -124,7 +124,7 @@ wal_payload_read_and_checkpoint_recovery() ->
                  [<<"pg_projector">>, <<"conversation-1">>]},
                 5000
             ),
-        {ok, {ok, duplicate, <<"wal-event-2">>}, _} =
+        {ok, {ok, duplicate, <<"wal-event-2">>, <<"conversation-1">>, 2}, _} =
             ra:process_command(ServerId, {append, Event2}, 5000)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
