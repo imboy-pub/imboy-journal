@@ -64,7 +64,9 @@ get_event(ServerId, EventId, Timeout) ->
         legacy ->
             ra:leader_query(ServerId, {imboy_journal_machine, query_event, [EventId]}, Timeout);
         wal ->
-            ra:process_command(ServerId, {read_event, EventId}, Timeout)
+            wal_read_command(ServerId, fun(Ref) ->
+                {read_event, EventId, self(), Ref}
+            end, Timeout)
     end.
 
 -spec read_partition(binary(), pos_integer()) -> term().
@@ -85,11 +87,9 @@ read_partition(ServerId, Partition, FromSeq, Timeout) ->
                 Timeout
             );
         wal ->
-            ra:process_command(
-                ServerId,
-                {read_partition_page, Partition, FromSeq, max_read_page_size()},
-                Timeout
-            )
+            wal_read_command(ServerId, fun(Ref) ->
+                {read_partition_page, Partition, FromSeq, max_read_page_size(), self(), Ref}
+            end, Timeout)
     end.
 
 -spec read_partition_page(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
