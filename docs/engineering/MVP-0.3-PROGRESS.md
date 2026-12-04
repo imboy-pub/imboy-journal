@@ -572,3 +572,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - This prevents sequence-origin metadata from living only in BEAM memory/config and provides a durable basis for the previously added affine sequence mapping function.
 - Still missing: transactional repository that computes high-water across staging/formal/archive, drains and fences legacy accepts, activates the mapping, PG projection callback + atomic checkpoint, Delivery Consumer, Offline Reader, Authorization Lease, and real PG outage drill.
 - Backend branch commits include migration up `a2e995c754d92cc8dc7fc37c6484e879077686c1`, down `b4d0dfa270cb590e43674aac8ac8433de35722b9`, and cutover contract update. Backend CI has not yet been verified for these commits.
+## 63. Backend cutover repository and legacy C2C writer fencing / Backend 切换 Repository 与旧写入 fencing
+
+- Backend adds `msg_journal_c2c_cutover_repo:prepare/4`, `activate/2`, and `active_mapping/1`.
+- `prepare/4` takes the same per-conversation transaction advisory lock as the existing PostgreSQL C2C sequence allocator and computes the high-water mark across the sequence counter, staging, formal message, and archive tables before persisting/verifying a prepared mapping.
+- `activate/2` takes that same lock before switching `prepared -> active`, so it waits for in-flight legacy accepts to finish. The existing `personal_message_order_repo:stage_tx/5` now checks the active mapping under the lock and refuses further legacy PostgreSQL C2C acceptance.
+- This closes the legacy-writer side of the split-brain window. The Journal acceptance path still does not enforce the active epoch, and no PostgreSQL projector callback/atomic checkpoint transaction exists yet.
+- No live PostgreSQL integration tests or Backend CI have run for this increment. Keep Journal C2C acceptance disabled until prepare/activate/fencing and crash-recovery tests pass.
