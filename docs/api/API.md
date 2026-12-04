@@ -23,6 +23,37 @@
 ]}.
 ```
 
+### 配置项说明 / Configuration details
+
+| 参数 / Parameter | 单位 / Unit | 说明 / Meaning |
+|---|---|---|
+| `data_dir` | 路径 / Path | Journal 数据根目录；支持相对路径和绝对路径 |
+| `max_events` | 条 / Events | 当前状态机事件总数硬上限，不是保留天数 |
+| `max_payload_bytes` | Byte | 单条事件 payload 的最大二进制字节数；1,048,576 Byte = 1 MiB |
+| `default_timeout` | 毫秒 / ms | 预期默认 Ra 操作等待时间；当前公共 API 尚未读取此配置，调用方仍须显式传入 Timeout |
+
+**`data_dir` 路径解析 / Path resolution**
+
+**中文：** Journal 启动时调用 `filename:absname(DataDir0)`。因此：
+- 相对路径相对于 BEAM OS 进程的当前工作目录（CWD），不是 `sys.config`、`.app` 或源码文件所在目录。
+- 绝对路径可以直接使用。
+- 例如进程 CWD 为 `/opt/imboy`，配置 `data/imboy_journal`，解析结果为 `/opt/imboy/data/imboy_journal`。
+- Ra 实际数据目录为 `<data_dir>/ra`，WAL 目录为 `<data_dir>/ra/wal`。
+- 生产环境建议配置绝对路径，并确保目录位于持久化磁盘/卷且运行用户具有读写权限。
+
+**English:** Journal resolves the configured path with `filename:absname(DataDir0)` at startup:
+- Relative paths are resolved against the BEAM OS process current working directory (CWD), not the location of `sys.config`, the `.app` file, or source files.
+- Absolute paths are supported directly.
+- For example, with CWD `/opt/imboy` and `data/imboy_journal`, the resolved path is `/opt/imboy/data/imboy_journal`.
+- Ra data is stored under `<data_dir>/ra`; WAL is under `<data_dir>/ra/wal`.
+- Production deployments should use an absolute path on persistent storage and grant the service account read/write access.
+
+**容量和超时 / Capacity and timeout**
+
+- `max_events` counts Journal events in the current state machine. It is a hard prototype cap; appends are rejected when reached. It is not a time-based retention policy.
+- `max_payload_bytes` is measured using binary byte size, not character count.
+- `default_timeout` is expressed in milliseconds. It is currently a reserved configuration value and is not wired into the public API; callers must pass an explicit timeout.
+
 **中文：** `mode=single` 是当前唯一已实现的启动模式。`mode=cluster` 目前明确返回 `cluster_mode_not_implemented`，不得用于生产部署。`max_events` 是当前原型状态机的硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝，直到未来实现安全回收。
 
 **English:** `mode=single` is the only implemented startup mode at present. `mode=cluster` explicitly returns `cluster_mode_not_implemented` and must not be used in production. `max_events` is the current prototype state-machine hard cap, not a log-retention/compaction policy; durable appends are rejected at the cap until safe reclamation is implemented.
