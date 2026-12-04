@@ -89,6 +89,13 @@ wal_payload_read_and_checkpoint_recovery() ->
                  [<<"conversation-1">>, 1, 10]},
                 5000
             ),
+        {ok, {_Meta6, 2}, _} =
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_wal_machine, query_checkpoint,
+                 [<<"pg_projector">>, <<"conversation-1">>]},
+                5000
+            ),
         {ok, {ok, duplicate, <<"wal-event-2">>}, _} =
             ra:process_command(ServerId, {append, Event2}, 5000)
     after
