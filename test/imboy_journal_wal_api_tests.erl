@@ -50,7 +50,10 @@ wal_engine_is_available_through_public_api() ->
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
         ok = application:set_env(imboy_journal, storage_engine, legacy),
-        ?assertMatch({error, _}, imboy_journal_sup:start_link())
+        ?assertEqual(
+            {stop, {storage_engine_mismatch, <<"wal">>, <<"legacy">>}},
+            imboy_journal_cluster:init([])
+        )
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir),
