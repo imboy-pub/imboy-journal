@@ -16,6 +16,7 @@
 | [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | 目标故障测试与验收标准 | 已建立，未全部执行 |
 | [Ra Compatibility](./engineering/RA-VERSION-COMPATIBILITY.md) | Ra 3.3.0 版本与 CI 证据 | 持续更新 |
 | [MVP 0.3 Progress](./engineering/MVP-0.3-PROGRESS.md) | 已完成工作、阻塞项和真实 CI 证据 | 持续更新 |
+| [WAL Payload Prototype](./engineering/WAL-PAYLOAD-PROTOTYPE.md) | Ra WAL 正文存储、消费者 checkpoint 和容量原型 | 实验性，未生产启用 |
 
 ## English
 
@@ -33,3 +34,4 @@
 | [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | Target fault tests and acceptance criteria | Created; not all tests executed |
 | [Ra Compatibility](./engineering/RA-VERSION-COMPATIBILITY.md) | Ra 3.3.0 version and CI evidence | Maintained |
 | [MVP 0.3 Progress](./engineering/MVP-0.3-PROGRESS.md) | Completed work, blockers, and actual CI evidence | Maintained |
+| [WAL Payload Prototype](./engineering/WAL-PAYLOAD-PROTOTYPE.md) | Ra WAL payload storage, consumer checkpoints, and capacity prototype | Experimental; not production-enabled |
