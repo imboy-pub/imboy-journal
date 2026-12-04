@@ -114,3 +114,11 @@ Do not switch the default Journal machine or integrate Backend against this prot
 7. The 30-minute PostgreSQL outage and catch-up drill passes.
 
 以下门禁全部通过前，不得将默认 Journal machine 切换为该原型，也不得让 Backend 生产接入：证明 Snapshot 仅含元数据；证明 Ra 只回收所有必要消费者安全水位以下的日志；通过重启和 Leader 切换测试；覆盖多消费者、多分片；验证持久化磁盘容量和背压；完成 Backend C2C 与 PG Projector 集成；通过 PG 停机 30 分钟演练。
+
+## 7. Latest snapshot and physical log-reclamation evidence / 最新 Snapshot 与物理日志回收证据
+
+- CI run: [47274081649](https://github.com/imboy-pub/imboy-journal/actions/runs/47274081649), commit `aa1770bb0046ec2d1055b66d87bf801967fbccf8`.
+- OTP 28 and OTP 29: compile PASS; EUnit 19 tests / 0 failures; xref PASS.
+- The real Ra integration test now waits for the snapshot after the required consumer checkpoint and asserts `snapshot_index >= 5` and `num_segments = 0` before restarting the Ra system.
+- After restart, the test verifies reclaimed event metadata is absent, live indexes are empty, the committed consumer checkpoint remains at sequence 2, and duplicate append remains deduplicated.
+- This is evidence for a one-member Ra system on CI local disk. It is not yet proof of replicated snapshot installation/reclamation on three members or consumer retry during leader failover.
