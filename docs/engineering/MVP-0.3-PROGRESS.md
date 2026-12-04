@@ -133,3 +133,11 @@
 - Cluster bootstrap configuration and readiness code compiled and passed the current unit/static CI: [run 47264657140](https://github.com/imboy-pub/imboy-journal/actions/runs/47264657140), commit `f45729cec0cbdfeeb28bb791884a8090dba4c4e8`.
 - OTP 28 and OTP 29: compile PASS, EUnit PASS, xref PASS.
 - This CI does not start three distributed Erlang nodes. Real cluster formation, quorum, failover, minority partition, and independent node restart remain NOT_TESTED.
+## 15. Journal Application 三节点集成与 Follower 故障 / Three-member application integration and follower failure
+
+- Workflow: [Journal CI run 47265240701](https://github.com/imboy-pub/imboy-journal/actions/runs/47265240701)
+- Commit: `551ae331dd43b7dd34b28657c28157b1dd5651a0`
+- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- `imboy_journal_cluster_mode_tests` starts two real peer BEAM nodes plus the test node, starts Journal applications on all three, lets the seed bootstrap the configured three-member cluster, commits an event, stops one follower peer, then commits a second event through the remaining quorum.
+- This validates the Journal application's three-member bootstrap and continued commit after one BEAM peer is stopped, all on one CI host. It does not prove three independent physical failure domains, minority network partition behaviour, leader loss, disk/power failure, or independent peer restart.
