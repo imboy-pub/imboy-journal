@@ -182,11 +182,13 @@ read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State)
                 false ->
                     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
                     Events = maps:get(events, State),
-                    Entries = page_entries(FromSeq, Limit, Index, Events, []),
-                    case Entries of
-                        [] ->
+                    MaxSeq = maps:get(Partition, maps:get(partition_seq, State), 0),
+                    case page_entries(FromSeq, Limit, MaxSeq, Index, Events, []) of
+                        {error, _} = Error ->
+                            {State, Error};
+                        {ok, []} ->
                             {State, {ok, []}};
-                        _ ->
+                        {ok, Entries} ->
                             RaIndexes = [RaIndex || {_Seq, _EventId, RaIndex} <- Entries],
                             EventPositions = [{Seq, EventId} || {Seq, EventId, _RaIndex} <- Entries],
                             Effect = {log, RaIndexes,
@@ -205,20 +207,24 @@ read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State)
 read_partition_page(_Meta, _Partition, _FromSeq, _Limit, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_page_request}}.
 
-page_entries(_Seq, 0, _Index, _Events, Acc) ->
-    lists:reverse(Acc);
-page_entries(Seq, Remaining, Index, Events, Acc) ->
+page_entries(_Seq, 0, _MaxSeq, _Index, _Events, Acc) ->
+    {ok, lists:reverse(Acc)};
+page_entries(Seq, _Remaining, MaxSeq, _Index, _Events, Acc) when Seq > MaxSeq ->
+    {ok, lists:reverse(Acc)};
+page_entries(Seq, Remaining, MaxSeq, Index, Events, Acc) ->
     case gb_trees:lookup(Seq, Index) of
         {value, {EventId, RaIndex}} ->
             case maps:is_key(EventId, Events) of
-                true -> page_entries(Seq + 1, Remaining - 1, Index, Events,
-                                     [{Seq, EventId, RaIndex} | Acc]);
-                false -> lists:reverse(Acc)
+                true ->
+                    page_entries(Seq + 1, Remaining - 1, MaxSeq, Index, Events,
+                                 [{Seq, EventId, RaIndex} | Acc]);
+                false ->
+                    {error, {sequence_metadata_missing, Seq, EventId}}
             end;
         none ->
-            lists:reverse(Acc);
+            {error, {sequence_index_gap, Seq, MaxSeq}};
         error ->
-            lists:reverse(Acc)
+            {error, {sequence_index_error, Seq}}
     end.
 
 decode_append_commands(Commands, EventPositions) when length(Commands) =:= length(EventPositions) ->
@@ -344,8 +350,12 @@ query_checkpoint(ConsumerId, Partition, State) ->
 query_partition_metadata(Partition, FromSeq, Limit, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events = maps:get(events, State),
-    [maps:get(EventId, Events) || {_Seq, EventId, _RaIndex} <-
-        page_entries(FromSeq, Limit, Index, Events, [])].
+    MaxSeq = maps:get(Partition, maps:get(partition_seq, State), 0),
+    case page_entries(FromSeq, Limit, MaxSeq, Index, Events, []) of
+        {ok, Entries} ->
+            [maps:get(EventId, Events) || {_Seq, EventId, _RaIndex} <- Entries];
+        {error, _} = Error -> Error
+    end.
 
 -spec live_indexes(map()) -> [non_neg_integer()].
 live_indexes(State) ->
