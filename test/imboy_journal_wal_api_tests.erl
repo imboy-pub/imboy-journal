@@ -47,10 +47,14 @@ wal_engine_is_available_through_public_api() ->
         {ok, {_Meta2, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>}, _} = imboy_journal:append(Event),
-        stop_supervisor(Sup2)
+        stop_supervisor(Sup2),
+        ok = ra_system:stop(SystemName),
+        ok = application:set_env(imboy_journal, storage_engine, legacy),
+        ?assertMatch({error, _}, imboy_journal_sup:start_link())
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
-        _ = file:del_dir_r(DataDir)
+        _ = file:del_dir_r(DataDir),
+        _ = application:set_env(imboy_journal, storage_engine, legacy)
     end.
 
 stop_supervisor(Sup) ->
