@@ -57,7 +57,7 @@ wal_engine_is_available_through_public_api() ->
         unlink(Sup2),
         {ok, {_Meta2, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
-        {ok, {ok, duplicate, <<"api-event-1">>}, _} = imboy_journal:append(Event),
+        {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
         ok = application:set_env(imboy_journal, storage_engine, legacy),
