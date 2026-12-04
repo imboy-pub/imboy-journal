@@ -16,6 +16,8 @@
     {mode, single},
     {ra_system, imboy_journal},
     {cluster_name, imboy_journal},
+    {cluster_members, []},
+    {cluster_seed_node, undefined},
     {data_dir, "data/imboy_journal"},
     {max_events, 100000},
     {max_payload_bytes, 1048576},
@@ -55,9 +57,9 @@
 - `max_payload_bytes` is measured using binary byte size, not character count.
 - `default_timeout` is expressed in milliseconds. `append/1`, `get_event/1`, and `read_partition/2` use it; overloads with an explicit timeout override it. Startup rejects non-positive or non-integer values.
 
-**中文：** `mode=single` 是当前唯一已实现的启动模式。`mode=cluster` 目前明确返回 `cluster_mode_not_implemented`，不得用于生产部署。`max_events` 是当前原型状态机的硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝，直到未来实现安全回收。
+**中文：** `mode=single` 启动本机一成员 Ra。`mode=cluster` 当前实现三成员配置：每个成员节点先启动 Journal Application 和本地 Ra System，再启动配置的 seed 节点，由 seed 引导三成员集群。`cluster_members` 必须是三个完整 Erlang node 名称组成的 atom 列表，`cluster_seed_node` 必须属于该列表；每个节点使用本地持久化 `data_dir`。该引导路径已经通过编译和静态检查，但真实三节点运行、故障切换和重启测试尚未通过，暂不得宣称 HA 已验证。`max_events` 是当前状态机硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝。
 
-**English:** `mode=single` is the only implemented startup mode at present. `mode=cluster` explicitly returns `cluster_mode_not_implemented` and must not be used in production. `max_events` is the current prototype state-machine hard cap, not a log-retention/compaction policy; durable appends are rejected at the cap until safe reclamation is implemented.
+**English:** `mode=single` starts a one-member local Ra cluster. `mode=cluster` currently implements a three-member configuration: start the Journal application and local Ra system on each member first, then start the configured seed node to bootstrap the three-member cluster. `cluster_members` must be a list of three full Erlang node-name atoms, and `cluster_seed_node` must be one of them; each node uses its own persistent `data_dir`. This bootstrap path has passed compilation and static checks, but real three-node operation, failover, and restart tests have not yet passed, so HA must not be claimed as verified. `max_events` remains a hard state-machine cap, not a log-retention/compaction policy; durable appends are rejected when reached.
 
 ## 3. API / 接口
 
