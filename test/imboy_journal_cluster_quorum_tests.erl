@@ -6,6 +6,7 @@ three_member_cluster_commits_with_one_follower_down_test_() ->
 
 three_member_cluster_commits_with_one_follower_down() ->
     ok = ensure_distribution(),
+    ok = application:set_env(imboy_journal, storage_engine, legacy),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_quorum_system_" ++ Suffix),
     ClusterName = list_to_atom("journal_quorum_cluster_" ++ Suffix),
