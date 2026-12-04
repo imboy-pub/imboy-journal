@@ -87,7 +87,7 @@ The integration test exercises a real single-member Ra System:
 5. Commit the required consumer checkpoint.
 6. Verify metadata and live indexes are removed only after checkpoint.
 7. Restart the Ra System using the same data directory.
-8. Verify the checkpoint and deduplication state recover.
+8. Verify the checkpoint query and deduplication state recover.
 
 真实单节点 Ra System 集成测试执行：提交两条消息、通过 WAL effect 读回正文、验证状态机不含 payload、验证 live indexes、提交消费者 checkpoint、验证安全水位后元数据回收、使用原数据目录重启，并验证 checkpoint 和幂等状态恢复。
 
