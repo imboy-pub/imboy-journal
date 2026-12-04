@@ -215,3 +215,9 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - Storage-engine marker prevents in-place legacy/WAL format switching; cluster seed verifies all configured members agree on storage engine and WAL consumer/budget settings.
 - The public API integration test covers append, WAL read effects, checkpoint, reclaimed sequence errors, Ra System restart, checkpoint recovery, and duplicate retry.
 - Still not production-ready: PostgreSQL projector/transactional checkpoint, actual Backend C2C integration, bounded dedup tombstone retention, physical disk-watermark admission/backpressure, three-member WAL snapshot transfer, leader failover during WAL read, and 30-minute PostgreSQL outage drill.
+## 23. Projector 所需的分片发现与容量查询 / Partition discovery and capacity APIs for the projector
+
+- Added `imboy_journal:list_partitions/0`, returning each committed partition's last sequence so a consumer can discover partitions and resume from its own checkpoint + 1.
+- Added `imboy_journal:overview/0` to expose state-machine capacity counters and configured limits for operational monitoring.
+- Both legacy and WAL state machines expose partition watermarks; WAL overview includes pending event count, logical payload bytes, retained metadata, partition count, and required consumer IDs.
+- The PostgreSQL projector is not implemented yet; these APIs establish the minimal discovery/monitoring contract it needs.
