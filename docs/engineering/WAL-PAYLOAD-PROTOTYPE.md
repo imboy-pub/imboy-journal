@@ -122,3 +122,12 @@ Do not switch the default Journal machine or integrate Backend against this prot
 - The real Ra integration test now waits for the snapshot after the required consumer checkpoint and asserts `snapshot_index >= 5` and `num_segments = 0` before restarting the Ra system.
 - After restart, the test verifies reclaimed event metadata is absent, live indexes are empty, the committed consumer checkpoint remains at sequence 2, and duplicate append remains deduplicated.
 - This is evidence for a one-member Ra system on CI local disk. It is not yet proof of replicated snapshot installation/reclamation on three members or consumer retry during leader failover.
+## 8. Explicit reclaimed-range semantics and remaining metadata growth / 已回收序号语义与剩余元数据增长
+
+**中文：** 新增 `reclaimed_through` 分片水位。若消费者请求的 `FromSeq` 小于或等于该分片已回收水位，WAL page read 返回 `{error, {sequence_reclaimed, ThroughSeq}}`，不再把“数据已回收”伪装成正常空页。消费者必须从持久化 checkpoint 的下一序号继续读取。
+
+**English:** Added a per-partition `reclaimed_through` watermark. If a consumer requests a `FromSeq` at or below the reclaimed watermark, a WAL page read returns `{error, {sequence_reclaimed, ThroughSeq}}` rather than disguising reclaimed data as a normal empty page. Consumers must resume from the next sequence after their durable checkpoint.
+
+**剩余限制 / Remaining limitation:** `idempotency` and `event_ids` exact tombstone maps are intentionally retained after payload reclamation so late retries cannot silently create duplicate messages. They currently have no bounded expiry/compaction policy, so metadata memory still grows with lifetime accepted events. A producer retry-horizon contract and safe dedup-tombstone retention policy are required before production capacity claims.
+
+The exact `idempotency` and `event_ids` tombstone maps are intentionally retained after payload reclamation so late retries cannot silently create duplicate messages. They currently have no bounded expiry/compaction policy, so metadata memory still grows with lifetime accepted events. A producer retry-horizon contract and safe dedup-tombstone retention policy are required before production capacity claims.
