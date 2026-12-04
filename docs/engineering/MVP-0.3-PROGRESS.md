@@ -289,3 +289,10 @@ Review of Ra v3.3.0 `ra:start_cluster/4` and `ra:start_server/5` shows that each
 Removed independent `ra:start_server/5` from the fresh non-seed path. Non-seed nodes now start their Ra System and wait; the seed alone invokes `ra:start_or_restart_cluster/4` and assigns the initial member identity set consistently. This should address fresh cluster formation. It does not yet solve the separate case where only one already-formed follower BEAM restarts while the seed and leader remain online; that requires a coordinated rejoin path and dedicated test.
 
 Fix commit: `82e95dc0ff3f5e9fddc7dabe5a76ce6a17c8177d`. CI has been triggered by the commit; no result is claimed yet.
+## 31. Erlang distribution full mesh before Ra bootstrap / Ra 引导前建立 Erlang Distribution 全互联
+
+CI `47290975185` compiled but the Journal cluster-mode EUnit was cancelled because the seed reported only itself as started and both peers as not started. The runner also emitted `global` warnings that it disconnected peer nodes to prevent overlapping partitions.
+
+Added `ensure_cluster_mesh/2` before seed bootstrap. It explicitly connects every configured BEAM node to every other member, waits within `cluster_bootstrap_timeout`, then calls `global:sync/0` on each member before invoking Ra cluster formation. This targets the observed overlapping-distribution-view condition. It is a runtime hypothesis that must be validated by the next CI; do not claim the cluster bootstrap is fixed until all three members start and quorum tests pass.
+
+Commit: `14df076015af9101d2cb0405deea9b9d7edfe114`.
