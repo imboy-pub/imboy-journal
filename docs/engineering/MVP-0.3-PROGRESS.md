@@ -273,3 +273,10 @@ CI `47289514140` passed compilation on OTP 28/29 but failed one EUnit case on bo
 Changed the non-seed branch to call `ra:restart_server(SystemName, ServerId)` on startup. `{error, not_found}` is treated as first boot, where the seed's `start_or_restart_cluster/4` starts the initial members; other restart errors now fail Journal startup explicitly. This is intended to make a returning follower rejoin from its own persisted Ra data directory.
 
 Fix commit: `fd4f5690d7bfdf2241134eb4892cfe5c1fb2ceb7`. CI for this commit is pending; do not count follower recovery as passed until the three-node WAL test succeeds on OTP 28 and 29.
+## 29. Full BEAM restart and Ra member recreation / 完整 BEAM 重启后的 Ra 成员重建
+
+CI `47290432204` still failed on OTP 28 and 29 (24 tests, 1 failure): a restarted peer BEAM had lost its in-memory Ra server registry, so `ra:restart_server/2` returned `name_not_registered`. This differs from a Ra server process restart within a still-running BEAM node.
+
+Updated the `name_not_registered` path to recreate the local Ra server using `ra:start_server(SystemName, ClusterName, ServerId, Machine, ServerIds)` against that member's existing persistent data directory. The intent is to restore the Ra process from its on-disk log and rejoin the existing cluster, not create a new cluster identity. This needs CI confirmation; it is not yet proven safe against all UID/log identity and membership edge cases.
+
+Fix commit: `c5dc2af075174fe259793393f06b2f3f1358667d`. The full-BEAM follower restart test must pass on OTP 28 and 29 before claiming member recovery.
