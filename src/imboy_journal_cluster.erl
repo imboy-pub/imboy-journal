@@ -266,6 +266,8 @@ restore_member_from_identity(SystemName, ClusterName, ServerId, Machine,
                         machine => Machine
                     },
                     case ra:start_server(SystemName, Config) of
+                        ok ->
+                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                         {ok, _Pid} ->
                             {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                         {error, Reason} ->
