@@ -78,3 +78,23 @@
 **中文：** 当前已实现 `imboy_journal_cluster`，启动独立命名 Ra System，使用配置的数据目录和 `datasync` WAL 策略，并启动单成员 Ra Cluster。`imboy_journal` 提供无需调用方传入 Ra Server ID 的 `append/2`、`get_event/2`、`read_partition/3`、`health/0`。真实 Ra 集成测试已验证 append 后停止 Journal supervisor 和 Ra System，再以相同数据目录重启并读取已提交事件。多节点模式仍显式拒绝启动，避免把未实现的集群能力误报为可用。
 
 **English:** `imboy_journal_cluster` is now implemented. It starts a dedicated named Ra System using the configured data directory and `datasync` WAL policy, then starts a single-member Ra cluster. `imboy_journal` exposes `append/2`, `get_event/2`, `read_partition/3`, and `health/0` without requiring callers to provide a Ra server ID. A real Ra integration test appends an event, stops the Journal supervisor and Ra System, restarts them using the same data directory, and reads the committed event back. Multi-node mode still explicitly refuses to start so unimplemented cluster capability is not misrepresented as available.
+## 9. 配置与有界读取增量 / Configuration and bounded-read increments
+
+**中文：**
+- `data_dir` 支持相对和绝对路径；相对路径按 BEAM OS 进程 CWD 解析。生产建议绝对路径。
+- `max_events` 单位为条 Journal Event，是当前原型硬上限，不是保留期限或安全日志回收机制。
+- `max_payload_bytes` 单位 Byte；1,048,576 Byte = 1 MiB。
+- `default_timeout` 单位毫秒；新增 `append/1`、`get_event/1`、`read_partition/2` 使用该配置，显式 Timeout 重载可覆盖。
+- 新增 `read_partition_page/4`，限制每次读取数量，并在状态机维护分片序号索引，避免旧查询路径扫描所有事件并排序。
+- 新增 EUnit 覆盖分页顺序和页大小；真实 Ra 恢复测试同时验证分页读取已恢复事件。
+
+**English:**
+- `data_dir` supports relative and absolute paths; relative paths resolve against the BEAM OS process CWD. Absolute paths are recommended in production.
+- `max_events` is measured in Journal events and is a hard prototype cap, not a retention period or safe log-reclamation mechanism.
+- `max_payload_bytes` is measured in bytes; 1,048,576 bytes = 1 MiB.
+- `default_timeout` is measured in milliseconds. New `append/1`, `get_event/1`, and `read_partition/2` overloads use it; explicit-timeout overloads override it.
+- Added `read_partition_page/4`, which bounds each read and uses a per-partition sequence index instead of scanning and sorting all events.
+- Added EUnit coverage for page ordering/size; the real Ra recovery test also verifies paged reads of recovered events.
+
+**限制 / Limitation:** 当前旧版 `read_partition/3` 仍保留无界结果语义以兼容既有 API；新消费者应使用 `read_partition_page/4`。尚未实现 consumer checkpoint、snapshot-aware retention 和安全日志回收。
+**Limitation:** The legacy `read_partition/3` retains unbounded-result semantics for compatibility; new consumers should use `read_partition_page/4`. Consumer checkpoints, snapshot-aware retention, and safe log reclamation remain unimplemented.
