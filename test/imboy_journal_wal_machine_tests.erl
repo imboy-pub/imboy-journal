@@ -133,10 +133,9 @@ reclaimed_sequence_is_not_reported_as_normal_empty_page_test() ->
             {read_partition_page, <<"partition-1">>, 1, 10, self(), make_ref()},
             S3
         ),
-    From = {self(), make_ref()},
-    {S3, '$ra_no_reply', [{log, [2], _ReadFun}]} =
+    {S3, {ok, read_accepted}, [{log, [2], _ReadFun}]} =
         imboy_journal_wal_machine:apply(
-            #{index => 5, from => From},
+            #{index => 5},
             {read_partition_page, <<"partition-1">>, 2, 10, self(), make_ref()},
             S3
         ).
