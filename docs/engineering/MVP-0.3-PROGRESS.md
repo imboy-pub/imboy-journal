@@ -266,3 +266,10 @@ CI `47288941332` reached OTP 29 EUnit with 24 tests and one failure. The WAL clu
 Removed that invalid snapshot assertion and its now-unused helpers. The test continues to assert the consumer checkpoint, reclaimed sequence behaviour, follower restart, recovered checkpoint, and read of the still-retained next event. Snapshot creation/install and physical WAL reclamation are explicitly left as separate NOT_TESTED gates; this change does not claim they pass.
 
 Fix commits: `90f825f` and `08c02ff`. New CI: [run 47289472630](https://github.com/imboy-pub/imboy-journal/actions/runs/47289472630), queued. Previous runs were cancelled by the workflow concurrency policy when newer commits arrived.
+## 28. Follower application restart must restart its persisted Ra server / Follower 应用重启必须恢复持久化 Ra Server
+
+CI `47289514140` passed compilation on OTP 28/29 but failed one EUnit case on both versions (24 tests, 1 failure): after stopping and recreating a peer BEAM node, Journal application startup returned successfully but `ra:members/1` on the restarted member returned `{error,noproc}`. Root cause: the non-seed `start_cluster_member/7` branch only returned the Journal adapter state; it did not restart the previously persisted local Ra server. Starting the OTP application and Ra System alone does not restart that member server.
+
+Changed the non-seed branch to call `ra:restart_server(SystemName, ServerId)` on startup. `{error, not_found}` is treated as first boot, where the seed's `start_or_restart_cluster/4` starts the initial members; other restart errors now fail Journal startup explicitly. This is intended to make a returning follower rejoin from its own persisted Ra data directory.
+
+Fix commit: `fd4f5690d7bfdf2241134eb4892cfe5c1fb2ceb7`. CI for this commit is pending; do not count follower recovery as passed until the three-node WAL test succeeds on OTP 28 and 29.
