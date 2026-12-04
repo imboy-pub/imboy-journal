@@ -534,3 +534,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - The gate is applied to both supported checkpoint-position result shapes. Added EUnit cases for valid contiguous pages, gaps, wrong partition, and malformed items.
 - Backend HEAD: `d8358dc16ca3cce2f46a69a5a357009b16504f9a`. PR [#128](https://github.com/imboy-pub/imboy/pull/128) remains Draft; GitHub reports `mergeable=false` and no check runs for this HEAD. The new code is not CI-verified.
 - This protects against checkpoint skipping caused by malformed/incomplete pages. It does not implement a concrete PostgreSQL projection callback, C2C Journal acceptance, delivery/offline consumers, authorization lease, or the 30-minute outage drill.
+## 58. WAL page sequence metadata contract fix / WAL 分页序号元数据合同修复
+
+- Critical cross-component defect found: WAL log effects decoded the original `{append, Event}` command, which does not contain `partition_seq`; the sequence is allocated by the state machine and stored in metadata. Backend Projector's strict page validator would therefore reject every real WAL page.
+- WAL `read_partition_page` now pairs each Ra log entry with its committed `(partition_seq, event_id)` metadata and adds the authoritative `partition_seq` to the returned event. `get_event` also returns the authoritative sequence.
+- Updated the WAL metadata query for the new sequence-aware page-index tuple shape and added state-machine/API tests asserting the returned partition sequence.
+- CI: latest run [47324876611](https://github.com/imboy-pub/imboy-journal/actions/runs/47324876611) is queued; previous runs for intermediate commits were cancelled. Do not claim this fix is CI-passed until the queued run completes.
+- This is a Journal-to-Projector contract fix. It does not yet implement the concrete PG projector callback, C2C cutover, online/offline delivery, authorization lease, or the 30-minute PostgreSQL outage drill.
