@@ -184,6 +184,24 @@ reclaimed_sequence_is_not_reported_as_normal_empty_page_test() ->
             S3
         ).
 
+sequence_index_gap_fails_closed_instead_of_empty_page_test() ->
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    E1 = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body-1">>),
+    E2 = event(<<"event-2">>, <<"key-2">>, <<"partition-1">>, <<"body-2">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
+    {S2, _} = imboy_journal_wal_machine:apply(#{index => 2}, {append, E2}, S1),
+    Index0 = maps:get(partition_index, S2),
+    Tree0 = maps:get(<<"partition-1">>, Index0),
+    Tree1 = gb_trees:delete(1, Tree0),
+    CorruptIndex = maps:put(<<"partition-1">>, Tree1, Index0),
+    CorruptState = S2#{partition_index => CorruptIndex},
+    {CorruptState, {error, {sequence_index_gap, 1, 2}}} =
+        imboy_journal_wal_machine:apply(
+            #{index => 3},
+            {read_partition_page, <<"partition-1">>, 1, 10, self(), make_ref()},
+            CorruptState
+        ).
+
 pending_payload_byte_budget_is_enforced_test() ->
     S0 = imboy_journal_wal_machine:init(#{
         name => test,
