@@ -508,3 +508,9 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Added EUnit cases proving different senders/devices receive distinct Journal event IDs while preserving original `msg_id` in the payload.
 - Backend branch HEAD at documentation update: `c71264af4a37eff0328246412212bb5141e69437`. No GitHub push workflow was found for this HEAD; tests are not CI-verified.
 - This remains encoder-level work only. C2C main path, PostgreSQL projector transaction, delivery/offline consumers, and authorization lease are not implemented.
+## 54. C2C Schema v1 decode-side validation / C2C Schema v1 解码侧校验
+
+- Backend `msg_journal_c2c_event:decode/1` now validates the full required v1 field set and types before returning decoded payloads; unknown versions, missing fields, invalid sender/recipient IDs, non-binary payload/timestamps, malformed optional E2EE/expiry/reply fields, and invalid sender device metadata are rejected.
+- Added negative tests for missing canonical fields, invalid payload types, and non-binary sender device metadata. Corrected a map-update test expression before opening PR.
+- Backend draft PR: [imboy #128](https://github.com/imboy-pub/imboy/pull/128), head `caea751d22286789a8a1020d49849c8850874166`, base `main`. Draft only; not merged. CI workflow lookup has not yet returned a run.
+- This remains schema/encoder hardening. It does not implement the concrete PostgreSQL projection transaction, Journal-backed C2C acceptance path, delivery/offline consumers, authorization lease, or the 30-minute outage drill.
