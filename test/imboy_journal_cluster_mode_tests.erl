@@ -6,7 +6,10 @@ cluster_mode_bootstraps_and_keeps_quorum_test_() ->
 
 cluster_mode_bootstraps_and_keeps_quorum() ->
     ok = ensure_distribution(),
-    OldStorageEngine = application:get_env(imboy_journal, storage_engine),
+    EnvKeys = [storage_engine, mode, ra_system, cluster_name, cluster_members,
+               cluster_seed_node, cluster_bootstrap_timeout, data_dir,
+               max_events, max_payload_bytes, max_read_page_size, default_timeout],
+    OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
     ok = application:set_env(imboy_journal, storage_engine, legacy),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_app_system_" ++ Suffix),
@@ -58,7 +61,7 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir),
-        restore_storage_engine(OldStorageEngine)
+        restore_env(OldEnv)
     end.
 
 stop_supervisor(Sup) ->
@@ -70,10 +73,14 @@ stop_supervisor(Sup) ->
         error(supervisor_shutdown_timeout)
     end.
 
-restore_storage_engine(undefined) ->
-    application:unset_env(imboy_journal, storage_engine);
-restore_storage_engine({ok, Value}) ->
-    application:set_env(imboy_journal, storage_engine, Value).
+restore_env(Env) ->
+    lists:foreach(
+        fun
+            ({Key, undefined}) -> application:unset_env(imboy_journal, Key);
+            ({Key, {ok, Value}}) -> application:set_env(imboy_journal, Key, Value)
+        end,
+        Env
+    ).
 
 ensure_distribution() ->
     case node() of
