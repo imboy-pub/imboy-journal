@@ -514,3 +514,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Added negative tests for missing canonical fields, invalid payload types, and non-binary sender device metadata. Corrected a map-update test expression before opening PR.
 - Backend draft PR: [imboy #128](https://github.com/imboy-pub/imboy/pull/128), head `caea751d22286789a8a1020d49849c8850874166`, base `main`. Draft only; not merged. CI workflow lookup has not yet returned a run.
 - This remains schema/encoder hardening. It does not implement the concrete PostgreSQL projection transaction, Journal-backed C2C acceptance path, delivery/offline consumers, authorization lease, or the 30-minute outage drill.
+## 55. Schema v1 encode/decode symmetry / Schema v1 编解码校验对称性
+
+- Backend `msg_journal_c2c_event:decode/1` now rejects empty `reply_to_msg_id`, matching the encoder's non-empty reply identity rule.
+- Added a negative decoder test for an empty reply identity.
+- Backend PR [#128](https://github.com/imboy-pub/imboy/pull/128) remains open as Draft and now tracks the latest head `38653a7e61098ab138979c1e645e1c28180f3b7c`.
+- The PR has no reported check runs yet and GitHub reports `mergeable=false`; do not treat it as CI-passed or merge-ready.
+- No concrete PostgreSQL projection transaction, C2C Journal cutover, Journal-backed delivery/offline path, or authorization lease was implemented. PostgreSQL 30-minute outage acceptance remains NOT_TESTED.
