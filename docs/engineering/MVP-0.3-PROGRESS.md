@@ -20,14 +20,14 @@
 
 | 项目 / Item | 状态 / Status |
 |---|---|
-| Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | PARTIAL: real single-member Ra System/Cluster startup is implemented; cluster mode is not implemented |
+| Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | Single and configured three-member bootstrap implemented; three-peer CI exercised |
 | 可配置 data_dir / Configurable data_dir | IMPLEMENTED for single-node Ra system |
 | 多 Journal 分片与资源隔离 / Multiple Journal partitions and resource isolation | NOT_IMPLEMENTED |
 | 单节点 Ra 持久化与系统重启恢复 / Single-node Ra persistence and Ra-system restart recovery | PASS in CI integration test; hard VM restart/power-loss not tested |
-| 三节点 Ra cluster formation / Three-member Ra cluster formation | NOT_IMPLEMENTED |
-| Quorum、Leader 故障和 minority partition / Quorum, leader failure, minority partition | NOT_TESTED |
-| 有界 Consumer API 和 checkpoint / Bounded consumer API and checkpoint | NOT_IMPLEMENTED |
-| Snapshot、日志回收和恢复 / Snapshot, log reclamation, and recovery | NOT_IMPLEMENTED |
+| 三节点 Ra cluster formation / Three-member Ra cluster formation | PASS in three-BEAM-peer CI integration |
+| Quorum、Leader 故障和 minority partition / Quorum, leader failure, minority partition | Leader peer loss and no-quorum write rejection PASS; packet-level network partition NOT_TESTED |
+| 有界 Consumer API 和 checkpoint / Bounded consumer API and checkpoint | Experimental WAL machine has bounded page read and per-consumer partition checkpoints; not wired to default Journal API |
+| Snapshot、日志回收和恢复 / Snapshot, log reclamation, and recovery | Experimental live_indexes/release_cursor implemented; physical segment truncation and snapshot install NOT_VERIFIED |
 | Backend release 实际包含 imboy_journal 和 Ra 3.3.0 / Backend release actually includes imboy_journal and Ra 3.3.0 | BLOCKED |
 | WebSocket durable event vertical slice / WebSocket durable event vertical slice | NOT_IMPLEMENTED |
 | PostgreSQL Projector 与原子 checkpoint / PostgreSQL Projector and atomic checkpoint | NOT_IMPLEMENTED |
@@ -38,8 +38,8 @@
 
 1. **Ra dependency graph:** Backend dependency pin is updated, but the current Makefile `DEPS` list does not yet include `ra` or `imboy_journal`; a clean Release must prove exactly one Ra 3.3.0 application is packaged.
 2. **Ra system ownership:** Journal must configure a dedicated data directory/system without restarting or mutating a Ra application already used by other Backend components.
-3. **State machine growth:** Current prototype stores all events and dedup keys in an in-memory state map reconstructed from Ra log. It has a hard event-count cap and no consumer-aware compaction; this is a prototype, not the final retention model.
-4. **Query complexity:** Current partition read scans all events and sorts them; this is not acceptable as the final high-volume read path.
+3. **State machine growth:** The legacy `imboy_journal_machine` still stores full payloads and has a hard event-count cap. The isolated `imboy_journal_wal_machine` prototype stores metadata only and tracks live Ra indexes, but is not yet the default machine; its physical WAL compaction path still needs proof.
+4. **Query complexity:** The legacy partition read scans and sorts all events; its bounded page API uses an index. The WAL prototype reads payloads by indexed Ra log positions, but its query-command write amplification must be measured.
 5. **Delivery semantics:** Current Backend message delivery is triggered by domain logic and includes timers/device ACK handling. It must be migrated behind a Journal committed-event consumer without bypassing existing authorization and E2EE constraints.
 6. **Authorization leases:** No lease implementation exists. It must not be approximated by indefinitely cached permissions.
 
@@ -167,3 +167,15 @@
 
 ADR-0004 proposes keeping event payloads in the replicated Ra WAL and retaining only metadata in the state machine, using `log` effects, `live_indexes/1`, consumer checkpoints, and release cursors. This is the next critical capacity milestone because the current full-payload state map and 100,000-event hard cap cannot substantiate a 30-minute outage at production load.
 ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存元数据，并利用 `log` effect、`live_indexes/1`、消费者 checkpoint 和 release cursor 管理读取与回收。这是下一项关键容量里程碑，因为当前完整 payload 状态 Map 和 100,000 条硬上限无法证明生产负载下的 30 分钟自治能力。
+## 20. Ra WAL 正文存储原型 / Ra WAL payload storage prototype
+
+- Added isolated `imboy_journal_wal_machine`; the default Journal machine and Backend integration have not been switched.
+- State-machine event metadata omits payload binaries and stores payload byte count, SHA-256, and Ra log index.
+- A real Ra integration test reads full payloads through the Ra `{log, Indexes, Fun}` effect and confirms metadata-only state.
+- `live_indexes/1` retains WAL indexes until all configured required consumers checkpoint the partition.
+- Checkpoint advancement reclaims metadata only at the all-consumer safe watermark and emits a Ra `release_cursor` effect.
+- The integration test confirms metadata is removed, live indexes become empty, deduplication still works, and checkpoint state recovers after Ra System restart.
+- Added hard pending event and pending payload byte limits; WAL prototype default pending payload budget is 1 GiB.
+- CI: [run 47272499119](https://github.com/imboy-pub/imboy-journal/actions/runs/47272499119), commit `afa33e4f19191daae9f129b15986f2540230c888`; OTP 28 and OTP 29 each compile PASS, EUnit 19 tests / 0 failures, xref PASS.
+
+**限制 / Limitations:** CI proves WAL payload read effect, metadata-only machine state, checkpoint gating, live-index removal, and restart recovery. It does not yet prove physical WAL segment truncation after snapshot, multi-member snapshot installation, consumer retry across leader change, PG transactional checkpoint, Backend integration, or the 30-minute outage objective.
