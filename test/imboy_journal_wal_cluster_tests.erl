@@ -31,6 +31,12 @@ three_member_wal_checkpoint_and_follower_restart() ->
         {ok, LocalSup} = imboy_journal_sup:start_link(),
         unlink(LocalSup),
         {ok, ServerId} = imboy_journal:server_id(),
+        %% Verify every member persisted the same cluster identity before
+        %% exercising a full BEAM restart.
+        ok = assert_member_identity(node(), ClusterName, SystemName, Members,
+                                    filename:join(BaseDir, "local")),
+        ok = assert_member_identity(Node1, ClusterName, SystemName, Members, Peer1Dir),
+        ok = assert_member_identity(Node2, ClusterName, SystemName, Members, Peer2Dir),
         Event1 = event(<<"wal-cluster-event-1">>, <<"wal-cluster-key-1">>, <<"payload-one">>),
         Event2 = event(<<"wal-cluster-event-2">>, <<"wal-cluster-key-2">>, <<"payload-two">>),
         {ok, {ok, committed, <<"wal-cluster-event-1">>, <<"conversation-1">>, 1}, _} =
@@ -57,7 +63,22 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
 
         {FollowerPeer, FollowerName, FollowerNode, FollowerDir} =
-            choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
+            assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
+    Path = filename:join([filename:absname(DataDir), "identity",
+                           atom_to_list(ClusterName) ++ ".term"]),
+    {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
+    Identity = binary_to_term(Bin, [safe]),
+    ?assertEqual(SystemName, maps:get(system, Identity)),
+    ?assertEqual(ClusterName, maps:get(cluster, Identity)),
+    ?assertEqual({ClusterName, MemberNode}, maps:get(server_id, Identity)),
+    ?assertEqual(Members, maps:get(members, Identity)),
+    Uid = maps:get(uid, Identity),
+    ?assert(is_binary(Uid)),
+    ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
+                               [SystemName, {ClusterName, MemberNode}], 5000)),
+    ok.
+
+choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
                             Peer2, Peer2Name, Node2, Peer2Dir),
         ok = peer:stop(FollowerPeer),
         Event3 = event(<<"wal-cluster-event-3">>, <<"wal-cluster-key-3">>, <<"payload-three">>),
