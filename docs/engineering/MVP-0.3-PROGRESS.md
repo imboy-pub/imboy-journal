@@ -357,3 +357,10 @@ This is an implementation contract, not a code integration. Backend Makefile `DE
 Journal workflow [47293384552](https://github.com/imboy-pub/imboy-journal/actions/runs/47293384552), commit `5f66fb8e6d3b8f32e3e77775205fbe6fc2b4dd29`, remains `queued` with both OTP 28 and OTP 29 jobs queued. It was created at `2026-12-04T07:57:21Z` and had not started at the latest status check. Earlier workflow runs were cancelled by the workflow's `cancel-in-progress: true` concurrency group as newer commits were pushed. No current identity-recovery CI pass is available.
 
 Do not keep pushing code commits merely to poll or restart a queued workflow; that would cancel the previous run again. Keep the branch stable until the runner executes, then fix only concrete failures.
+## 39. Ra member data detection corrected / 修正 Ra 成员持久化数据识别
+
+CI `47295327259` compiled on OTP 28/29 but failed both cluster startup tests with `ra_member_identity_missing_with_existing_data` on fresh peer nodes. The prior detector inspected non-empty files under the shared Ra WAL/system directory. Ra v3.3.0 source (`ra_log:server_data_dir/2`) shows each member's durable log is stored under `<ra_system_data_dir>/<uid>/`, with a member `config` file; shared WAL/system scaffolding is not evidence of an existing member.
+
+Replaced the broad WAL scan with a member-data check that looks for a UID subdirectory containing `config`. This permits a fresh Ra System's shared scaffolding while retaining fail-closed behavior when a persisted member config exists but its identity file is missing. Fix commit: `6a1551d476c11652c9f7544ded7f561cfec68a80`.
+
+Validation: new CI for this commit has not yet been observed. Required next checks: OTP 28/29 initial cluster bootstrap, identity file creation on all three members, follower full-BEAM restart using the original UID, and refusal to start when a real `<uid>/config` exists but identity is missing.
