@@ -202,6 +202,23 @@ sequence_index_gap_fails_closed_instead_of_empty_page_test() ->
             CorruptState
         ).
 
+metadata_query_reports_sequence_index_gap_test() ->
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    E1 = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body-1">>),
+    E2 = event(<<"event-2">>, <<"key-2">>, <<"partition-1">>, <<"body-2">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
+    {S2, _} = imboy_journal_wal_machine:apply(#{index => 2}, {append, E2}, S1),
+    Index0 = maps:get(partition_index, S2),
+    Tree0 = maps:get(<<"partition-1">>, Index0),
+    CorruptIndex = maps:put(<<"partition-1">>, gb_trees:delete(1, Tree0), Index0),
+    CorruptState = S2#{partition_index => CorruptIndex},
+    ?assertEqual(
+        {error, {sequence_index_gap, 1, 2}},
+        imboy_journal_wal_machine:query_partition_metadata(
+            <<"partition-1">>, 1, 10, CorruptState
+        )
+    ).
+
 pending_payload_byte_budget_is_enforced_test() ->
     S0 = imboy_journal_wal_machine:init(#{
         name => test,
