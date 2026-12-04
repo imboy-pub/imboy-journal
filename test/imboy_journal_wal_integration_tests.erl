@@ -40,7 +40,8 @@ wal_payload_read_and_checkpoint_recovery() ->
             }
         },
         {ok, [ServerId], []} = ra:start_cluster(SystemName, [ServerConfig]),
-        Event1 = event(<<"wal-event-1">>, <<"wal-key-1">>, <<"conversation-1">>, <<"ciphertext-1">>),
+        LargePayload = binary:copy(<<"x">>, 524288),
+        Event1 = event(<<"wal-event-1">>, <<"wal-key-1">>, <<"conversation-1">>, LargePayload),
         Event2 = event(<<"wal-event-2">>, <<"wal-key-2">>, <<"conversation-1">>, <<"ciphertext-2">>),
         {ok, {ok, committed, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
             ra:process_command(ServerId, {append, Event1}, 5000),
@@ -70,6 +71,21 @@ wal_payload_read_and_checkpoint_recovery() ->
             LiveIndexes
         ),
 
+        %% A snapshot must contain compact metadata, while live WAL payload indexes remain readable.
+        ok = ra:trigger_compaction(ServerId),
+        {ok, OverviewBeforeCheckpoint} = wait_for_snapshot(ServerId, 15000),
+        PreCheckpointLog = maps:get(log, OverviewBeforeCheckpoint),
+        ?assert(maps:get(snapshot_size, PreCheckpointLog) < byte_size(LargePayload) div 4),
+        {ok, {_MetaLive, LiveAfterSnapshot}, _} =
+            ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
+        ?assertEqual(LiveIndexes, LiveAfterSnapshot),
+        {ok, {ok, [Event1, Event2]}, _} =
+            ra:process_command(
+                ServerId,
+                {read_partition_page, <<"conversation-1">>, 1, 10},
+                5000
+            ),
+
         %% A required consumer checkpoint releases payload metadata only after its own durable progress.
         {ok, {ok, checkpointed, 2}, _} =
             ra:process_command(
@@ -77,6 +93,7 @@ wal_payload_read_and_checkpoint_recovery() ->
                 {checkpoint, <<"pg_projector">>, <<"conversation-1">>, 2},
                 5000
             ),
+        ok = ra:trigger_compaction(ServerId),
         {ok, OverviewAfterCheckpoint} = wait_for_snapshot(ServerId, 15000),
         SnapshotLog = maps:get(log, OverviewAfterCheckpoint),
         ?assert(is_integer(maps:get(snapshot_index, SnapshotLog))),
