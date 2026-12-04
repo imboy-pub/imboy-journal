@@ -45,6 +45,39 @@ PostgreSQL projection and migration of all IMBoy WebSocket business events are l
 - **中文：** 详细规则见 [AGENTS.md](./AGENTS.md) 和 [ADR-0001](./docs/architecture/ADR-0001-journal-mvp.md)。  
   **English:** See [AGENTS.md](./AGENTS.md) and [ADR-0001](./docs/architecture/ADR-0001-journal-mvp.md) for detailed rules.
 
+
+## 职责边界：事件日志，不是第二个 PostgreSQL / Responsibility boundary: an event log, not a second PostgreSQL
+
+### 中文
+
+Journal 负责可靠接受事件、分片内顺序、幂等、Ra 复制持久化、消费者进度、回放、Snapshot 和日志生命周期。它保存已接受的事件事实及恢复所需的最小内部索引。
+
+Journal 不实现通用 SQL、任意业务查询、关系连接、报表、用户/好友/群组/权限 CRUD、通用搜索或缓存。图片、视频和附件二进制继续存放在 Garage/S3。业务规则与授权由 IMBoy Backend 负责。
+
+PostgreSQL 继续作为关系型业务数据和查询投影存储。Backend 决定业务规则，Journal 保存已接受事件，Projector 将事件幂等地投影到 PostgreSQL。
+
+所有 WebSocket **业务事件**通过统一 Journal 入口，但按明确策略区分：
+- **durable：** 消息创建/编辑/撤回、反应、必要回执及改变业务状态的会话/群组事件；必须满足 Ra 可靠提交合同后才能确认。
+- **ephemeral/coalescible：** typing、在线状态变化和临时信令可合并或设置 TTL，但必须明确标记为非持久化语义，不得冒充 durable ACK。
+- **protocol control：** ping/pong 等传输控制帧不进入 Journal。
+
+事件持久化等级由服务端 allowlist/schema policy 决定，客户端不能自行降低等级。内部去重、分片序号和 checkpoint 索引必须有界，不得扩展成通用数据库能力。
+
+### English
+
+The Journal handles durable event acceptance, ordering within partitions, idempotency, Ra replicated persistence, consumer progress, replay, snapshots, and log lifecycle. It stores accepted event facts and the minimal internal indexes required for recovery.
+
+The Journal does not implement general SQL, arbitrary business queries, relational joins, reporting, CRUD for users/friends/groups/authorization, general search, or caching. Image, video, and attachment binaries remain in Garage/S3. Business rules and authorization remain in IMBoy Backend.
+
+PostgreSQL remains the relational business-data and query-projection store. Backend owns business rules, the Journal records accepted events, and Projectors idempotently materialize events into PostgreSQL.
+
+All WebSocket **business events** pass through the unified Journal ingress, but are classified by explicit policy:
+- **durable:** message creation/edit/recall, reactions, required receipts, and conversation/group events that change business state; acknowledgement requires the Ra durability contract.
+- **ephemeral/coalescible:** typing, presence changes, and transient signaling may be coalesced or TTL-bound, but must have explicit non-durable semantics and must never be represented as a durable ACK.
+- **protocol control:** transport control frames such as ping/pong do not enter the Journal.
+
+Durability classes are selected by a server-side allowlist/schema policy; clients cannot downgrade them. Internal deduplication, partition-sequence, and checkpoint indexes must be bounded and must not grow into general database capabilities.
+
 ## 开发 / Development
 
 **中文：** 开发命令、测试矩阵、接口说明和运维流程将在对应功能实现时同步补充。不得将尚未执行的测试描述为通过。
