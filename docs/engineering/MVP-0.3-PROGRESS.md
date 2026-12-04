@@ -494,3 +494,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - `msg_journal_writer:append_context/1` connects the encoder to the Journal writer adapter.
 - Added EUnit cases for schema round-trip, required trusted timestamp, invalid sender/recipient, and unsupported schema version.
 - This module is not yet called from `msg_c2c_logic`; no PostgreSQL projector transaction or delivery/offline consumer exists. No Backend CI run is currently available for these commits.
+## 52. C2C encoder validation and writer tests / C2C 编码器校验与 Writer 测试
+
+- Backend adds stricter Schema v1 validation: non-empty message ID; positive distinct sender/recipient IDs; required binary fields; E2EE map/null; expiry binary/null; reply ID non-empty binary/null; reply author positive integer/null; reply snippet binary/null.
+- Added negative EUnit cases for malformed optional fields and empty message ID.
+- Added Writer-level tests verifying `append_context/1` encodes the validated context before invoking Journal append and rejects missing trusted acceptance time.
+- Backend HEAD: `96fecb5762bcbe35852fab962b82e1c5683a9cf3`. GitHub push-workflow lookup for this HEAD returned no runs; these changes are not CI-verified.
+- No C2C production cutover, concrete PostgreSQL projection transaction, delivery consumer, offline Journal read path, or authorization lease was implemented in this increment.
