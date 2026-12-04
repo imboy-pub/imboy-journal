@@ -11,6 +11,7 @@ single_node_cluster_persists_across_system_restart() ->
     SystemName = imboy_journal_eunit_system,
     ClusterName = imboy_journal_eunit_cluster,
     ok = application:set_env(imboy_journal, mode, single),
+    ok = application:set_env(imboy_journal, storage_engine, legacy),
     ok = application:set_env(imboy_journal, ra_system, SystemName),
     ok = application:set_env(imboy_journal, cluster_name, ClusterName),
     ok = application:set_env(imboy_journal, data_dir, DataDir),
