@@ -8,8 +8,13 @@
 | [AGENTS.md](../AGENTS.md) | Agent、编码、测试和文档规范 | 已建立 |
 | [CONTRIBUTING](../CONTRIBUTING.md) | 贡献流程 | 已建立 |
 | [ADR-0001](./architecture/ADR-0001-journal-mvp.md) | Journal MVP 架构决策和持久化合同 | 已建立 |
-
-接口参考、测试计划、测试案例、部署和故障恢复手册应随功能实现同步新增；不得先写成已实现能力。
+| [ADR-0002](./architecture/ADR-0002-postgres-maintenance-autonomy.md) | PostgreSQL 维护期间聊天自治目标 | 已建立 |
+| [ADR-0003](./architecture/ADR-0003-backend-ra-compatibility.md) | Backend 与 Ra 版本兼容门禁 | 已建立 |
+| [API](./api/API.md) | 当前单节点 API 和限制 | 已建立 |
+| [WebSocket Event Inventory](./integration/WEBSOCKET-EVENT-INVENTORY.md) | Backend WebSocket 业务事件盘点 | 初步盘点 |
+| [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | 目标故障测试与验收标准 | 已建立，未全部执行 |
+| [Ra Compatibility](./engineering/RA-VERSION-COMPATIBILITY.md) | Ra 3.3.0 版本与 CI 证据 | 持续更新 |
+| [MVP 0.3 Progress](./engineering/MVP-0.3-PROGRESS.md) | 已完成工作、阻塞项和真实 CI 证据 | 持续更新 |
 
 ## English
 
@@ -19,5 +24,10 @@
 | [AGENTS.md](../AGENTS.md) | Agent, coding, testing, and documentation rules | Created |
 | [CONTRIBUTING](../CONTRIBUTING.md) | Contribution workflow | Created |
 | [ADR-0001](./architecture/ADR-0001-journal-mvp.md) | Journal MVP architecture and durability contract | Created |
-
-API references, test plans, test cases, deployment guides, and recovery runbooks must be added alongside their implementation. Do not document planned behaviour as implemented.
+| [ADR-0002](./architecture/ADR-0002-postgres-maintenance-autonomy.md) | Chat autonomy during PostgreSQL maintenance | Created |
+| [ADR-0003](./architecture/ADR-0003-backend-ra-compatibility.md) | Backend and Ra version compatibility gates | Created |
+| [API](./api/API.md) | Current single-node API and limitations | Created |
+| [WebSocket Event Inventory](./integration/WEBSOCKET-EVENT-INVENTORY.md) | Backend WebSocket business event inventory | Initial inventory |
+| [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | Target fault tests and acceptance criteria | Created; not all tests executed |
+| [Ra Compatibility](./engineering/RA-VERSION-COMPATIBILITY.md) | Ra 3.3.0 version and CI evidence | Maintained |
+| [MVP 0.3 Progress](./engineering/MVP-0.3-PROGRESS.md) | Completed work, blockers, and actual CI evidence | Maintained |
