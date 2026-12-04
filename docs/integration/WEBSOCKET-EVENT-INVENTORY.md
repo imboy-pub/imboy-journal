@@ -1,0 +1,95 @@
+# WebSocket 业务事件清单 / WebSocket Business Event Inventory
+
+## 中文
+
+### 1. 状态与范围
+
+本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。
+
+新入口 `message_router_logic:route/6` 在开关启用时将 C2C/C2G 交给 `chat_journal_logic:route/5`。当前仅允许无 action、无引用、无阅后即焚的 C2C `text`/`e2ee`；其他 C2C/C2G 操作明确拒绝。开关关闭时继续使用原有 `route/5`。C2S、S2C、RTC 仍走原有路径。
+
+服务端支持不透明加密载荷，不等于 Flutter 加密发送已通过停库验收：客户端逐次发送的设备目录/密钥检查仍依赖 PostgreSQL，禁止绕过这些安全检查。
+
+### 2. 迁移状态
+
+| 业务入口 | 当前路径或限制 | 状态 |
+|---|---|---|
+| C2C 普通文本 | route/6 → chat_journal_logic → 授权 DS/租约 → Journal 提交并回读 → 实时投递；Projector 异步投影 PG | IMPLEMENTED；真实单节点/三节点 60 秒停库专项通过；30 分钟结果见集成合同 |
+| C2C 不透明加密正文 | 同一提交路径，保留 imboy_policy:validate_message_write/6 策略验证 | IMPLEMENTED；Flutter 端到端停库 BLOCKED |
+| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED |
+| C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED |
+| C2C 输入状态 | 尚无独立 ephemeral/coalesced 合同；启用时拒绝 | BLOCKED |
+| C2C 引用、阅后即焚及其他消息类型 | 当前白名单排除 | BLOCKED |
+| C2C CLIENT_ACK | websocket_handler → chat_journal_logic:client_ack/4；验证当前身份和原事件后持久化送达事件；Projector 清理离线暂存 | IMPLEMENTED；真实停库及恢复专项覆盖 |
+| CLIENT_NACK、其他类型的客户端 ACK | 未完成 Journal 迁移 | NOT_INTEGRATED |
+| C2S 请求及离线同步 | msg_c2s_logic；PG 查询/游标仍为原合同 | NOT_INTEGRATED |
+| S2C 客户端操作 | msg_s2c_logic | NOT_INTEGRATED |
+| RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED |
+| 已有连接心跳/会话有效性 | 使用有界租约；失效后拒绝，不在停库时延长权限 | IMPLEMENTED；真实停库专项覆盖 |
+| 新登录、新连接、冷授权 | 仍需 PG，不能从已有连接试验推导可用性 | BLOCKED |
+| HTTP 发送结果查询 | 仅精确 GET message_result 使用签名验证、设备/会话租约和 Journal 提交证明 | IMPLEMENTED；真实签名请求停库专项覆盖 |
+
+### 3. 已实现路径的合同
+
+1. Backend 根据账号、设备、会话版本、好友/拒绝关系和加密策略签发有界授权租约。缓存同步控制面必须先 ready；真实撤权/版本失效会取消租约。部署实例标识不是租户授权数据库。
+2. PG 健康时显式保留 `j<8 个小写十六进制字符>_` 消息前缀；迁移 298 阻止旧写入方使用保留前缀。Manifest 只在保留关系验证后下发合同。Flutter 在本地持久化/E2EE 绑定前创建 ID，重试保持原 ID。
+3. 服务端生成稳定事件键及规范化请求指纹。Journal 提交且回读指纹匹配后才返回 `durability: journal_committed`。超时意味着结果未知。
+4. `journal_seq`/`partition_seq` 是 Journal 坐标；PG 投影独立分配 `conv_seq`。两者不能混用，历史游标/跨阶段对账仍是发布门槛。
+5. 消息、幂等收据、checkpoint 在同一个 PG 事务提交。未知提交结果通过重读持久 checkpoint 解决。CLIENT_ACK 幂等投影，不能复活已送达离线消息。
+6. 磁盘容量、未投影事件、租约、投影并发及 deadline 均有上限。容量不足、权限失效或多数派不可用时拒绝可靠成功，不使用无界内存缓冲。
+
+### 4. 状态及新增 action 要求
+
+- NOT_INTEGRATED：未接入 Journal。
+- AUDIT_REQUIRED：调用链/持久化语义尚未审计完成。
+- IMPLEMENTED：代码已接入，测试范围须另外说明。
+- BLOCKED：存在明确且尚未解决的合同/依赖问题。
+
+新增 action 必须记录 handler → logic → DS → Repo 调用链、每项 PG 依赖、服务端 durability 分类、授权/撤权语义、幂等键/分片键，以及 COMMITTED、DELIVERED、CLIENT_ACK、PROJECTED 的独立状态，提供真实故障及恢复证据。Ping/Pong 和协议传输控制帧本身不写入 Journal；业务送达 ACK 按离线恢复合同单独处理。
+
+## English
+
+### 1. Status and scope
+
+This inventory describes the opt-in MVP 0.3 ordinary-C2C-text pilot on existing connections with valid authorization leases. It does not claim that every WebSocket business action has migrated. Measured evidence is recorded in Backend's `docs/architecture/imboy-journal-integration-contract.md` and the commits pinned by the PRs.
+
+When enabled, the new `message_router_logic:route/6` sends C2C/C2G to `chat_journal_logic:route/5`. Only C2C `text`/`e2ee` without an action, quote, or burn-after-reading setting is allowed. Other C2C/C2G operations are explicitly rejected. With the feature disabled, the original `route/5` remains active. C2S, S2C, and RTC retain their previous paths.
+
+Server-side opaque encrypted-payload support does not establish Flutter encrypted-send outage availability: per-send device-directory/key checks still require PostgreSQL. Bypassing those security checks is prohibited.
+
+### 2. Migration status
+
+| Business entry | Current path or restriction | Status |
+|---|---|---|
+| Ordinary C2C text | route/6 → chat_journal_logic → authorization DS/lease → Journal commit/readback → realtime delivery; asynchronous PG projection | IMPLEMENTED; real single-node/three-node 60-second outage checks passed; see integration contract for 30-minute result |
+| Opaque C2C encrypted body | Same commit path, retaining imboy_policy:validate_message_write/6 policy validation | IMPLEMENTED; Flutter end-to-end outage BLOCKED |
+| Ordinary C2G messages | Membership generations, history visibility, and group delivery contracts are absent; rejected when enabled | BLOCKED |
+| C2C/C2G edits, recalls, read receipts, action acknowledgements, room-key relay | Nonempty actions are not integrated and are rejected when enabled | BLOCKED |
+| C2C typing | No separate ephemeral/coalesced contract; rejected when enabled | BLOCKED |
+| C2C quotes, burn-after-reading, other message types | Excluded by current allowlist | BLOCKED |
+| C2C CLIENT_ACK | websocket_handler → chat_journal_logic:client_ack/4; validates identity and original event, persists delivery event; Projector clears offline staging | IMPLEMENTED; real outage/recovery checks cover this path |
+| CLIENT_NACK, other client ACK types | Journal migration incomplete | NOT_INTEGRATED |
+| C2S requests and offline sync | msg_c2s_logic; PG queries/cursors retain original contract | NOT_INTEGRATED |
+| Client-triggered S2C operations | msg_s2c_logic | NOT_INTEGRATED |
+| RTC signaling | webrtc_ws_logic; durability requires per-action review | AUDIT_REQUIRED |
+| Existing-connection heartbeat/session validity | Bounded leases; expiration denies access, outages do not extend authority | IMPLEMENTED; real outage checks cover this path |
+| New login, new connections, cold authorization | Still needs PG; existing-connection tests do not establish availability | BLOCKED |
+| HTTP send-result lookup | Only exact GET message_result uses signature checks, device/session leases, and Journal commit proof | IMPLEMENTED; real signed requests tested during outage |
+
+### 3. Implemented contracts
+
+1. Backend issues bounded leases based on account, device, session epoch, friendship/deny relations, and encryption policy. The cache-sync control plane must be ready first. Actual revocation/epoch invalidation cancels leases. A deployment instance identifier is not a tenant-authorization database.
+2. Healthy PG explicitly reserves a `j<8 lowercase hexadecimal characters>_` message prefix. Migration 298 fences legacy writers from reserved prefixes. Manifest advertises the contract only after reservation verification. Flutter creates IDs before local persistence/E2EE binding; retries preserve them.
+3. Backend derives stable event keys and canonical request fingerprints. It returns `durability: journal_committed` only after Journal commit and matching readback. Timeout means unknown outcome.
+4. `journal_seq`/`partition_seq` are Journal coordinates. PG independently allocates `conv_seq` during projection. They are not interchangeable; historical cursors and cross-phase reconciliation remain release gates.
+5. Messages, idempotency receipts, and checkpoints commit in one PG transaction. Unknown commit outcomes are resolved by rereading durable checkpoints. Idempotent CLIENT_ACK projection must not resurrect delivered offline messages.
+6. Disk usage, unprojected events, leases, projector concurrency, and deadlines are bounded. Insufficient capacity, expired authority, or lost quorum denies durable success instead of buffering in unbounded memory.
+
+### 4. Status definitions and additional-action requirements
+
+- NOT_INTEGRATED: No Journal integration.
+- AUDIT_REQUIRED: Call-chain/durability audit remains incomplete.
+- IMPLEMENTED: Code is integrated; tested scope must be stated separately.
+- BLOCKED: An explicit contract/dependency gap remains unresolved.
+
+Every additional action must document handler → logic → DS → Repo, each PG dependency, server-selected durability, authorization/revocation, idempotency/partition keys, and independent COMMITTED, DELIVERED, CLIENT_ACK, and PROJECTED states, backed by real fault/recovery evidence. Ping/pong and protocol transport controls themselves are not Journal events; business delivery ACK is handled separately under the offline-recovery contract.

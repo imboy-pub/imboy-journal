@@ -1,0 +1,69 @@
+{application, imboy_journal,
+ [{description, "IMBoy durable event journal"},
+  {vsn, "0.1.0"},
+  {registered, [imboy_journal_sup, imboy_journal_cluster, imboy_journal_disk_guard]},
+  {mod, {imboy_journal_app, []}},
+  {applications, [kernel, stdlib, crypto, os_mon, ra]},
+  {env, [
+      %% single：本机一成员 Ra；cluster：三个独立 Erlang 节点组成 Ra 集群。
+      {mode, single},
+      {ra_system, imboy_journal},
+      {cluster_name, imboy_journal},
+      %% cluster 模式配置：三个完整分布式 node() 名称；seed 必须属于 members。
+      %% 先启动三个成员节点上的 Journal Application，再启动 seed 节点完成集群引导。
+      {cluster_members, []},
+      {cluster_seed_node, undefined},
+      %% seed 等待所有成员的 Ra System 就绪的最长时间，单位：毫秒。
+      {cluster_bootstrap_timeout, 60000},
+      %% 仅首次创建三成员集群时显式设为 true；正常重启保持 false。
+      %% Explicitly enable only for initial three-member bootstrap, not recovery.
+      {cluster_allow_bootstrap, false},
+
+      %% Journal 数据根目录。
+      %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
+      %% current working directory (CWD) 为基准，不是本配置文件或源码目录。
+      %% 生产环境建议使用绝对路径，并确保目录位于持久化磁盘/卷上。
+      %% Ra 实际数据目录为 <data_dir>/ra，WAL 目录为 <data_dir>/ra/wal。
+      {data_dir, "data/imboy_journal"},
+
+      %% 当前状态机可保留的事件总数上限，单位：条 Journal Event。
+      %% 这是当前原型的硬容量上限，不是按时间计算的保留策略；
+      %% 达到上限后新事件 append 会被拒绝。
+      {max_events, 100000},
+
+      %% 单条事件 payload 的最大长度，单位：Byte（字节）。
+      %% 1048576 Byte = 1 MiB；按 Erlang binary 的 byte_size/1 计算。
+      {max_payload_bytes, 1048576},
+
+      %% 单次分片分页查询允许返回的最大事件数，单位：条 Event。
+      %% 用于限制消费者单批读取的内存和处理成本。
+      {max_read_page_size, 1000},
+      %% 状态与单批读取的硬预算；配置只在新 Ra machine 初始化时生效。
+      %% Hard state/read budgets; immutable for an already initialized machine.
+      {max_total_payload_bytes, 268435456},
+      {max_read_bytes, 4194304},
+      {max_dedup_entries, 1000000},
+      {max_partitions, 100000},
+      {max_compact_batch, 1000},
+      %% 没有必要消费者时禁止回收；checkpoint 不等于客户端已收到消息。
+      %% No reclamation without required consumers; a checkpoint is not delivery.
+      {required_consumers, []},
+
+      %% 预期的默认 Ra 操作等待超时，单位：毫秒（ms）。
+      %% append/1、get_event/1 和 read_partition/2 使用此默认值；
+      %% 显式传入 Timeout 的 API 可覆盖此配置。
+      {default_timeout, 5000},
+
+      %% 磁盘水位准入；不是文件系统配额。启用时必须明确提供容量和保留空间。
+      %% Disk watermark admission, not a filesystem quota. Explicit budgets are required when enabled.
+      {disk_guard_enabled, false},
+      {disk_max_bytes, undefined},
+      {disk_min_free_bytes, undefined},
+      {disk_probe_interval_ms, 1000},
+      {disk_probe_timeout_ms, 500},
+      {disk_snapshot_max_age_ms, 3000},
+      {disk_probe_max_files, 10000},
+      {disk_append_overhead_bytes, 4096}
+  ]},
+  {modules, []}
+ ]}.
