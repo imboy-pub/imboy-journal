@@ -43,7 +43,8 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:append(Event1, 15000),
         {ok, {ok, committed, <<"wal-cluster-event-2">>, <<"conversation-1">>, 2}, _} =
             imboy_journal:append(Event2, 15000),
-        {ok, {ok, [Event1, Event2]}, _} =
+        ExpectedPage = [Event1#{partition_seq => 1}, Event2#{partition_seq => 2}],
+        {ok, {ok, ExpectedPage}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
@@ -82,7 +83,8 @@ three_member_wal_checkpoint_and_follower_restart() ->
             {ok, {error, {sequence_reclaimed, 2}}, _} =
                 rpc:call(RestartedNode, imboy_journal, read_partition_page,
                          [<<"conversation-1">>, 1, 10, 10000], 15000),
-            {ok, {ok, [Event3]}, _} =
+            ExpectedThird = Event3#{partition_seq => 3},
+            {ok, {ok, [ExpectedThird]}, _} =
                 imboy_journal:read_partition_page(<<"conversation-1">>, 3, 10, 15000)
         after
             _ = try peer:stop(RestartedPeer) catch _:_ -> ok end

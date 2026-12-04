@@ -50,7 +50,8 @@ wal_payload_read_and_checkpoint_recovery() ->
             ra:process_command(ServerId, {append, Event2}, 5000),
 
         %% The replicated state machine stores metadata only; payloads are fetched from Ra log.
-        {ok, {ok, [Event1, Event2]}, _} =
+        ExpectedPage = [Event1#{partition_seq => 1}, Event2#{partition_seq => 2}],
+        {ok, {ok, ExpectedPage}, _} =
             read_partition_page(ServerId, <<"conversation-1">>, 1, 10, 5000),
         {ok, {_Meta1, [Metadata1, Metadata2]}, _} =
             ra:leader_query(
@@ -76,7 +77,7 @@ wal_payload_read_and_checkpoint_recovery() ->
         {ok, {_MetaLive, LiveAfterSnapshot}, _} =
             ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
         ?assertEqual(LiveIndexes, LiveAfterSnapshot),
-        {ok, {ok, [Event1, Event2]}, _} =
+        {ok, {ok, ExpectedPage}, _} =
             read_partition_page(ServerId, <<"conversation-1">>, 1, 10, 5000),
 
         %% A required consumer checkpoint releases payload metadata only after its own durable progress.

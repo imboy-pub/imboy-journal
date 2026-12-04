@@ -339,10 +339,6 @@ reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
 query_event_metadata(EventId, State) ->
     maps:find(EventId, maps:get(events, State)).
 
--spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) ->
-    [map()] | {error, {sequence_index_gap, pos_integer(), non_neg_integer()} |
-                    {sequence_metadata_missing, pos_integer(), binary()} |
-                    {sequence_index_error, pos_integer()}}.
 query_live_indexes(State) ->
     live_indexes(State).
 
@@ -350,11 +346,18 @@ query_live_indexes(State) ->
 query_checkpoint(ConsumerId, Partition, State) ->
     maps:get({ConsumerId, Partition}, maps:get(checkpoints, State), 0).
 
+-spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) ->
+    [map()] | {error, {sequence_index_gap, pos_integer(), non_neg_integer()} |
+                    {sequence_metadata_missing, pos_integer(), binary()} |
+                    {sequence_index_error, pos_integer()}}.
 query_partition_metadata(Partition, FromSeq, Limit, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events = maps:get(events, State),
     MaxSeq = maps:get(Partition, maps:get(partition_seq, State), 0),
-    case page_entries(FromSeq, Limit, MaxSeq, Index, Events, []) of
+    %% This diagnostic lists retained metadata. A missing index above the
+    %% retention watermark still indicates corruption.
+    Reclaimed = maps:get(Partition, maps:get(reclaimed_through, State, #{}), 0),
+    case page_entries(max(FromSeq, Reclaimed + 1), Limit, MaxSeq, Index, Events, []) of
         {ok, Entries} ->
             [maps:get(EventId, Events) || {_Seq, EventId, _RaIndex} <- Entries];
         {error, _} = Error -> Error

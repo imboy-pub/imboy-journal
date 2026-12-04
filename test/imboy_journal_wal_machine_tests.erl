@@ -55,16 +55,10 @@ read_page_emits_correlated_wal_log_effect_test() ->
             {read_partition_page, <<"partition-1">>, 1, 10, self(), Ref},
             S1
         ),
-    ?assert(is_function(ReadFun, 1)),
-    ReadFun([{append, E}]),
-    receive
-        {imboy_journal_wal_reply, Ref, {ok, [ReadEvent]}} ->
-            ?assertEqual(1, maps:get(partition_seq, ReadEvent)),
-            ?assertEqual(<<"partition-1">>, maps:get(partition_key, ReadEvent)),
-            ?assertEqual(<<"event-1">>, maps:get(event_id, ReadEvent))
-    after 1000 ->
-        ?assert(false)
-    end,
+    ?assertEqual(
+        [{send_msg, self(), {imboy_journal_wal_reply, Ref, {ok, [E#{partition_seq => 1}]}}}],
+        ReadFun([{append, E}])
+    ),
     BadRef = make_ref(),
     {S1, {ok, read_accepted}, [{log, [11], BadReadFun}]} =
         imboy_journal_wal_machine:apply(
@@ -72,12 +66,10 @@ read_page_emits_correlated_wal_log_effect_test() ->
             {read_partition_page, <<"partition-1">>, 1, 10, self(), BadRef},
             S1
         ),
-    BadReadFun([{append, E#{event_id => <<"different-event">>}}]),
-    receive
-        {imboy_journal_wal_reply, BadRef, {error, wal_log_entry_identity_mismatch}} -> ok
-    after 1000 ->
-        ?assert(false)
-    end,
+    ?assertEqual(
+        [{send_msg, self(), {imboy_journal_wal_reply, BadRef, {error, wal_log_entry_identity_mismatch}}}],
+        BadReadFun([{append, E#{event_id => <<"different-event">>}}])
+    ),
     ?assertEqual([], imboy_journal_wal_machine:live_indexes(S0)).
 
 checkpoint_requires_all_consumers_test() ->
@@ -171,6 +163,9 @@ reclaimed_sequence_is_not_reported_as_normal_empty_page_test() ->
         imboy_journal_wal_machine:apply(
             #{index => 3}, {checkpoint, <<"pg">>, <<"partition-1">>, 1}, S2
         ),
+    [Retained] = imboy_journal_wal_machine:query_partition_metadata(<<"partition-1">>, 1, 10, S3),
+    ?assertEqual(2, maps:get(partition_seq, Retained)),
+    ?assertEqual(<<"event-2">>, maps:get(event_id, Retained)),
     {S3, {error, {sequence_reclaimed, 1}}} =
         imboy_journal_wal_machine:apply(
             #{index => 4},
