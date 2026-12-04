@@ -6,6 +6,7 @@
     apply/3,
     query_event_metadata/2,
     query_partition_metadata/4,
+    query_checkpoint/3,
     query_live_indexes/1,
     live_indexes/1,
     overview/1
@@ -237,6 +238,10 @@ query_event_metadata(EventId, State) ->
 -spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) -> [map()].
 query_live_indexes(State) ->
     live_indexes(State).
+
+-spec query_checkpoint(binary(), binary(), map()) -> non_neg_integer().
+query_checkpoint(ConsumerId, Partition, State) ->
+    maps:get({ConsumerId, Partition}, maps:get(checkpoints, State), 0).
 
 query_partition_metadata(Partition, FromSeq, Limit, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), #{}),
