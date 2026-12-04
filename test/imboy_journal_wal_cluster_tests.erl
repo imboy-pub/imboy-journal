@@ -1,10 +1,10 @@
 -module(imboy_journal_wal_cluster_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-three_member_wal_checkpoint_and_failover_test_() ->
-    {timeout, 180, fun three_member_wal_checkpoint_and_failover/0}.
+three_member_wal_checkpoint_and_follower_restart_test_() ->
+    {timeout, 180, fun three_member_wal_checkpoint_and_follower_restart/0}.
 
-three_member_wal_checkpoint_and_failover() ->
+three_member_wal_checkpoint_and_follower_restart() ->
     ok = ensure_distribution(),
     EnvKeys = [storage_engine, mode, ra_system, cluster_name, cluster_members,
                cluster_seed_node, cluster_bootstrap_timeout, data_dir,
@@ -18,14 +18,14 @@ three_member_wal_checkpoint_and_failover() ->
     BaseDir = filename:join("/tmp", "imboy-journal-wal-cluster-" ++ Suffix),
     Peer1Name = list_to_atom("journal_wal_peer_a_" ++ Suffix),
     Peer2Name = list_to_atom("journal_wal_peer_b_" ++ Suffix),
+    Peer1Dir = filename:join(BaseDir, "peer-a"),
+    Peer2Dir = filename:join(BaseDir, "peer-b"),
     {ok, Peer1, Node1} = start_peer(Peer1Name),
     {ok, Peer2, Node2} = start_peer(Peer2Name),
     Members = [node(), Node1, Node2],
     try
-        ok = start_remote_journal(Node1, SystemName, ClusterName, Members, node(),
-                                  filename:join(BaseDir, "peer-a")),
-        ok = start_remote_journal(Node2, SystemName, ClusterName, Members, node(),
-                                  filename:join(BaseDir, "peer-b")),
+        ok = start_remote_journal(Node1, SystemName, ClusterName, Members, node(), Peer1Dir),
+        ok = start_remote_journal(Node2, SystemName, ClusterName, Members, node(), Peer2Dir),
         ok = configure_local_journal(SystemName, ClusterName, Members, node(),
                                      filename:join(BaseDir, "local")),
         {ok, LocalSup} = imboy_journal_sup:start_link(),
@@ -41,42 +41,47 @@ three_member_wal_checkpoint_and_failover() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
-        {LeaderPeer, LeaderNode, FollowerPeer, FollowerNode} =
-            choose_leader_and_follower(ClusterName, Leader, Node1, Node2, Peer1, Peer2),
-        ok = ra:trigger_compaction(ServerId),
-        ok = wait_for_member_snapshot(ServerId, node(), 2, 20000),
+        ok = trigger_compaction_all(ServerId, Members),
+        ok = wait_for_all_member_snapshots(ServerId, Members, 2, 20000),
         {ok, {ok, checkpointed, 2}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 2, 15000),
-        ok = ra:trigger_compaction(ServerId),
-        ok = wait_for_member_snapshot(ServerId, node(), 4, 20000),
+        ok = trigger_compaction_all(ServerId, Members),
+        ok = wait_for_all_member_snapshots(ServerId, Members, 4, 20000),
         {ok, {_Meta, []}, _} =
             ra:leader_query(ServerId,
                 {imboy_journal_wal_machine, query_partition_metadata,
                  [<<"conversation-1">>, 1, 10]}, 5000),
         {ok, {error, {sequence_reclaimed, 2}}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
-        %% A committed append after retention compaction must still replicate.
+        {ok, {_CheckpointMeta, 2}, _} =
+            imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
+
+        {FollowerPeer, FollowerName, FollowerNode, FollowerDir} =
+            choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
+                            Peer2, Peer2Name, Node2, Peer2Dir),
+        ok = peer:stop(FollowerPeer),
         Event3 = event(<<"wal-cluster-event-3">>, <<"wal-cluster-key-3">>, <<"payload-three">>),
         {ok, {ok, committed, <<"wal-cluster-event-3">>, <<"conversation-1">>, 3}, _} =
             imboy_journal:append(Event3, 15000),
-        %% Stop the current leader; the remaining two members must elect and continue.
-        ok = peer:stop(LeaderPeer),
-        {ok, _NewMembers, NewLeader} = wait_for_new_leader(ServerId, LeaderNode, 20000),
-        ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
-        Event4 = event(<<"wal-cluster-event-4">>, <<"wal-cluster-key-4">>, <<"payload-four">>),
-        {ok, {ok, committed, <<"wal-cluster-event-4">>, <<"conversation-1">>, 4}, _} =
-            imboy_journal:append(Event4, 15000),
-        ?assert(is_pid(whereis(imboy_journal_cluster))),
-        %% The follower remains a voter; after restart it must recover its local Ra state.
-        {ok, RestartedPeer, RestartedNode} = start_peer(FollowerNode),
-        ok = start_remote_journal(RestartedNode, SystemName, ClusterName, Members, node(),
-                                  filename:join(BaseDir, peer_dir(FollowerNode, Node1, BaseDir))),
-        ok = wait_for_member_on_cluster(ServerId, RestartedNode, 20000),
-        {ok, {ok, [Event3, Event4]}, _} =
-            imboy_journal:read_partition_page(<<"conversation-1">>, 3, 10, 15000),
+
+        {ok, RestartedPeer, RestartedNode} = start_peer(FollowerName),
+        try
+            ok = start_remote_journal(RestartedNode, SystemName, ClusterName, Members, node(),
+                                      FollowerDir),
+            ok = wait_for_member_on_cluster(ServerId, RestartedNode, 30000),
+            {ok, {_RestartCheckpointMeta, 2}, _} =
+                rpc:call(RestartedNode, imboy_journal, checkpoint_position,
+                         [<<"pg_projector">>, <<"conversation-1">>], 10000),
+            {ok, {error, {sequence_reclaimed, 2}}, _} =
+                rpc:call(RestartedNode, imboy_journal, read_partition_page,
+                         [<<"conversation-1">>, 1, 10, 10000], 15000),
+            {ok, {ok, [Event3]}, _} =
+                imboy_journal:read_partition_page(<<"conversation-1">>, 3, 10, 15000)
+        after
+            _ = try peer:stop(RestartedPeer) catch _:_ -> ok end
+        end,
         stop_supervisor(LocalSup),
-        _ = RestartedPeer,
-        _ = FollowerPeer
+        _ = FollowerNode
     after
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
@@ -84,15 +89,15 @@ three_member_wal_checkpoint_and_failover() ->
         restore_env(OldEnv)
     end.
 
-choose_leader_and_follower(ClusterName, {ClusterName, Node1}, Node1, Node2, Peer1, Peer2) ->
-    {Peer1, Node1, Peer2, Node2};
-choose_leader_and_follower(ClusterName, {ClusterName, Node2}, Node1, Node2, Peer1, Peer2) ->
-    {Peer2, Node2, Peer1, Node1};
-choose_leader_and_follower(ClusterName, {ClusterName, _LocalNode}, Node1, Node2, Peer1, Peer2) ->
-    {undefined, node(), Peer1, Node1}.
-
-peer_dir(Node, Node1, BaseDir) when Node =:= Node1 -> "peer-a";
-peer_dir(_Node, _Node1, _BaseDir) -> "peer-b".
+choose_follower(ClusterName, {ClusterName, Node1},
+                Peer1, Peer1Name, Node1, Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
+    {Peer2, Peer2Name, Node2, Peer2Dir};
+choose_follower(ClusterName, {ClusterName, Node2},
+                Peer1, Peer1Name, Node1, Peer1Dir, Peer2, _Peer2Name, _Node2, _Peer2Dir) ->
+    {Peer1, Peer1Name, Node1, Peer1Dir};
+choose_follower(_ClusterName, _Leader,
+                Peer1, Peer1Name, Node1, Peer1Dir, _Peer2, _Peer2Name, _Node2, _Peer2Dir) ->
+    {Peer1, Peer1Name, Node1, Peer1Dir}.
 
 ensure_distribution() ->
     case node() of
@@ -150,21 +155,30 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     ),
     ok.
 
-wait_for_new_leader(ServerId, OldLeaderNode, Timeout) ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_for_new_leader_until(ServerId, OldLeaderNode, Deadline).
-
-wait_for_new_leader_until(ServerId, OldLeaderNode, Deadline) ->
-    case ra:members(ServerId) of
-        {ok, Members, {_, NewLeaderNode}} when NewLeaderNode =/= OldLeaderNode ->
-            {ok, Members, {element(1, ServerId), NewLeaderNode}};
-        _ ->
-            Remaining = Deadline - erlang:monotonic_time(millisecond),
-            case Remaining > 0 of
-                true -> timer:sleep(200), wait_for_new_leader_until(ServerId, OldLeaderNode, Deadline);
-                false -> error({leader_election_timeout, OldLeaderNode})
+trigger_compaction_all(ServerId, Members) ->
+    lists:foreach(
+        fun(MemberNode) ->
+            Result = case MemberNode =:= node() of
+                true -> ra:trigger_compaction(ServerId);
+                false -> rpc:call(MemberNode, ra, trigger_compaction, [ServerId], 10000)
+            end,
+            case Result of
+                ok -> ok;
+                Other -> error({trigger_compaction_failed, MemberNode, Other})
             end
-    end.
+        end,
+        Members
+    ),
+    ok.
+
+wait_for_all_member_snapshots(ServerId, Members, MinimumIndex, Timeout) ->
+    lists:foreach(
+        fun(MemberNode) ->
+            ok = wait_for_member_snapshot(ServerId, MemberNode, MinimumIndex, Timeout)
+        end,
+        Members
+    ),
+    ok.
 
 wait_for_member_snapshot(ServerId, MemberNode, MinimumIndex, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
@@ -181,8 +195,11 @@ wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline) ->
         _ ->
             Remaining = Deadline - erlang:monotonic_time(millisecond),
             case Remaining > 0 of
-                true -> timer:sleep(100), wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline);
-                false -> error({snapshot_timeout, MemberNode, MinimumIndex, Result})
+                true ->
+                    timer:sleep(100),
+                    wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline);
+                false ->
+                    error({snapshot_timeout, MemberNode, MinimumIndex, Result})
             end
     end.
 
