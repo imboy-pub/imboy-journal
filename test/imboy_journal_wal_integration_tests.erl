@@ -98,7 +98,9 @@ wal_payload_read_and_checkpoint_recovery() ->
         {ok, OverviewAfterCheckpoint} = wait_for_snapshot(ServerId, 15000),
         SnapshotLog = maps:get(log, OverviewAfterCheckpoint),
         ?assert(is_integer(maps:get(snapshot_index, SnapshotLog))),
-        ?assert(maps:get(snapshot_index, SnapshotLog) >= 5),
+        %% Commands are: append x2, WAL read request, checkpoint. The
+        %% snapshot must include the checkpoint command (index 4).
+        ?assert(maps:get(snapshot_index, SnapshotLog) >= 4),
         ?assertEqual(0, maps:get(num_segments, SnapshotLog)),
         {ok, {_Meta3, []}, _} =
             ra:leader_query(
