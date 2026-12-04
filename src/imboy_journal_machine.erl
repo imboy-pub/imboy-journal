@@ -1,7 +1,7 @@
 -module(imboy_journal_machine).
 -behaviour(ra_machine).
 
--export([init/1, apply/3, query_event/2, query_partition/3, overview/1]).
+-export([init/1, apply/3, query_event/2, query_partition/3, query_partition_page/4, overview/1]).
 
 -define(DEFAULT_MAX_EVENTS, 100000).
 -define(DEFAULT_MAX_PAYLOAD_BYTES, 1048576).
