@@ -33,7 +33,9 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
         {ok, {ok, checkpointed, 1}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 1),
-        {ok, _Overview} = wait_for_snapshot(imboy_journal:server_id(), 15000),
+        {ok, ServerId} = imboy_journal:server_id(),
+        ok = ra:trigger_compaction(ServerId),
+        {ok, _Overview} = wait_for_snapshot({ok, ServerId}, 15000),
         {ok, {error, not_found}, _} = imboy_journal:get_event(<<"api-event-1">>),
         {ok, {error, {sequence_reclaimed, 1}}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
