@@ -29,16 +29,26 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
             imboy_journal:append(Event1, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
-        FollowerPeer =
+        {LeaderPeer, LeaderNode} =
             case Leader of
-                {ClusterName, Node1} -> Peer2;
-                _ -> Peer1
+                {ClusterName, Node1} -> {Peer1, Node1};
+                {ClusterName, Node2} -> {Peer2, Node2};
+                {ClusterName, _LocalNode} ->
+                    ok = ra:transfer_leadership(ServerId, {ClusterName, Node1}, 15000),
+                    {Peer1, Node1}
             end,
-        ok = peer:stop(FollowerPeer),
-        timer:sleep(1000),
+        ok = peer:stop(LeaderPeer),
+        {ok, _MembersAfterElection, NewLeader} = wait_for_new_leader(ServerId, LeaderNode, 15000),
+        ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
         Event2 = event(<<"app-cluster-event-2">>, <<"app-cluster-key-2">>),
         {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
             imboy_journal:append(Event2, 15000),
+        RemainingPeer = case LeaderNode of Node1 -> Peer2; Node2 -> Peer1 end,
+        ok = peer:stop(RemainingPeer),
+        timer:sleep(1000),
+        Event3 = event(<<"app-cluster-event-3">>, <<"app-cluster-key-3">>),
+        NoQuorumResult = imboy_journal:append(Event3, 2000),
+        ?assertNotMatch({ok, {ok, committed, _, _, _}, _}, NoQuorumResult),
         ?assertEqual({ok, ServerId}, imboy_journal:server_id())
     after
         _ = try application:stop(imboy_journal) catch _:_ -> ok end,
@@ -99,6 +109,25 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
         Env
     ),
     ok.
+
+wait_for_new_leader(ServerId, OldLeader, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    wait_for_new_leader_until(ServerId, OldLeader, Deadline).
+
+wait_for_new_leader_until(ServerId, OldLeader, Deadline) ->
+    case ra:members(ServerId) of
+        {ok, Members, Leader} when Leader =/= undefined, Leader =/= OldLeader ->
+            {ok, Members, Leader};
+        _ ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true ->
+                    timer:sleep(200),
+                    wait_for_new_leader_until(ServerId, OldLeader, Deadline);
+                false ->
+                    error({leader_election_timeout, OldLeader})
+            end
+    end.
 
 event(EventId, IdempotencyKey) ->
     #{
