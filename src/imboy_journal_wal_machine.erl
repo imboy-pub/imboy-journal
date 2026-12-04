@@ -49,16 +49,7 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         {error, _} = Error -> {State, Error}
     end;
 apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
-    maybe_release_cursor(RaftIndex, State, Reply) ->
-    Interval = maps:get(snapshot_interval, State, 1000),
-    case maps:get(pending_count, State) rem Interval of
-        0 ->
-            {State, Reply, [{release_cursor, RaftIndex, State}]};
-        _ ->
-            {State, Reply}
-    end.
-
-read_partition_page(Meta, Partition, FromSeq, Limit, State);
+    read_partition_page(Meta, Partition, FromSeq, Limit, State);
 apply(Meta, {read_event, EventId}, State) ->
     read_event(Meta, EventId, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
@@ -147,6 +138,16 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
                 RaftIndex, State1, {ok, committed, EventId, Partition, Seq}
             )
     end.
+
+maybe_release_cursor(RaftIndex, State, Reply) ->
+    Interval = maps:get(snapshot_interval, State, 1000),
+    case maps:get(pending_count, State) rem Interval of
+        0 ->
+            {State, Reply, [{release_cursor, RaftIndex, State}]};
+        _ ->
+            {State, Reply}
+    end.
+
 
 read_partition_page(Meta, Partition, FromSeq, Limit, State)
     when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
