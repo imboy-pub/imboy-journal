@@ -65,3 +65,10 @@
 - OTP 28: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
 - OTP 29: compile PASS; EUnit 7 tests / 0 failures; xref PASS.
 - Scope remains state-machine unit tests and static checks. No real Ra node, disk restart, quorum, PostgreSQL projector, or outage drill was run.
+## 7. 真实 Ra 单节点集成测试 / Real Ra single-node integration test
+
+- [Journal CI run 47261572274](https://github.com/imboy-pub/imboy-journal/actions/runs/47261572274), commit `04a3e28358f4726fc9246feb33f59a024af2f6c4`.
+- OTP 28: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
+- The added integration test starts a real Ra system and one-member cluster, commits an event, stops the Journal supervisor and Ra system, restarts them using the same data directory, and reads the event back.
+- This proves a local single-member Ra system restart/recovery path under CI. It is not a hard power-loss test, does not prove three-member quorum, and does not prove PostgreSQL outage autonomy.
