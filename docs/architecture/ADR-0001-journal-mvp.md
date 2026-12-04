@@ -80,6 +80,29 @@ Ordering is guaranteed only within a partition. Conversation-scoped events use t
 
 Ephemeral events use a separate API and must never be represented as durably accepted. Protocol control frames such as ping/pong are outside the Journal.
 
+
+## 4.1 职责边界：事件日志，不是第二个 PostgreSQL / Responsibility boundary: event log, not a second PostgreSQL
+
+**中文**
+
+Journal 只负责可靠事件接受、分片内顺序、幂等、Ra 复制持久化、消费者进度、回放、Snapshot 和日志生命周期。它不是通用业务数据库。
+
+Journal 保存已接受事件及正确性所需的最小内部索引（event ID、幂等键、分片序号、consumer checkpoint、格式版本）。不得实现通用 SQL、任意查询、关系连接、报表、用户/好友/群组/权限 CRUD、通用全文搜索或缓存。附件二进制仍由 Garage/S3 保存；业务规则和授权由 Backend 决定。
+
+PostgreSQL 继续作为关系型业务数据和查询投影存储。Backend 决定业务规则，Journal 保存已接受事件事实，Projector 幂等地更新 PostgreSQL。
+
+所有 WebSocket 业务事件通过统一 Journal 入口，但必须由服务端策略区分 durable、ephemeral/coalescible 和 protocol-control。只有 durable 事件能返回可靠持久化 ACK。Typing、presence 和临时信令可以合并或 TTL 清理，但不能伪装成 durable。Ping/Pong 等协议控制帧不进入 Journal。任何要求在 PG 维护期间不能丢失的事件必须是 durable；客户端不得自行选择或降低持久化等级。
+
+**English**
+
+The Journal is limited to durable event acceptance, ordering within partitions, idempotency, Ra replicated persistence, consumer progress, replay, snapshots, and log lifecycle. It is not a general-purpose business database.
+
+The Journal stores accepted events and only the minimal internal indexes required for correctness (event IDs, idempotency keys, partition sequences, consumer checkpoints, and format versions). It must not implement general SQL, arbitrary queries, relational joins, reporting, CRUD for users/friends/groups/authorization, general full-text search, or caching. Attachment binaries remain in Garage/S3; Backend owns business rules and authorization.
+
+PostgreSQL remains the relational business-data and query-projection store. Backend decides business rules, the Journal records accepted event facts, and Projectors idempotently update PostgreSQL.
+
+All WebSocket business events pass through a unified Journal ingress, but server policy must classify them as durable, ephemeral/coalescible, or protocol-control. Only durable events may receive a durable acknowledgement. Typing, presence, and transient signaling may be coalesced or TTL-expired but must never be represented as durable. Protocol control frames such as ping/pong do not enter the Journal. Any event that must survive PostgreSQL maintenance must be durable; clients cannot choose or downgrade durability.
+
 ## 5. 消费者合同 / Consumer contract
 
 **中文：** 消费者按分片顺序读取已提交事件。Checkpoint 按消费者隔离且只能单调前进。PostgreSQL 业务数据变更与对应 Projector checkpoint 必须在同一个 PostgreSQL 事务中提交。回放采用至少一次语义，消费者必须幂等。
