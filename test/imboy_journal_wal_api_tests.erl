@@ -28,6 +28,10 @@ wal_engine_is_available_through_public_api() ->
         ?assertEqual(wal, imboy_journal:storage_engine()),
         {ok, {ok, committed, <<"api-event-1">>, <<"conversation-1">>, 1}, _} =
             imboy_journal:append(Event),
+        {ok, {_PartitionMeta, [{<<"conversation-1">>, 1}]}, _} =
+            imboy_journal:list_partitions(),
+        {ok, {_OverviewMeta, Overview}} = imboy_journal:overview(),
+        ?assertEqual(1, maps:get(pending_count, Overview)),
         {ok, {ok, Event}, _} = imboy_journal:get_event(<<"api-event-1">>),
         {ok, {ok, [Event]}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
