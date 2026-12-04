@@ -421,3 +421,18 @@ Backend branch `feat/message-journal-mvp-02` HEAD is `d63a94983c7a2b084b7614fe98
 - CI 的三个 BEAM peer 不是三个独立物理故障域，也不等于网络包级分区测试。
 - Backend 已有 C2C writer adapter 和运行时依赖基础设施，但 `msg_c2c_logic` 仍使用 PostgreSQL staging；尚无 Journal C2C 切换、PostgreSQL Projector 或权限租约。
 - 尚未执行 PostgreSQL 停机 30 分钟端到端演练。
+## 43. Latest verification refresh / 最新验证刷新
+
+- Latest branch HEAD: `baf905c4e08a1e0ecc7d6da39e12a50167b57bb6`.
+- CI: [run 47309071211](https://github.com/imboy-pub/imboy-journal/actions/runs/47309071211), completed successfully on 2026-12-04.
+- OTP 28: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+- Backend current C2C path remains PostgreSQL-first: `msg_c2c_logic:stage_and_send_c2c/11` calls `msg_store_ds:stage_with_sequence/13` (with optional reply-reference overload), then `msg_store_ds:enqueue/3`; `msg_journal_writer:append/1` exists but is not called by this path.
+- Backend `Makefile` includes `ra` and `imboy_journal` in the dependency graph and `include/deps.mk` pins Ra to `v3.3.0`; the Journal dependency is currently pinned to a fixed commit rather than a release tag.
+- No PostgreSQL Projector, authorization lease, Journal-backed offline history/read path, or 30-minute PostgreSQL outage drill exists yet. Keep production Journal enablement disabled until these are implemented and verified.
+
+## 44. C2C cutover safety gate / C2C 切换安全门
+
+Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:append/1` as a one-line change. The current successful C2C path immediately enqueues the PostgreSQL staging row and asynchronous delivery later calls `c2c_delivery_snapshot/5`, reply-source lookup, and other data access. A Journal append alone would ACK a message without establishing those PG projections, offline history visibility, retry/expiry metadata, or delivery recovery. The cutover must be a vertical slice with a Journal-backed committed-event delivery consumer, idempotent PG projector, offline backfill/read path, authorization lease, and replay-safe delivery state.
+
+不要把 `msg_store_ds:stage_with_sequence/13` 简单替换成 `msg_journal_writer:append/1`。当前 C2C 成功路径紧接着把 PostgreSQL staging 行入队，异步投递又调用 `c2c_delivery_snapshot/5`、回复来源查询及其他数据访问。仅 Journal append 会导致消息已 ACK，却没有建立这些 PG 投影、离线历史可见性、重试/过期元数据或投递恢复能力。必须通过垂直切片同时实现 Journal committed-event 投递消费者、幂等 PG Projector、离线补拉/读取路径、权限租约和可重放投递状态，再切换 C2C。
