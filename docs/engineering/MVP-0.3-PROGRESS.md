@@ -187,3 +187,11 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - OTP 29: compile PASS; EUnit 19 tests / 0 failures; xref PASS.
 - The real Ra WAL prototype test reads payloads through the Ra log effect, verifies metadata-only state and exact live indexes, commits a required consumer checkpoint, verifies payload metadata/live-index reclamation, restarts the Ra System from the same directory, then verifies the checkpoint query and idempotency state.
 - Physical WAL segment truncation after snapshot remains NOT_VERIFIED.
+## 20. WAL checkpoint、Snapshot 与物理日志回收 / WAL checkpoint, snapshot, and physical log reclamation
+
+- Fixed the integration test's snapshot helper result pattern; the previous failure was an incorrect test tuple match, not a reported data-loss failure.
+- CI: [run 47274081649](https://github.com/imboy-pub/imboy-journal/actions/runs/47274081649), commit `aa1770bb0046ec2d1055b66d87bf801967fbccf8`.
+- OTP 28 and OTP 29: compile PASS; EUnit 19 tests / 0 failures; xref PASS.
+- The real single-node Ra integration test now asserts that after the required consumer checkpoint, Ra has taken a snapshot at or beyond the checkpoint command and reports `num_segments = 0`; after Ra System restart, checkpoint and deduplication state are recovered while reclaimed payload metadata remains absent.
+- Added partition-isolation tests: checkpointing partition A does not reclaim partition B; the required consumer must checkpoint each partition independently. Added checkpoint regression and unknown-consumer rejection tests.
+- Still not proven: multi-member snapshot install/reclamation, leader change during a WAL read, durable PostgreSQL transaction + checkpoint, physical disk-watermark backpressure, and the 30-minute PostgreSQL outage drill.
