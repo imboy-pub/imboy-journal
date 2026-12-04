@@ -106,3 +106,8 @@
 - OTP 29: compile PASS; EUnit 9 tests / 0 failures; xref PASS.
 - Covers configured default timeout overloads, bounded per-partition page query, and the page query after single-node Ra restart recovery.
 - Does not cover multi-member cluster, consumer checkpoint, log retention, Backend integration, PostgreSQL projector, authorization leases, or the 30-minute outage drill.
+## 11. 分页上限与服务端序号保护 / Page cap and server-owned sequence
+
+**中文：** 新增 `max_read_page_size`，单位为条 Event，默认 1000；状态机对单次分页查询强制执行上限，超限返回 `page_size_exceeded`。事件入口拒绝客户端传入保留字段 `partition_seq`，该序号只能由 Journal 状态机分配。新增测试覆盖分页上限与序号字段保护。
+
+**English:** Added `max_read_page_size`, measured in events, defaulting to 1000. The state machine enforces the cap on each page query and returns `page_size_exceeded` when exceeded. Event ingress rejects the client-supplied reserved field `partition_seq`; only the Journal state machine may assign this sequence. Tests cover both the page cap and server-owned sequence invariant.
