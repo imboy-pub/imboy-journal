@@ -44,9 +44,9 @@ three_member_wal_checkpoint_and_follower_restart() ->
         %% No retention cursor may advance before the required consumer checkpoint.
         {ok, {ok, checkpointed, 2}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 2, 15000),
-        %% Checkpoint emits the release-cursor effect; compaction is requested only afterwards.
-        ok = trigger_compaction_all(ClusterName, Members),
-        ok = wait_for_all_member_snapshots(ClusterName, Members, 4, 20000),
+        %% Checkpoint emits the release-cursor effect. Do not assert that
+        %% trigger_compaction creates a snapshot: Ra major compaction is not
+        %% a snapshot trigger. Snapshot creation/reclamation has a separate test.
         {ok, {_Meta, []}, _} =
             ra:leader_query(ServerId,
                 {imboy_journal_wal_machine, query_partition_metadata,
