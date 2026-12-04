@@ -21,8 +21,15 @@ status() ->
 -spec init([]) -> {ok, map()} | {stop, term()}.
 init([]) ->
     case start_configured_cluster() of
-        {ok, ServerId, SystemName, DataDir} ->
-            {ok, #{server_id => ServerId, system_name => SystemName, data_dir => DataDir}};
+        {ok, ServerId, SystemName, DataDir, Mode, Members, SeedNode} ->
+            {ok, #{
+                server_id => ServerId,
+                system_name => SystemName,
+                data_dir => DataDir,
+                mode => Mode,
+                members => Members,
+                seed_node => SeedNode
+            }};
         {error, Reason} ->
             {stop, Reason}
     end.
@@ -30,13 +37,22 @@ init([]) ->
 handle_call(server_id, _From, #{server_id := ServerId} = State) ->
     {reply, {ok, ServerId}, State};
 handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
-                             data_dir := DataDir} = State) ->
+                             data_dir := DataDir, mode := Mode,
+                             members := Members, seed_node := SeedNode} = State) ->
     Reply =
         try
             case ra:members(ServerId) of
-                {ok, Members, Leader} ->
-                    {ok, #{system => SystemName, server_id => ServerId,
-                           members => Members, leader => Leader, data_dir => DataDir}};
+                {ok, RaMembers, Leader} ->
+                    {ok, #{
+                        system => SystemName,
+                        server_id => ServerId,
+                        members => RaMembers,
+                        leader => Leader,
+                        data_dir => DataDir,
+                        mode => Mode,
+                        configured_members => Members,
+                        seed_node => SeedNode
+                    }};
                 Other ->
                     {error, {ra_members, Other}}
             end
@@ -68,7 +84,7 @@ start_configured_cluster() ->
         single ->
             start_single_node();
         cluster ->
-            {error, cluster_mode_not_implemented};
+            start_cluster_node();
         Other ->
             {error, {invalid_mode, Other}}
     end.
@@ -88,14 +104,103 @@ start_single_node() ->
             RaDataDir = filename:join(DataDir, "ra"),
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
                 ok ->
-                    start_ra_system(SystemName, RaDataDir, ClusterName,
-                                    MaxEvents, MaxPayloadBytes, MaxReadPageSize);
+                    Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
+                    case ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir)) of
+                        ok ->
+                            start_single_cluster(SystemName, ClusterName, Machine, DataDir);
+                        {error, _} = Error ->
+                            Error
+                    end;
                 {error, Reason} ->
                     {error, {data_dir_unavailable, Reason}}
             end;
         {error, _} = Error ->
             Error
     end.
+
+start_single_cluster(SystemName, ClusterName, Machine, DataDir) ->
+    ServerId = {ClusterName, node()},
+    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, [ServerId]) of
+        {ok, [ServerId], []} ->
+            {ok, ServerId, SystemName, DataDir, single, [node()], node()};
+        {ok, Started, NotStarted} ->
+            {error, {single_node_cluster_incomplete, Started, NotStarted}};
+        {error, Reason} ->
+            {error, {ra_cluster_start_failed, Reason}}
+    end.
+
+start_cluster_node() ->
+    SystemName = application:get_env(imboy_journal, ra_system, imboy_journal),
+    ClusterName = application:get_env(imboy_journal, cluster_name, imboy_journal),
+    DataDir0 = application:get_env(imboy_journal, data_dir, "data/imboy_journal"),
+    Members = application:get_env(imboy_journal, cluster_members, []),
+    SeedNode = application:get_env(imboy_journal, cluster_seed_node, undefined),
+    MaxEvents = application:get_env(imboy_journal, max_events, 100000),
+    MaxPayloadBytes = application:get_env(imboy_journal, max_payload_bytes, 1048576),
+    DefaultTimeout = application:get_env(imboy_journal, default_timeout, 5000),
+    MaxReadPageSize = application:get_env(imboy_journal, max_read_page_size, 1000),
+    case valid_cluster_config(SystemName, ClusterName, DataDir0, Members, SeedNode,
+                              MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize) of
+        ok ->
+            DataDir = filename:absname(DataDir0),
+            RaDataDir = filename:join(DataDir, "ra"),
+            case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
+                ok ->
+                    Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
+                    case ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir)) of
+                        ok ->
+                            start_cluster_member(SystemName, ClusterName, Machine,
+                                                 DataDir, Members, SeedNode);
+                        {error, _} = Error ->
+                            Error
+                    end;
+                {error, Reason} ->
+                    {error, {data_dir_unavailable, Reason}}
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNode) ->
+    ServerId = {ClusterName, node()},
+    ServerIds = [{ClusterName, SeedNode} |
+                 [{ClusterName, N} || N <- lists:delete(SeedNode, Members)]],
+    case node() =:= SeedNode of
+        false ->
+            %% Non-seed nodes start their local Ra system first. The configured
+            %% seed creates the cluster after the member nodes are online.
+            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+        true ->
+            case ra:members(ServerId) of
+                {ok, _ExistingMembers, _Leader} ->
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                _ ->
+                    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
+                        {ok, Started, NotStarted} when length(Started) >= 2 ->
+                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                        {ok, Started, NotStarted} ->
+                            {error, {cluster_quorum_not_started, Started, NotStarted}};
+                        {error, Reason} ->
+                            {error, {ra_cluster_start_failed, Reason}}
+                    end
+            end
+    end.
+
+machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
+    {module, imboy_journal_machine,
+     #{name => ClusterName,
+       max_events => MaxEvents,
+       max_payload_bytes => MaxPayloadBytes,
+       max_read_page_size => MaxReadPageSize}}.
+
+ra_system_config(SystemName, RaDataDir) ->
+    #{
+        name => SystemName,
+        names => ra_system:derive_names(SystemName),
+        data_dir => RaDataDir,
+        wal_data_dir => filename:join(RaDataDir, "wal"),
+        wal_sync_method => datasync
+    }.
 
 valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes,
              DefaultTimeout, MaxReadPageSize) ->
@@ -109,32 +214,24 @@ valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes,
         false -> {error, invalid_configuration}
     end.
 
-start_ra_system(SystemName, RaDataDir, ClusterName, MaxEvents, MaxPayloadBytes,
-                MaxReadPageSize) ->
-    SystemConfig = #{
-        name => SystemName,
-        names => ra_system:derive_names(SystemName),
-        data_dir => RaDataDir,
-        wal_data_dir => filename:join(RaDataDir, "wal"),
-        wal_sync_method => datasync
-    },
-    case ensure_ra_system(SystemName, SystemConfig) of
-        ok ->
-            Machine = {module, imboy_journal_machine,
-                       #{name => ClusterName, max_events => MaxEvents,
-                         max_payload_bytes => MaxPayloadBytes,
-                         max_read_page_size => MaxReadPageSize}},
-            ServerId = {ClusterName, node()},
-            case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, [ServerId]) of
-                {ok, [ServerId], []} ->
-                    {ok, ServerId, SystemName, filename:dirname(RaDataDir)};
-                {ok, Started, NotStarted} ->
-                    {error, {single_node_cluster_incomplete, Started, NotStarted}};
-                {error, Reason} ->
-                    {error, {ra_cluster_start_failed, Reason}}
-            end;
-        {error, _} = Error ->
-            Error
+valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
+                     MaxEvents, MaxPayloadBytes, DefaultTimeout, MaxReadPageSize) ->
+    BaseValid =
+        is_atom(SystemName) andalso is_atom(ClusterName) andalso
+        is_list(DataDir) andalso DataDir =/= [] andalso
+        is_integer(MaxEvents) andalso MaxEvents > 0 andalso
+        is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
+        is_integer(DefaultTimeout) andalso DefaultTimeout > 0 andalso
+        is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0,
+    MembersValid =
+        is_list(Members) andalso length(Members) =:= 3 andalso
+        lists:all(fun is_atom/1, Members) andalso
+        length(lists:usort(Members)) =:= 3 andalso
+        lists:member(SeedNode, Members) andalso
+        lists:member(node(), Members),
+    case BaseValid andalso MembersValid of
+        true -> ok;
+        false -> {error, invalid_cluster_configuration}
     end.
 
 ensure_ra_system(SystemName, SystemConfig) ->
