@@ -364,3 +364,18 @@ CI `47295327259` compiled on OTP 28/29 but failed both cluster startup tests wit
 Replaced the broad WAL scan with a member-data check that looks for a UID subdirectory containing `config`. This permits a fresh Ra System's shared scaffolding while retaining fail-closed behavior when a persisted member config exists but its identity file is missing. Fix commit: `6a1551d476c11652c9f7544ded7f561cfec68a80`.
 
 Validation: new CI for this commit has not yet been observed. Required next checks: OTP 28/29 initial cluster bootstrap, identity file creation on all three members, follower full-BEAM restart using the original UID, and refusal to start when a real `<uid>/config` exists but identity is missing.
+## 40. Idempotent retry retains the original conversation sequence / 幂等重试保留原始会话序号
+
+Updated WAL machine idempotency records from `{EventId, EventHash}` to `{EventId, EventHash, Partition, Sequence}`. An identical append now returns `{ok, duplicate, EventId, Partition, Sequence}` even after the payload WAL entry and live metadata have been reclaimed after the required consumer checkpoint. A payload/key mismatch still returns `idempotency_conflict`.
+
+Added and updated tests for duplicate append before and after checkpoint/reclamation in `imboy_journal_wal_machine_tests`, `imboy_journal_wal_api_tests`, and `imboy_journal_wal_integration_tests`.
+
+Commits: `6d31d6d` implementation, `9b8adb8` state-machine test, `4aa1902` API test, `86e5ab9` integration test.
+
+CI `47303080758` failed because the two pre-existing API/integration assertions still expected the old 3-element duplicate result. Those assertions are now updated. Latest run `47303505110` for `86e5ab9` is pending; run `47303496195` for the intermediate API-test commit was in progress when superseded. No CI pass exists yet for the new return contract.
+
+Reliability note: the idempotency map currently retains sequence tombstones indefinitely. This is required to preserve retry identity after WAL reclamation, but it creates unbounded metadata growth unless a product-defined maximum retry horizon / tombstone compaction scheme is implemented. Do not claim bounded disk/memory use until this is addressed and tested.
+
+## 41. Backend integration remains a build/runtime scaffold, not message-path cutover / Backend 集成仍是构建与启动基础设施，尚未切换消息链路
+
+Backend branch `feat/message-journal-mvp-02` HEAD is `d63a94983c7a2b084b7614fe982123e62ad482f4`. It includes the Journal dependency/release/startup gate, but `msg_c2c_logic:stage_and_send_c2c/11` still calls PostgreSQL `msg_store_ds:stage_with_sequence`; no C2C Journal writer, PostgreSQL Projector, or authorization lease is implemented. Do not enable `journal_enabled` in production and do not claim PostgreSQL outage autonomy.
