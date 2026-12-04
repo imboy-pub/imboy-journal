@@ -170,10 +170,13 @@ with_server(Fun) ->
 validate(Event) when is_map(Event) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
     case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
-        true -> {error, reserved_field};
-        false -> case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
-        true -> ok;
-        false -> {error, missing_required_field}
+        true ->
+            {error, reserved_field};
+        false ->
+            case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
+                true -> ok;
+                false -> {error, missing_required_field}
+            end
     end;
 validate(_) ->
     {error, invalid_event}.
