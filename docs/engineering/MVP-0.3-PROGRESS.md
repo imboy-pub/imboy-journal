@@ -556,3 +556,11 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - The guard is applied to the WAL public page-read path and the metadata query path. Added a regression test that removes an index entry from a state fixture and verifies the page read fails closed.
 - Latest commit: `ad0f3ab2239aa4d9bd3ddd219886d8243ca607fe`. CI has not yet completed for this commit.
 - This closes one Journal-side silent-gap condition; it does not implement Backend's concrete PG projector, C2C acceptance cutover, online/offline delivery, authorization leases, or the 30-minute outage drill.
+ 
+## 61. Backend C2C sequence cutover mapping primitive / Backend C2C 序号切换映射原语
+
+- Backend adds `msg_journal_c2c_sequence:map/3` and EUnit coverage. It maps a Journal partition sequence into the existing PostgreSQL conversation sequence domain using an immutable per-conversation cutover tuple: `conv_seq = conv_start_seq + (partition_seq - journal_start_seq)`.
+- Added `docs/architecture/c2c-journal-sequence-cutover.md`, which requires a fenced cutover barrier: stop/drain legacy acceptance, compute the legacy high-water mark across staging/formal/archive copies, durably persist the mapping tuple and epoch, then switch ownership to Journal.
+- This avoids assuming Journal `partition_seq` and legacy `conv_seq` share the same origin. Directly writing one into the other can cause sequence regression/collision.
+- Backend branch commits: `d84cdad74324916017198bf25d3c6e1dea753520`, `48397e189283c491071082a13e63184ebd9c29c4`, `1ff272fa058db8c9519f702b1f433d0c3c1eff11`.
+- Important: this is a pure mapping primitive and cutover contract only. Durable mapping migration/table, per-conversation fencing, PG projection callback/checkpoint transaction, Delivery Consumer, Offline Reader and Authorization Lease are not implemented. Backend CI has not been verified for these commits.
