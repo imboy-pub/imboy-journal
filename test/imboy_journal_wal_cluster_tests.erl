@@ -63,22 +63,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
 
         {FollowerPeer, FollowerName, FollowerNode, FollowerDir} =
-            assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
-    Path = filename:join([filename:absname(DataDir), "identity",
-                           atom_to_list(ClusterName) ++ ".term"]),
-    {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
-    Identity = binary_to_term(Bin, [safe]),
-    ?assertEqual(SystemName, maps:get(system, Identity)),
-    ?assertEqual(ClusterName, maps:get(cluster, Identity)),
-    ?assertEqual({ClusterName, MemberNode}, maps:get(server_id, Identity)),
-    ?assertEqual(Members, maps:get(members, Identity)),
-    Uid = maps:get(uid, Identity),
-    ?assert(is_binary(Uid)),
-    ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
-                               [SystemName, {ClusterName, MemberNode}], 5000)),
-    ok.
-
-choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
+            choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
                             Peer2, Peer2Name, Node2, Peer2Dir),
         ok = peer:stop(FollowerPeer),
         Event3 = event(<<"wal-cluster-event-3">>, <<"wal-cluster-key-3">>, <<"payload-three">>),
@@ -109,6 +94,21 @@ choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
         _ = file:del_dir_r(BaseDir),
         restore_env(OldEnv)
     end.
+
+assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
+    Path = filename:join([filename:absname(DataDir), "identity",
+                           atom_to_list(ClusterName) ++ ".term"]),
+    {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
+    Identity = binary_to_term(Bin, [safe]),
+    ?assertEqual(SystemName, maps:get(system, Identity)),
+    ?assertEqual(ClusterName, maps:get(cluster, Identity)),
+    ?assertEqual({ClusterName, MemberNode}, maps:get(server_id, Identity)),
+    ?assertEqual(Members, maps:get(members, Identity)),
+    Uid = maps:get(uid, Identity),
+    ?assert(is_binary(Uid)),
+    ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
+                               [SystemName, {ClusterName, MemberNode}], 5000)),
+    ok.
 
 choose_follower(ClusterName, {ClusterName, Node1},
                 _Peer1, _Peer1Name, Node1, _Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
