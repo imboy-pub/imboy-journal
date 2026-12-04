@@ -1,12 +1,16 @@
 {application, imboy_journal,
  [{description, "IMBoy durable event journal"},
   {vsn, "0.1.0"},
-  {registered, []},
+  {registered, [imboy_journal_sup, imboy_journal_cluster]},
   {mod, {imboy_journal_app, []}},
   {applications, [kernel, stdlib, crypto, ra]},
   {env, [
       {mode, single},
+      {ra_system, imboy_journal},
+      {cluster_name, imboy_journal},
       {data_dir, "data/imboy_journal"},
+      {max_events, 100000},
+      {max_payload_bytes, 1048576},
       {default_timeout, 5000}
   ]},
   {modules, []}
