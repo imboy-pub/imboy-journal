@@ -16,7 +16,8 @@ wal_payload_read_and_checkpoint_recovery() ->
         required_consumers => [<<"pg_projector">>],
         max_events => 100,
         max_payload_bytes => 1048576,
-        max_read_page_size => 10
+        max_read_page_size => 10,
+        snapshot_interval => 1
     }},
     ok = filelib:ensure_dir(filename:join(DataDir, "ra/.keep")),
     SystemConfig = #{
