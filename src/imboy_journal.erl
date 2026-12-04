@@ -75,11 +75,20 @@ read_partition(Partition, FromSeq, Timeout) ->
 
 -spec read_partition(server_id(), binary(), pos_integer(), timeout_ms()) -> term().
 read_partition(ServerId, Partition, FromSeq, Timeout) ->
-    ra:leader_query(
-        ServerId,
-        {imboy_journal_machine, query_partition, [Partition, FromSeq]},
-        Timeout
-    ).
+    case storage_engine() of
+        legacy ->
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_machine, query_partition, [Partition, FromSeq]},
+                Timeout
+            );
+        wal ->
+            ra:process_command(
+                ServerId,
+                {read_partition_page, Partition, FromSeq, max_read_page_size()},
+                Timeout
+            )
+    end.
 
 -spec read_partition_page(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
 read_partition_page(Partition, FromSeq, Limit, Timeout) ->
@@ -143,6 +152,9 @@ checkpoint_position(ConsumerId, Partition) ->
 -spec storage_engine() -> legacy | wal.
 storage_engine() ->
     application:get_env(imboy_journal, storage_engine, legacy).
+
+max_read_page_size() ->
+    application:get_env(imboy_journal, max_read_page_size, 1000).
 
 -spec health() -> term().
 health() ->
