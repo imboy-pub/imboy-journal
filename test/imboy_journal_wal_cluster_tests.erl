@@ -41,12 +41,12 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
-        ok = trigger_compaction_all(ServerId, Members),
-        ok = wait_for_all_member_snapshots(ServerId, Members, 2, 20000),
+        ok = trigger_compaction_all(ClusterName, Members),
+        ok = wait_for_all_member_snapshots(ClusterName, Members, 2, 20000),
         {ok, {ok, checkpointed, 2}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 2, 15000),
         ok = trigger_compaction_all(ServerId, Members),
-        ok = wait_for_all_member_snapshots(ServerId, Members, 4, 20000),
+        ok = wait_for_all_member_snapshots(ClusterName, Members, 4, 20000),
         {ok, {_Meta, []}, _} =
             ra:leader_query(ServerId,
                 {imboy_journal_wal_machine, query_partition_metadata,
@@ -66,6 +66,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
 
         {ok, RestartedPeer, RestartedNode} = start_peer(FollowerName),
         try
+            ?assertEqual(FollowerNode, RestartedNode),
             ok = start_remote_journal(RestartedNode, SystemName, ClusterName, Members, node(),
                                       FollowerDir),
             ok = wait_for_member_on_cluster(ServerId, RestartedNode, 30000),
@@ -80,8 +81,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
         after
             _ = try peer:stop(RestartedPeer) catch _:_ -> ok end
         end,
-        stop_supervisor(LocalSup),
-        _ = FollowerNode
+        stop_supervisor(LocalSup)
     after
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
@@ -90,7 +90,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
     end.
 
 choose_follower(ClusterName, {ClusterName, Node1},
-                Peer1, Peer1Name, Node1, Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
+                _Peer1, _Peer1Name, Node1, _Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
     {Peer2, Peer2Name, Node2, Peer2Dir};
 choose_follower(ClusterName, {ClusterName, Node2},
                 Peer1, Peer1Name, Node1, Peer1Dir, Peer2, _Peer2Name, _Node2, _Peer2Dir) ->
@@ -155,9 +155,10 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     ),
     ok.
 
-trigger_compaction_all(ServerId, Members) ->
+trigger_compaction_all(ClusterName, Members) ->
     lists:foreach(
         fun(MemberNode) ->
+            ServerId = {ClusterName, MemberNode},
             Result = case MemberNode =:= node() of
                 true -> ra:trigger_compaction(ServerId);
                 false -> rpc:call(MemberNode, ra, trigger_compaction, [ServerId], 10000)
@@ -171,9 +172,10 @@ trigger_compaction_all(ServerId, Members) ->
     ),
     ok.
 
-wait_for_all_member_snapshots(ServerId, Members, MinimumIndex, Timeout) ->
+wait_for_all_member_snapshots(ClusterName, Members, MinimumIndex, Timeout) ->
     lists:foreach(
         fun(MemberNode) ->
+            ServerId = {ClusterName, MemberNode},
             ok = wait_for_member_snapshot(ServerId, MemberNode, MinimumIndex, Timeout)
         end,
         Members
