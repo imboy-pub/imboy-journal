@@ -1,0 +1,13 @@
+{application, imboy_journal,
+ [{description, "IMBoy durable event journal"},
+  {vsn, "0.1.0"},
+  {registered, []},
+  {mod, {imboy_journal_app, []}},
+  {applications, [kernel, stdlib, crypto, ra]},
+  {env, [
+      {mode, single},
+      {data_dir, "data/imboy_journal"},
+      {default_timeout, 5000}
+  ]},
+  {modules, []}
+ ]}.
