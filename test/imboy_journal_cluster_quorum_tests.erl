@@ -50,6 +50,9 @@ three_member_cluster_commits_with_one_follower_down() ->
 ensure_distribution() ->
     case node() of
         nonode@nohost ->
+            %% GitHub-hosted Erlang test VMs may not have EPMD started yet.
+            _ = os:cmd("epmd -daemon"),
+            timer:sleep(100),
             case net_kernel:start([imboy_journal_quorum_test, shortnames]) of
                 {ok, _Pid} -> ok;
                 {error, {already_started, _Pid}} -> ok;
