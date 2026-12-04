@@ -30,7 +30,7 @@
 | 参数 / Parameter | 单位 / Unit | 说明 / Meaning |
 |---|---|---|
 | `data_dir` | 路径 / Path | Journal 数据根目录；支持相对路径和绝对路径 |
-| `max_events` | 条 / Events | 当前状态机事件总数硬上限，不是保留天数 |
+| `max_events` | 条 / Events | `legacy`：状态机累计事件上限；`wal`：尚未被所有必要消费者 checkpoint 的待处理事件上限；达到即拒绝新 append |
 | `max_payload_bytes` | Byte | 单条事件 payload 的最大二进制字节数；1,048,576 Byte = 1 MiB |
 | `default_timeout` | 毫秒 / ms | 默认 Ra 操作等待时间；`append/1`、`get_event/1`、`read_partition/2` 使用该值，显式超时重载可覆盖；启动时校验正整数 |
 | `max_read_page_size` | 条 / Events | 单次分页查询最大返回事件数；默认 1000，超过上限返回 `page_size_exceeded` |
@@ -59,7 +59,7 @@
 
 **容量和超时 / Capacity and timeout**
 
-- `max_events` counts Journal events in the current state machine. It is a hard prototype cap; appends are rejected when reached. It is not a time-based retention policy.
+- `max_events` is measured in Journal events. In `legacy` mode it caps all events retained by the state machine; in `wal` mode it caps events not yet checkpointed by every required consumer. Appends are rejected at the cap. It is not a time-based retention policy.
 - `max_payload_bytes` is measured using binary byte size, not character count.
 - `default_timeout` is expressed in milliseconds. `append/1`, `get_event/1`, and `read_partition/2` use it; overloads with an explicit timeout override it. Startup rejects non-positive or non-integer values.
 
