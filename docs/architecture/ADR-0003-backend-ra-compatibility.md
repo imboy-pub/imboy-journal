@@ -68,3 +68,21 @@ These are repository observations, not proof that the Ra versions are incompatib
 - Realtime/offline delivery consumer.
 - PostgreSQL projector with atomic projection/checkpoint transaction.
 - Authorization lease and 30-minute PostgreSQL outage drill.
+## 6. 2026-12-04 配置更新 / Configuration update on 2026-12-04
+
+**中文：** Backend `include/deps.mk` 已在分支 feat/message-journal-mvp-02 将 `dep_ra` pin 更新为官方上游 `rabbitmq/ra` tag `v3.3.0`；Journal `rebar.config` 已声明 Hex Ra `3.3.0`。上游 Ra v3.3.0 的 `ra.app.src` 声明 OTP 27/28/29 支持，运行依赖为 `gen_batch_server 0.10.0`、`aten 0.6.0`、`seshat 1.0.1`。上游 Ra 为 Apache-2.0/MPL-2.0 双许可证，Journal 自身仍为 MPL-2.0。
+
+**重要限制：** Backend 当前 Makefile 显式 `DEPS` 列表尚未包含 `ra` 或 `imboy_journal`。因此此次只完成依赖 pin 对齐，尚未证明 Backend Release 实际解析并运行 Ra 3.3.0。待 Journal 进入 Backend Release 依赖图后，必须执行干净构建并检查最终 `ra.app` 版本。
+
+**English:** On branch feat/message-journal-mvp-02, Backend `include/deps.mk` now pins `dep_ra` to the official upstream `rabbitmq/ra` tag `v3.3.0`; Journal `rebar.config` declares Hex Ra `3.3.0`. Upstream Ra v3.3.0 declares OTP 27/28/29 support in `ra.app.src`, with runtime dependencies `gen_batch_server 0.10.0`, `aten 0.6.0`, and `seshat 1.0.1`. Upstream Ra is dual-licensed under Apache-2.0/MPL-2.0; Journal itself remains MPL-2.0.
+
+**Important limitation:** Backend's current explicit Makefile `DEPS` list does not yet include `ra` or `imboy_journal`. This change aligns the dependency pin only; it does not prove that the Backend release resolves or runs Ra 3.3.0. Once Journal is added to the Backend release dependency graph, a clean build must verify the final `ra.app` version.
+
+## 7. 当前验证状态 / Current validation status
+
+- Ra pin alignment: **DONE on feature branches**.
+- Journal CI workflow for OTP 28/29 compile, EUnit, xref: **ADDED; NOT YET RUN**.
+- Backend clean release dependency resolution: **BLOCKED until Journal is added to active DEPS graph**.
+- Ra server lifecycle and durable restart: **NOT RUN**.
+- Three-member quorum/fault tests: **NOT RUN**.
+- PostgreSQL 30-minute end-to-end outage drill: **NOT RUN**.
