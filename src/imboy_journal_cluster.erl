@@ -1,6 +1,5 @@
 -module(imboy_journal_cluster).
 
--include_lib("kernel/include/file.hrl").
 -behaviour(gen_server).
 
 -export([start_link/0, server_id/0, status/0, storage_engine/0, write_member_identity/1]).
@@ -347,26 +346,16 @@ member_identity_path(DataDir, ClusterName) ->
     filename:join([DataDir, "identity", atom_to_list(ClusterName) ++ ".term"]).
 
 has_existing_ra_data(RaDataDir) ->
-    %% ra_system:start/1 creates directory scaffolding on a fresh node.
-    %% Directory existence alone is not evidence of a persisted Ra member.
-    %% Treat only non-empty files under the WAL directory as existing log data.
-    WalDir = filename:join(RaDataDir, "wal"),
-    has_nonempty_file(WalDir).
-
-has_nonempty_file(Path) ->
-    case file:list_dir(Path) of
+    %% Ra stores each member's durable log under <data_dir>/<uid>/config.
+    %% ra_system:start/1 may create shared WAL/system scaffolding on a fresh
+    %% node; that alone does not mean a member has previously been created.
+    case file:list_dir(RaDataDir) of
         {ok, Entries} ->
             lists:any(
                 fun(Entry) ->
-                    EntryPath = filename:join(Path, Entry),
-                    case filelib:is_dir(EntryPath) of
-                        true -> has_nonempty_file(EntryPath);
-                        false ->
-                            case file:read_file_info(EntryPath) of
-                                {ok, #file_info{type = regular, size = Size}} -> Size > 0;
-                                _ -> false
-                            end
-                    end
+                    MemberDir = filename:join(RaDataDir, Entry),
+                    filelib:is_dir(MemberDir) andalso
+                    filelib:is_file(filename:join(MemberDir, "config"))
                 end,
                 Entries
             );
