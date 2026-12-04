@@ -549,3 +549,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Added a state-machine regression test injecting a mismatched event ID into the WAL log effect.
 - Latest branch HEAD: `fbdeb8e1a0e65398a9ff3f935364a615f5dbcaf8`. CI run [47325376300](https://github.com/imboy-pub/imboy-journal/actions/runs/47325376300) is pending for preceding commit `a3cdfec8644056175ca06b9ab8e984bee9d17b84`; the newest test commit is not yet covered by a completed CI run.
 - This improves WAL read integrity only. Backend PostgreSQL projection, C2C cutover, delivery/offline paths, authorization lease, and the 30-minute outage drill remain incomplete.
+## 60. WAL partition index gap fail-closed / WAL 分区序号索引缺口保护
+
+- Further audit found `page_entries/5` stopped and returned the accumulated prefix when a sequence index entry was missing. This could make a damaged/incomplete page appear as a normal shorter page or empty page, leaving the consumer stalled without an explicit integrity error.
+- `page_entries` now compares the requested sequence against the committed partition high-water mark. Missing sequence entries or metadata for a committed sequence return explicit errors (`sequence_index_gap`, `sequence_metadata_missing`, `sequence_index_error`) rather than a partial/empty page.
+- The guard is applied to the WAL public page-read path and the metadata query path. Added a regression test that removes an index entry from a state fixture and verifies the page read fails closed.
+- Latest commit: `ad0f3ab2239aa4d9bd3ddd219886d8243ca607fe`. CI has not yet completed for this commit.
+- This closes one Journal-side silent-gap condition; it does not implement Backend's concrete PG projector, C2C acceptance cutover, online/offline delivery, authorization leases, or the 30-minute outage drill.
