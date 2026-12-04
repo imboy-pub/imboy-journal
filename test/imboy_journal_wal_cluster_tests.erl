@@ -86,7 +86,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
                 imboy_journal:read_partition_page(<<"conversation-1">>, 3, 10, 15000)
         after
             _ = try peer:stop(RestartedPeer) catch _:_ -> ok end
-        end,
+        end
     after
         _ = try stop_supervisor(LocalSup) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
