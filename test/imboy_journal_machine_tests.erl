@@ -43,6 +43,16 @@ partition_read_is_ordered_test() ->
     Read = imboy_journal_machine:query_partition(<<"c1">>, 1, S3),
     ?assertEqual([<<"e1">>, <<"e3">>], [maps:get(event_id, E) || E <- Read]).
 
+partition_page_is_bounded_and_ordered_test() ->
+    S0 = imboy_journal_machine:init(#{name => test}),
+    {S1, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
+    {S2, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e2">>, <<"k2">>, <<"c1">>)}, S1),
+    {S3, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e3">>, <<"k3">>, <<"c1">>)}, S2),
+    FirstPage = imboy_journal_machine:query_partition_page(<<"c1">>, 1, 2, S3),
+    SecondPage = imboy_journal_machine:query_partition_page(<<"c1">>, 3, 2, S3),
+    ?assertEqual([<<"e1">>, <<"e2">>], [maps:get(event_id, E) || E <- FirstPage]),
+    ?assertEqual([<<"e3">>], [maps:get(event_id, E) || E <- SecondPage]).
+
 capacity_is_bounded_test() ->
     S0 = imboy_journal_machine:init(#{name => test, max_events => 1}),
     {S1, _} = imboy_journal_machine:apply(#{}, {append, event(<<"e1">>, <<"k1">>, <<"c1">>)}, S0),
