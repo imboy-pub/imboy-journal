@@ -26,6 +26,9 @@ wal_engine_is_available_through_public_api() ->
         {ok, Sup1} = imboy_journal_sup:start_link(),
         unlink(Sup1),
         ?assertEqual(wal, imboy_journal:storage_engine()),
+        ok = application:set_env(imboy_journal, storage_engine, legacy),
+        ?assertEqual(wal, imboy_journal:storage_engine()),
+        ok = application:set_env(imboy_journal, storage_engine, wal),
         {ok, {ok, committed, <<"api-event-1">>, <<"conversation-1">>, 1}, _} =
             imboy_journal:append(Event),
         {ok, {_PartitionMeta, [{<<"conversation-1">>, 1}]}, _} =
