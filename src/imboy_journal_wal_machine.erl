@@ -30,6 +30,7 @@ init(Conf) ->
         max_pending_payload_bytes => maps:get(
             max_pending_payload_bytes, Conf, ?DEFAULT_MAX_PENDING_PAYLOAD_BYTES
         ),
+        snapshot_interval => maps:get(snapshot_interval, Conf, 1000),
         pending_count => 0,
         pending_payload_bytes => 0,
         events => #{},
@@ -48,7 +49,16 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         {error, _} = Error -> {State, Error}
     end;
 apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
-    read_partition_page(Meta, Partition, FromSeq, Limit, State);
+    maybe_release_cursor(RaftIndex, State, Reply) ->
+    Interval = maps:get(snapshot_interval, State, 1000),
+    case maps:get(pending_count, State) rem Interval of
+        0 ->
+            {State, Reply, [{release_cursor, RaftIndex, State}]};
+        _ ->
+            {State, Reply}
+    end.
+
+read_partition_page(Meta, Partition, FromSeq, Limit, State);
 apply(Meta, {read_event, EventId}, State) ->
     read_event(Meta, EventId, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
@@ -124,7 +134,7 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, #{}),
             UpdatedEntries = maps:put(Seq, {EventId, RaftIndex}, PartitionEntries),
-            {State#{
+            State1 = State#{
                 pending_count => PendingCount + 1,
                 pending_payload_bytes => PendingBytes + PayloadBytes,
                 events => Events,
@@ -132,7 +142,10 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
                 idempotency => Idempotency,
                 partition_seq => maps:put(Partition, Seq, Seqs),
                 partition_index => maps:put(Partition, UpdatedEntries, PartitionIndex)
-            }, {ok, committed, EventId, Partition, Seq}}
+            },
+            maybe_release_cursor(
+                RaftIndex, State1, {ok, committed, EventId, Partition, Seq}
+            )
     end.
 
 read_partition_page(Meta, Partition, FromSeq, Limit, State)
