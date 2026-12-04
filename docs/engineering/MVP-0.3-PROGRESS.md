@@ -296,3 +296,30 @@ CI `47290975185` compiled but the Journal cluster-mode EUnit was cancelled becau
 Added `ensure_cluster_mesh/2` before seed bootstrap. It explicitly connects every configured BEAM node to every other member, waits within `cluster_bootstrap_timeout`, then calls `global:sync/0` on each member before invoking Ra cluster formation. This targets the observed overlapping-distribution-view condition. It is a runtime hypothesis that must be validated by the next CI; do not claim the cluster bootstrap is fixed until all three members start and quorum tests pass.
 
 Commit: `14df076015af9101d2cb0405deea9b9d7edfe114`.
+## 32. Ra 3.3.0 follower rejoin root cause: directory is runtime state / Ra Follower 重加入根因：Directory 属于运行时状态
+
+CI `47291551451` was not a pass: OTP 29 completed with 24 tests and one failure; OTP 28 was cancelled. The failing test is `three_member_wal_checkpoint_and_follower_restart`, where after a full peer BEAM restart the member appears in the cluster's configured member list but `ra:member_overview/2` returns `{error,noproc}`.
+
+Source inspection of Ra v3.3.0 confirms:
+
+- `ra_directory:init/2` creates the forward and reverse directory tables for a running Ra System; the directory maps server names to UIDs and UIDs to processes/parents.
+- `ra_server_sup_sup:restart_server_rpc/3` calls `recover_config/2`.
+- `recover_config/2` first calls `ra_directory:uid_of(System, RaName)`. If the new BEAM's Ra System has no restored name-to-UID mapping, it returns `name_not_registered` before it even attempts `ra_log:read_config/1`.
+- Ra's `ra_server_config()` requires the original `uid`, `id`, `cluster_name`, `log_init_args`, `initial_members`, and `machine` to start a server with `ra:start_server/2`.
+- `ra:start_or_restart_cluster/4` is not a safe rejoin shortcut for a single returning member: it tries `restart_server` on the first member and then every remaining member; if the first restart fails it falls back to `start_cluster`, which is initial-cluster formation and can generate new UIDs.
+
+Therefore the current `name_not_registered` branch that returns `{ok, ...}` is only safe as a first-boot placeholder while the seed forms the cluster; it is not a valid recovery path after an established cluster's follower BEAM restarts. Do not claim follower recovery is implemented.
+
+## 33. Required safe rejoin design / 必须实现的安全重加入设计
+
+Before enabling production cluster mode, persist a stable per-member identity record outside Ra's in-memory directory. At minimum it must bind `system_name`, `cluster_name`, `server_id`, original Ra UID, member list, machine/schema version, and local data directory. It must be written atomically and fsynced before the node reports ready, and must never be silently regenerated when existing Ra WAL data is present.
+
+On a returning member, load that identity and construct the exact `ra_server_config()` for `ra:start_server/2` using the original UID and original initial membership; verify the persisted Ra log config agrees before joining. If identity is missing or mismatched while WAL data exists, fail closed and require an explicit repair procedure. The identity record itself needs corruption, partial-write, backup/restore, and version-upgrade tests. The initial cluster bootstrap must persist the generated UID returned/observed for each member before readiness is announced.
+
+Alternative: contribute an upstream Ra API that reconstructs the local directory from persisted server metadata. Do not call private Ra internals or invent a UID. The current Ra public API does not provide a simple `restart_server` path when the local name-to-UID directory is empty.
+
+## 34. Backend integration gate / Backend 集成门禁
+
+Backend branch `feat/message-journal-mvp-02` currently pins `dep_ra = ... v3.3.0`, but its Makefile `DEPS` list does not include `ra` or `imboy_journal`, and the C2C message path still uses PostgreSQL staging/transaction logic. The Journal repository is not yet an actual Backend runtime dependency. Backend Projector, atomic PG projection checkpoint, C2C Journal append, offline replay, and 30-minute PostgreSQL outage remain NOT_IMPLEMENTED.
+
+Next implementation order: (1) stable Ra member identity + safe single-follower BEAM rejoin; (2) test leader restart and three independent failure domains; (3) bounded WAL retention and disk watermarks; (4) define a versioned Backend event contract; (5) add Journal dependency and implement PG projector transaction/checkpoint; (6) migrate C2C with explicit accepted/committed semantics; (7) 30-minute fault drill.
