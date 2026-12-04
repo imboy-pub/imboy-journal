@@ -107,10 +107,19 @@ start_single_node() ->
             RaDataDir = filename:join(DataDir, "ra"),
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
                 ok ->
-                    Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
-                    case ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir)) of
+                    case ensure_storage_engine_marker(DataDir, RaDataDir) of
                         ok ->
-                            start_single_cluster(SystemName, ClusterName, Machine, DataDir);
+                            Machine = machine_config(
+                                ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize
+                            ),
+                            case ensure_ra_system(
+                                SystemName, ra_system_config(SystemName, RaDataDir)
+                            ) of
+                                ok ->
+                                    start_single_cluster(SystemName, ClusterName, Machine, DataDir);
+                                {error, _} = Error ->
+                                    Error
+                            end;
                         {error, _} = Error ->
                             Error
                     end;
@@ -151,11 +160,22 @@ start_cluster_node() ->
             RaDataDir = filename:join(DataDir, "ra"),
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
                 ok ->
-                    Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
-                    case ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir)) of
+                    case ensure_storage_engine_marker(DataDir, RaDataDir) of
                         ok ->
-                            start_cluster_member(SystemName, ClusterName, Machine,
-                                                 DataDir, Members, SeedNode, BootstrapTimeout);
+                            Machine = machine_config(
+                                ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize
+                            ),
+                            case ensure_ra_system(
+                                SystemName, ra_system_config(SystemName, RaDataDir)
+                            ) of
+                                ok ->
+                                    start_cluster_member(
+                                        SystemName, ClusterName, Machine, DataDir,
+                                        Members, SeedNode, BootstrapTimeout
+                                    );
+                                {error, _} = Error ->
+                                    Error
+                            end;
                         {error, _} = Error ->
                             Error
                     end;
@@ -320,6 +340,49 @@ valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
     case BaseValid andalso MembersValid of
         true -> ok;
         false -> {error, invalid_cluster_configuration}
+    end.
+
+ensure_storage_engine_marker(DataDir, RaDataDir) ->
+    Marker = filename:join(DataDir, ".imboy_journal_storage_engine"),
+    Engine = application:get_env(imboy_journal, storage_engine, legacy),
+    Expected = atom_to_binary(Engine, utf8),
+    case file:read_file(Marker) of
+        {ok, Expected} ->
+            ok;
+        {ok, Actual} ->
+            {error, {storage_engine_mismatch, Actual, Expected}};
+        {error, enoent} ->
+            maybe_create_storage_engine_marker(Marker, RaDataDir, Engine, Expected);
+        {error, Reason} ->
+            {error, {storage_engine_marker_read_failed, Reason}}
+    end.
+
+maybe_create_storage_engine_marker(Marker, _RaDataDir, legacy, Expected) ->
+    write_storage_engine_marker(Marker, Expected);
+maybe_create_storage_engine_marker(Marker, RaDataDir, wal, Expected) ->
+    case file:list_dir(RaDataDir) of
+        {ok, []} ->
+            write_storage_engine_marker(Marker, Expected);
+        {ok, ExistingFiles} ->
+            {error, {wal_engine_requires_empty_data_dir, ExistingFiles}};
+        {error, enoent} ->
+            write_storage_engine_marker(Marker, Expected);
+        {error, Reason} ->
+            {error, {ra_data_dir_inspection_failed, Reason}}
+    end.
+
+write_storage_engine_marker(Marker, Expected) ->
+    case file:write_file(Marker, Expected, [exclusive]) of
+        ok ->
+            ok;
+        {error, eexist} ->
+            case file:read_file(Marker) of
+                {ok, Expected} -> ok;
+                {ok, Actual} -> {error, {storage_engine_mismatch, Actual, Expected}};
+                {error, Reason} -> {error, {storage_engine_marker_read_failed, Reason}}
+            end;
+        {error, Reason} ->
+            {error, {storage_engine_marker_write_failed, Reason}}
     end.
 
 valid_storage_engine() ->
