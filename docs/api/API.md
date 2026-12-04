@@ -153,6 +153,22 @@ Returns Ra member/leader information for the configured local server.
 
 返回当前配置的 Ra 成员与 Leader 信息。
 
+### WAL 引擎消费者接口 / WAL consumer API
+
+这些接口仅在 `storage_engine=wal` 时可用；默认 `legacy` 引擎返回 `unsupported_storage_engine`。
+
+These APIs are available only with `storage_engine=wal`; the default `legacy` engine returns `unsupported_storage_engine`.
+
+- `list_partitions/0`: returns each partition's latest allocated sequence. Consumers discover partitions and resume from their own durable cursor plus one.
+- `read_partition_page(Partition, FromSeq, Limit, Timeout)`: reads a bounded page of full payload events from the retained Ra WAL. Reclaimed sequence ranges return `{error, {sequence_reclaimed, ThroughSeq}}`.
+- `checkpoint(ConsumerId, Partition, ThroughSeq)`: advances a configured required consumer's monotonic retention checkpoint. Unknown consumers and backward/out-of-range checkpoints are rejected.
+- `checkpoint_position(ConsumerId, Partition)`: reads the current Journal retention checkpoint.
+- `overview/0`: exposes logical pending event/byte counters and configured limits.
+
+**读取成本 / Read cost:** WAL payload reads currently use a Ra `process_command` to execute the Ra log-read effect. A page read therefore adds a small Ra command to the replicated log; consumers should use bounded pages, avoid tight polling, and apply backoff when idle. This is an explicit prototype trade-off and must be benchmarked before production.
+
+**checkpoint 顺序 / Checkpoint ordering:** Journal checkpoint is a retention acknowledgement, not a substitute for the PostgreSQL projector's own transaction cursor. The PG projector must commit its business projection and PG cursor in one PG transaction first, then advance the Journal checkpoint. See the Backend integration contract's two-level checkpoint section.
+
 ## 4. 事件不变量 / Event invariants
 
 - Reusing an idempotency key with the same event returns the original event ID and does not allocate another sequence.
