@@ -100,8 +100,9 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
                 idempotency => Idempotency,
                 partition_seq => maps:put(Partition, Seq, Seqs),
                 partition_index => maps:put(Partition, UpdatedEntries, PartitionIndex)
-            }, {ok, committed, EventId, Partition, Seq}}.
-    
+            }, {ok, committed, EventId, Partition, Seq}}
+    end.
+
 read_partition_page(Meta, Partition, FromSeq, Limit, State)
     when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
          is_integer(Limit), Limit > 0 ->
