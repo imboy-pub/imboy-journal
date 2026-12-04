@@ -154,3 +154,16 @@
 **中文：** 代码仍把完整 payload 保存在 Ra 状态机 Map 中，`max_events=100000` 是保守硬上限，无法直接证明 30 分钟目标。新增 ADR-0004 提议把事件正文留在 Ra WAL，状态机只保存索引/幂等/分片序号/checkpoint，并利用 Ra `log` effect、`live_indexes/1`、checkpoint 和 release cursor 做按需读取与安全回收。该设计尚未实现，必须先做独立原型和快照/恢复/容量测试。
 
 **English:** The current code still stores complete payloads in the Ra state-machine map; `max_events=100000` is a conservative hard cap and cannot prove the 30-minute objective. New ADR-0004 proposes keeping payloads in the Ra WAL while the state machine stores only indexes/idempotency/partition sequences/checkpoints, using Ra `log` effects, `live_indexes/1`, checkpoints, and release cursors for on-demand reads and safe reclamation. This design is not implemented yet and requires an isolated prototype plus snapshot/recovery/capacity tests.
+## 18. 最新三节点故障 CI / Latest three-member fault CI
+
+- Workflow: [Journal CI run 47265455089](https://github.com/imboy-pub/imboy-journal/actions/runs/47265455089)
+- Tested commit: `b1b44e746996c1e5e57269d3f66dd8749c76bad3`
+- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- Covered: cluster-mode bootstrap across three BEAM peers; leadership transfer when needed; stopping the leader peer; election of a new leader; successful append after failover; stopping the remaining peer; rejection of a new durable append without quorum.
+- Limitation: all three BEAM nodes run on one CI host. This is a protocol/failover test, not proof of three independent physical failure domains or network packet partition.
+
+## 19. 下一项存储原型 / Next storage prototype
+
+ADR-0004 proposes keeping event payloads in the replicated Ra WAL and retaining only metadata in the state machine, using `log` effects, `live_indexes/1`, consumer checkpoints, and release cursors. This is the next critical capacity milestone because the current full-payload state map and 100,000-event hard cap cannot substantiate a 30-minute outage at production load.
+ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存元数据，并利用 `log` effect、`live_indexes/1`、消费者 checkpoint 和 release cursor 管理读取与回收。这是下一项关键容量里程碑，因为当前完整 payload 状态 Map 和 100,000 条硬上限无法证明生产负载下的 30 分钟自治能力。
