@@ -74,7 +74,7 @@ wal_payload_read_and_checkpoint_recovery() ->
 
         %% A snapshot must contain compact metadata, while live WAL payload indexes remain readable.
         ok = ra:trigger_compaction(ServerId),
-        {ok, OverviewBeforeCheckpoint} = wait_for_snapshot(ServerId, 15000),
+        {ok, OverviewBeforeCheckpoint} = wait_for_snapshot(ServerId, 3, 15000),
         PreCheckpointLog = maps:get(log, OverviewBeforeCheckpoint),
         ?assert(maps:get(snapshot_size, PreCheckpointLog) < byte_size(LargePayload) div 4),
         {ok, {_MetaLive, LiveAfterSnapshot}, _} =
@@ -95,7 +95,7 @@ wal_payload_read_and_checkpoint_recovery() ->
                 5000
             ),
         ok = ra:trigger_compaction(ServerId),
-        {ok, OverviewAfterCheckpoint} = wait_for_snapshot(ServerId, 15000),
+        {ok, OverviewAfterCheckpoint} = wait_for_snapshot(ServerId, 4, 15000),
         SnapshotLog = maps:get(log, OverviewAfterCheckpoint),
         ?assert(is_integer(maps:get(snapshot_index, SnapshotLog))),
         %% Commands are: append x2, WAL read request, checkpoint. The
@@ -139,21 +139,21 @@ wal_payload_read_and_checkpoint_recovery() ->
         _ = file:del_dir_r(DataDir)
     end.
 
-wait_for_snapshot(ServerId, Timeout) ->
+wait_for_snapshot(ServerId, MinimumIndex, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_for_snapshot_until(ServerId, Deadline).
+    wait_for_snapshot_until(ServerId, MinimumIndex, Deadline).
 
-wait_for_snapshot_until(ServerId, Deadline) ->
+wait_for_snapshot_until(ServerId, MinimumIndex, Deadline) ->
     case ra:member_overview(ServerId, 5000) of
         {ok, #{log := #{snapshot_index := SnapshotIndex}} = Overview, _Leader}
-            when is_integer(SnapshotIndex) ->
+            when is_integer(SnapshotIndex), SnapshotIndex >= MinimumIndex ->
             {ok, Overview};
         _ ->
             Remaining = Deadline - erlang:monotonic_time(millisecond),
             case Remaining > 0 of
                 true ->
                     timer:sleep(100),
-                    wait_for_snapshot_until(ServerId, Deadline);
+                    wait_for_snapshot_until(ServerId, MinimumIndex, Deadline);
                 false ->
                     error(release_cursor_snapshot_timeout)
             end
