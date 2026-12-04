@@ -113,9 +113,9 @@ Reads events in one partition from the given sequence. Ordering is partition-loc
 
 ### `read_partition_page(Partition, FromSeq, Limit, Timeout)`
 
-Reads at most `Limit` events from one partition, starting at `FromSeq`. The query uses a partition-local sequence index and does not scan/sort every event in the journal state. `Limit` must be a positive integer. This is the preferred API for consumers; keep each page bounded.
+Reads at most `Limit` events from one partition, starting at `FromSeq`. The query uses a partition-local sequence index and does not scan/sort every event in the journal state. `Limit` must be a positive integer no greater than the configured `max_read_page_size` (default 1000). Larger requests return `{error, page_size_exceeded}`. This is the preferred API for consumers; keep each page bounded.
 
-从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。查询使用分片内序号索引，不再扫描并排序整个 Journal 状态。 `Limit` 必须是正整数。消费者应优先使用此分页接口，避免无界读取。
+从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。查询使用分片内序号索引，不再扫描并排序整个 Journal 状态。 `Limit` 必须是正整数且不得超过配置的 `max_read_page_size`（默认 1000）；超过时返回 `{error, page_size_exceeded}`。消费者应优先使用此分页接口，避免无界读取。
 
 ### `health/0`
 
