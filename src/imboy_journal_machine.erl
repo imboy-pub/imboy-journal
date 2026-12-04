@@ -69,12 +69,12 @@ append_new_event(Event, EventId, IdemKey, Partition, State) ->
             }, {ok, committed, EventId, Partition, Seq}}
     end.
 
--spec query_event(map(), binary()) -> {ok, map()} | error.
-query_event(State, EventId) ->
+-spec query_event(binary(), map()) -> {ok, map()} | error.
+query_event(EventId, State) ->
     maps:find(EventId, maps:get(events, State)).
 
--spec query_partition(map(), binary(), pos_integer()) -> [map()].
-query_partition(State, Partition, FromSeq) ->
+-spec query_partition(binary(), pos_integer(), map()) -> [map()].
+query_partition(Partition, FromSeq, State) ->
     Events = maps:values(maps:get(events, State)),
     lists:sort(
         fun(A, B) -> maps:get(partition_seq, A) < maps:get(partition_seq, B) end,
