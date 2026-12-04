@@ -131,3 +131,10 @@ Do not switch the default Journal machine or integrate Backend against this prot
 **剩余限制 / Remaining limitation:** `idempotency` and `event_ids` exact tombstone maps are intentionally retained after payload reclamation so late retries cannot silently create duplicate messages. They currently have no bounded expiry/compaction policy, so metadata memory still grows with lifetime accepted events. A producer retry-horizon contract and safe dedup-tombstone retention policy are required before production capacity claims.
 
 The exact `idempotency` and `event_ids` tombstone maps are intentionally retained after payload reclamation so late retries cannot silently create duplicate messages. They currently have no bounded expiry/compaction policy, so metadata memory still grows with lifetime accepted events. A producer retry-horizon contract and safe dedup-tombstone retention policy are required before production capacity claims.
+## 9. Public API opt-in and storage-format guard / 公共 API opt-in 与存储格式保护
+
+- `storage_engine=wal` is now an opt-in Journal startup mode; the default remains `legacy`.
+- Public API dispatches append, event read, bounded partition page read, consumer checkpoint, and checkpoint-position query to the WAL machine when WAL mode is selected.
+- Startup writes `.imboy_journal_storage_engine` in the Journal data root. A later startup with a different engine is rejected. If a WAL engine is selected without a marker and the Ra data directory is non-empty, startup is rejected rather than risking interpretation of legacy Ra state as WAL state.
+- All three cluster members must agree on the storage engine, required-consumer list, and pending-payload logical-byte budget before the seed bootstraps the cluster.
+- The public API test verifies append/read/page/checkpoint, reclaimed-sequence reporting, restart recovery, duplicate idempotency, and refusal to switch the same data directory from WAL back to legacy.
