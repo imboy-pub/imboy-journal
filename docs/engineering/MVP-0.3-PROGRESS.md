@@ -436,3 +436,12 @@ Backend branch `feat/message-journal-mvp-02` HEAD is `d63a94983c7a2b084b7614fe98
 Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:append/1` as a one-line change. The current successful C2C path immediately enqueues the PostgreSQL staging row and asynchronous delivery later calls `c2c_delivery_snapshot/5`, reply-source lookup, and other data access. A Journal append alone would ACK a message without establishing those PG projections, offline history visibility, retry/expiry metadata, or delivery recovery. The cutover must be a vertical slice with a Journal-backed committed-event delivery consumer, idempotent PG projector, offline backfill/read path, authorization lease, and replay-safe delivery state.
 
 不要把 `msg_store_ds:stage_with_sequence/13` 简单替换成 `msg_journal_writer:append/1`。当前 C2C 成功路径紧接着把 PostgreSQL staging 行入队，异步投递又调用 `c2c_delivery_snapshot/5`、回复来源查询及其他数据访问。仅 Journal append 会导致消息已 ACK，却没有建立这些 PG 投影、离线历史可见性、重试/过期元数据或投递恢复能力。必须通过垂直切片同时实现 Journal committed-event 投递消费者、幂等 PG Projector、离线补拉/读取路径、权限租约和可重放投递状态，再切换 C2C。
+## 45. 2026-12-04 latest CI recheck and Backend vertical-slice contract / 最新 CI 复核与 Backend 垂直切片合同
+
+- Journal branch HEAD at recheck: `20922b437e3c34b9d0fde0a77c681ddcdbc51d37`.
+- Latest CI: [run 47312196322](https://github.com/imboy-pub/imboy-journal/actions/runs/47312196322), success.
+- OTP 28: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 25 tests / 0 failures; xref PASS.
+- Backend source re-audit confirms C2C still uses PostgreSQL `msg_store_ds:stage_with_sequence/13` or `/14`; `msg_journal_writer:append/1` is not called from `msg_c2c_logic`.
+- Added Backend checklist `docs/architecture/c2c-journal-vertical-slice-checklist.md` covering the canonical event envelope, safe cutover sequence, required delivery consumer, atomic PG projector/checkpoint, offline backfill, authorization lease, fault tests, and rollback.
+- No C2C cutover, projector, lease, or 30-minute PostgreSQL outage test was implemented in this increment. Do not enable Journal-backed C2C in production.
