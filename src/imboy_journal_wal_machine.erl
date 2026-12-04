@@ -48,33 +48,34 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         ok -> append_event(maps:get(index, Meta), Event, State);
         {error, _} = Error -> {State, Error}
     end;
-apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
-    read_partition_page(Meta, Partition, FromSeq, Limit, State);
-apply(Meta, {read_event, EventId}, State) ->
-    read_event(Meta, EventId, State);
+apply(Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
+    read_partition_page(Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
+apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
+    read_event(Meta, EventId, ReplyTo, Ref, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
 apply(_Meta, _Command, State) ->
     {State, {error, unsupported_command}}.
 
-read_event(Meta, EventId, State) when is_binary(EventId) ->
+read_event(_Meta, EventId, ReplyTo, Ref, State)
+    when is_binary(EventId), is_pid(ReplyTo), is_reference(Ref) ->
     case maps:find(EventId, maps:get(events, State)) of
         error ->
             {State, {error, not_found}};
         {ok, Metadata} ->
             RaIndex = maps:get(raft_index, Metadata),
-            From = maps:get(from, Meta, undefined),
             Effect = {log, [RaIndex],
                 fun(Commands) ->
                     PayloadEvents = decode_append_commands(Commands),
-                    case PayloadEvents of
-                        [Event] -> [{reply, From, {wrap_reply, {ok, Event}}}];
-                        _ -> [{reply, From, {wrap_reply, {error, wal_event_unavailable}}}]
-                    end
+                    Result = case PayloadEvents of
+                        [Event] -> {ok, Event};
+                        _ -> {error, wal_event_unavailable}
+                    end,
+                    [{send_msg, ReplyTo, {imboy_journal_wal_reply, Ref, Result}}]
                 end},
-            {State, '$ra_no_reply', [Effect]}
+            {State, {ok, read_accepted}, [Effect]}
     end;
-read_event(_Meta, _EventId, State) ->
+read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(RaftIndex, Event, State) ->
@@ -149,7 +150,7 @@ maybe_release_cursor(RaftIndex, State, Reply) ->
     end.
 
 
-read_partition_page(Meta, Partition, FromSeq, Limit, State)
+read_partition_page(Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State)
     when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
          is_integer(Limit), Limit > 0 ->
     MaxPageSize = maps:get(max_read_page_size, State),
@@ -172,17 +173,17 @@ read_partition_page(Meta, Partition, FromSeq, Limit, State)
                             {State, {ok, []}};
                         _ ->
                             RaIndexes = [RaIndex || {_EventId, RaIndex} <- Entries],
-                            From = maps:get(from, Meta, undefined),
                             Effect = {log, RaIndexes,
                                 fun(Commands) ->
                                     PayloadEvents = decode_append_commands(Commands),
-                                    [{reply, From, {wrap_reply, {ok, PayloadEvents}}}]
+                                    [{send_msg, ReplyTo,
+                                      {imboy_journal_wal_reply, Ref, {ok, PayloadEvents}}}]
                                 end},
-                            {State, '$ra_no_reply', [Effect]}
+                            {State, {ok, read_accepted}, [Effect]}
                     end
             end
     end;
-read_partition_page(_Meta, _Partition, _FromSeq, _Limit, State) ->
+read_partition_page(_Meta, _Partition, _FromSeq, _Limit, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_page_request}}.
 
 page_entries(_Seq, 0, _Index, _Events, Acc) ->
