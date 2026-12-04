@@ -339,7 +339,7 @@ query_checkpoint(ConsumerId, Partition, State) ->
 query_partition_metadata(Partition, FromSeq, Limit, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events = maps:get(events, State),
-    [maps:get(EventId, Events) || {EventId, _} <-
+    [maps:get(EventId, Events) || {_Seq, EventId, _RaIndex} <-
         page_entries(FromSeq, Limit, Index, Events, [])].
 
 -spec live_indexes(map()) -> [non_neg_integer()].
