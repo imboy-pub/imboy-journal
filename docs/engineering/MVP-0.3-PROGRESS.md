@@ -541,3 +541,11 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Updated the WAL metadata query for the new sequence-aware page-index tuple shape and added state-machine/API tests asserting the returned partition sequence.
 - CI: latest run [47324876611](https://github.com/imboy-pub/imboy-journal/actions/runs/47324876611) is queued; previous runs for intermediate commits were cancelled. Do not claim this fix is CI-passed until the queued run completes.
 - This is a Journal-to-Projector contract fix. It does not yet implement the concrete PG projector callback, C2C cutover, online/offline delivery, authorization lease, or the 30-minute PostgreSQL outage drill.
+## 59. WAL log/metadata correlation fails closed / WAL 日志与元数据关联失败时拒绝返回
+
+- WAL page and single-event read effects now validate that every retrieved Ra log command is an `{append, Event}` whose `event_id` matches the committed metadata position.
+- The effect attaches the authoritative committed `partition_seq` only after identity validation.
+- If the Ra log returns a different command, a truncated result, or a count mismatch, the API returns an explicit error (`wal_log_entry_identity_mismatch` / `wal_log_entry_count_mismatch`) rather than returning `[]` or a malformed event. This prevents an unavailable/corrupt log read from being mistaken for an empty partition page.
+- Added a state-machine regression test injecting a mismatched event ID into the WAL log effect.
+- Latest branch HEAD: `fbdeb8e1a0e65398a9ff3f935364a615f5dbcaf8`. CI run [47325376300](https://github.com/imboy-pub/imboy-journal/actions/runs/47325376300) is pending for preceding commit `a3cdfec8644056175ca06b9ab8e984bee9d17b84`; the newest test commit is not yet covered by a completed CI run.
+- This improves WAL read integrity only. Backend PostgreSQL projection, C2C cutover, delivery/offline paths, authorization lease, and the 30-minute outage drill remain incomplete.
