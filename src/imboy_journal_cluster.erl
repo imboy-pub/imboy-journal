@@ -1,7 +1,7 @@
 -module(imboy_journal_cluster).
 -behaviour(gen_server).
 
--export([start_link/0, server_id/0, status/0, storage_engine/0]).
+-export([start_link/0, server_id/0, status/0, storage_engine/0, write_member_identity/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -type server_id() :: {atom(), node()}.
@@ -207,18 +207,12 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                 ok ->
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 {error, not_found} ->
-                    %% First boot: the seed owns initial cluster formation.
                     {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
                 {error, name_not_registered} ->
-                    %% A fresh Ra system has no local server registration yet.
-                    %% Do not independently create this member with start_server/5:
-                    %% that generates a per-node UID and conflicts with the
-                    %% seed's start_cluster/4, which must assign one coherent
-                    %% initial membership/UID set to all members.
-                    %% The seed owns first cluster formation. For a returning
-                    %% member, the seed's Ra cluster recovery path must restart
-                    %% the persisted member using its recorded identity.
-                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                    restore_member_from_identity(
+                        SystemName, ClusterName, ServerId, Machine, ServerIds,
+                        DataDir, Members, SeedNode
+                    );
                 {error, Reason} ->
                     {error, {ra_member_restart_failed, ServerId, Reason}}
             end;
@@ -233,7 +227,12 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                                 ok ->
                                     case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
                                         {ok, Started, _NotStarted} when length(Started) >= 2 ->
-                                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                                            case persist_member_identities(SystemName, ClusterName, ServerIds, Members) of
+                                                ok ->
+                                                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                                                {error, _} = IdentityError ->
+                                                    IdentityError
+                                            end;
                                         {ok, Started, NotStarted} ->
                                             {error, {cluster_quorum_not_started, Started, NotStarted}};
                                         {error, Reason} ->
@@ -246,6 +245,109 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                             Error
                     end
             end
+    end.
+
+restore_member_from_identity(SystemName, ClusterName, ServerId, Machine,
+                               ServerIds, DataDir, Members, SeedNode) ->
+    IdentityPath = member_identity_path(DataDir, ClusterName),
+    case file:read_file(IdentityPath) of
+        {ok, Bin} ->
+            try binary_to_term(Bin, [safe]) of
+                #{system := SystemName, cluster := ClusterName,
+                  server_id := ServerId, uid := Uid,
+                  members := Members, schema_version := 1} when is_binary(Uid) ->
+                    Config = #{
+                        id => ServerId,
+                        uid => Uid,
+                        cluster_name => ClusterName,
+                        log_init_args => #{uid => Uid},
+                        initial_members => ServerIds,
+                        machine => Machine
+                    },
+                    case ra:start_server(SystemName, Config) of
+                        {ok, _Pid} ->
+                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                        {error, Reason} ->
+                            {error, {ra_member_identity_restore_failed, ServerId, Reason}}
+                    end;
+                _ ->
+                    {error, {ra_member_identity_mismatch, ServerId}}
+            catch
+                error:Reason ->
+                    {error, {ra_member_identity_corrupt, IdentityPath, Reason}}
+            end;
+        {error, enoent} ->
+            case has_existing_ra_data(filename:join(DataDir, "ra")) of
+                true ->
+                    {error, {ra_member_identity_missing_with_existing_data, ServerId}};
+                false ->
+                    %% Fresh member: the seed creates the initial cluster and
+                    %% persists the generated UID for this member.
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode}
+            end;
+        {error, Reason} ->
+            {error, {ra_member_identity_read_failed, IdentityPath, Reason}}
+    end.
+
+persist_member_identities(SystemName, ClusterName, ServerIds, Members) ->
+    lists:foldl(
+        fun({ClusterName, MemberNode}, ok) ->
+            case rpc:call(MemberNode, ra_directory, uid_of, [SystemName, ClusterName], 5000) of
+                Uid when is_binary(Uid) ->
+                    Identity = #{
+                        schema_version => 1,
+                        system => SystemName,
+                        cluster => ClusterName,
+                        server_id => {ClusterName, MemberNode},
+                        uid => Uid,
+                        members => Members
+                    },
+                    case rpc:call(MemberNode, ?MODULE, write_member_identity,
+                                  [Identity], 5000) of
+                        ok -> ok;
+                        Other -> {error, {member_identity_persist_failed, MemberNode, Other}}
+                    end;
+                Other ->
+                    {error, {member_uid_lookup_failed, MemberNode, Other}}
+            end;
+           (_Member, Error) ->
+            Error
+        end,
+        ok,
+        ServerIds
+    ).
+
+write_member_identity(Identity) ->
+    DataDir = application:get_env(imboy_journal, data_dir, "data/imboy_journal"),
+    ClusterName = application:get_env(imboy_journal, cluster_name, imboy_journal),
+    Path = member_identity_path(filename:absname(DataDir), ClusterName),
+    ok = filelib:ensure_dir(Path),
+    TempPath = Path ++ ".tmp",
+    Bin = term_to_binary(Identity, [compressed]),
+    case file:write_file(TempPath, Bin, [raw, binary]) of
+        ok ->
+            case file:open(TempPath, [read, write, raw, binary]) of
+                {ok, IoDevice} ->
+                    SyncResult = file:sync(IoDevice),
+                    _ = file:close(IoDevice),
+                    case SyncResult of
+                        ok -> file:rename(TempPath, Path);
+                        {error, Reason} -> {error, {identity_sync_failed, Reason}}
+                    end;
+                {error, Reason} ->
+                    {error, {identity_open_failed, Reason}}
+            end;
+        {error, Reason} ->
+            {error, {identity_write_failed, Reason}}
+    end.
+
+member_identity_path(DataDir, ClusterName) ->
+    filename:join([DataDir, "identity", atom_to_list(ClusterName) ++ ".term"]).
+
+has_existing_ra_data(RaDataDir) ->
+    case file:list_dir(RaDataDir) of
+        {ok, Entries} -> Entries =/= [];
+        _ -> false
     end.
 
 wait_for_member_systems(SystemName, Members, Timeout) ->
