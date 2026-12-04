@@ -48,6 +48,77 @@ This repository is infrastructure, not a second business database or a general-p
 - 任何必要消费者或恢复快照仍依赖权威日志时，禁止截断或回收该数据。
   Never truncate authoritative journal data while a required consumer or recovery snapshot still needs it.
 
+
+## 3.1 Journal is an event log, not a second PostgreSQL / Journal 是事件日志，不是第二个 PostgreSQL
+
+### 中文：职责边界
+
+Journal 的权威职责仅限于可靠事件接收、事件顺序、幂等、复制持久化、消费者进度、回放、Snapshot 和日志生命周期管理。它不是通用业务数据库，也不是 PostgreSQL 替代品。
+
+**Journal 应保存：**
+- 已通过 Backend 业务验证、需要可靠接受的业务事件及其不透明 payload。
+- Journal 自身必需的内部元数据：事件 ID、幂等键、分片序号、Ra 日志位置、消费者 checkpoint、格式版本和 Snapshot 元数据。
+- 为保证正确恢复所必需的最小索引。
+
+**Journal 不应实现：**
+- 通用 SQL、任意条件查询、关系连接或报表查询。
+- 用户资料、好友关系、群组成员、权限规则等业务主数据的通用 CRUD 数据库。
+- 通用全文搜索、二级索引平台、缓存平台或通用 KV 数据库。
+- Garage/S3 已负责的图片、视频和附件二进制存储。
+- IMBoy 业务授权决策。Journal 只验证事件结构和必要的提交约束；授权由 Backend 在 append 前依据有效权限租约完成。
+
+PostgreSQL 继续作为关系型业务数据和查询投影存储。Journal 保存已接受的事件事实；Backend 决定业务规则；Projector 将事件幂等地投影到 PostgreSQL 及其他读模型。
+
+允许为 Journal 内部正确性建立有限索引，例如 event ID / idempotency key 去重索引、分片序号索引和 consumer checkpoint。这些索引必须有明确容量、保留期和恢复规则，不得演变为任意查询能力。
+
+### 事件范围与持久化等级
+
+所有 WebSocket **业务事件**必须通过 Journal 的统一事件入口，以便统一验证、路由、分类和观测；这不意味着所有事件都永久保存或都获得 durable ACK。
+
+- **Durable events：** 必须经过 Ra 的可靠提交合同后才能确认成功。包括消息创建、编辑、撤回、反应、必要回执及影响业务状态的会话/群组事件。
+- **Ephemeral/coalescible events：** 例如 typing、在线状态变化和临时业务信令，可按事件策略合并、设置 TTL 或仅短期保存。它们必须使用明确的非 durable 语义，不能返回 durable accepted，也不能成为历史消息事实。
+- **Protocol control frames：** ping/pong、传输层控制帧不属于 WebSocket 业务事件，不进入 Journal。
+
+任何被业务要求在 PostgreSQL 停机期间不得丢失的事件，都必须归类为 durable；不得仅因事件频率高而静默降为 ephemeral。事件分类必须由明确的 allowlist/schema policy 决定，不能由客户端自行声明持久化等级。
+
+### 禁止的范围膨胀
+
+新增查询引擎、通用索引、业务 CRUD、缓存或工作流能力前，必须先证明 Journal 核心合同无法满足需求，并新增 ADR 评审。默认优先将查询和业务投影交给 PostgreSQL，将附件交给对象存储，将业务决策交给 Backend。
+
+### English: Responsibility boundary
+
+The Journal is authoritative only for durable event acceptance, ordering, idempotency, replicated persistence, consumer progress, replay, snapshots, and log lifecycle management. It is not a general-purpose business database or a replacement for PostgreSQL.
+
+**The Journal should store:**
+- Opaque payloads of business events that have passed Backend validation and require reliable acceptance.
+- Minimal internal metadata required by the Journal: event IDs, idempotency keys, partition sequences, Ra log positions, consumer checkpoints, format versions, and snapshot metadata.
+- Only the indexes required for correctness and recovery.
+
+**The Journal must not implement:**
+- General SQL, arbitrary predicate queries, relational joins, or reporting queries.
+- A general CRUD database for user profiles, friendships, group membership, or authorization rules.
+- A general full-text search, secondary-index, cache, or key/value platform.
+- Image, video, or attachment binary storage already handled by Garage/S3.
+- IMBoy business authorization decisions. The Journal validates event structure and commit constraints; Backend authorizes appends using valid authorization leases.
+
+PostgreSQL remains the relational business-data and query-projection store. The Journal records accepted event facts; Backend owns business rules; Projectors idempotently materialize events into PostgreSQL and other read models.
+
+Limited internal indexes are allowed for correctness, such as event-ID/idempotency deduplication, partition sequence lookup, and consumer checkpoints. They must have explicit capacity, retention, and recovery rules and must not evolve into arbitrary query capabilities.
+
+### Event scope and durability classes
+
+All WebSocket **business events** must pass through the Journal's unified event ingress for consistent validation, routing, classification, and observability. This does not mean every event is retained forever or receives a durable acknowledgement.
+
+- **Durable events:** Must satisfy the Ra durable-commit contract before success is acknowledged. Examples include message creation, edits, recalls, reactions, required receipts, and conversation/group events that change business state.
+- **Ephemeral/coalescible events:** Typing, presence changes, and transient business signaling may be coalesced, TTL-bound, or retained only briefly according to policy. They must have explicit non-durable semantics, must not return a durable-accepted result, and must not become historical message facts.
+- **Protocol control frames:** Ping/pong and transport-level control frames are not WebSocket business events and do not enter the Journal.
+
+Any event required not to be lost during PostgreSQL maintenance must be classified as durable. High frequency alone is not a reason to silently downgrade an event to ephemeral. Event classes must be selected by an explicit allowlist/schema policy, never by a client-supplied durability flag.
+
+### Preventing scope creep
+
+Any proposal to add a query engine, general index, business CRUD, cache, or workflow capability requires evidence that the Journal's core contract cannot meet the need and a new ADR. By default, queries and business projections belong in PostgreSQL, attachments in object storage, and business decisions in Backend.
+
 ## 4. Erlang/OTP 工程规范 / Erlang/OTP engineering rules
 
 ### 4.1 OTP 行为与监督 / OTP behaviours and supervision
