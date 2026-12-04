@@ -337,3 +337,10 @@ Implemented an initial stable-identity recovery path in `imboy_journal_cluster.e
 Commits: `e271f09` (initial identity persistence/recovery), `fad660c` (lookup by full `{ClusterName, Node}` server ID).
 
 **Validation status:** This is a first implementation and has not yet passed CI. It still needs proof that the `ra_directory:uid_of/2` result is available immediately after cluster bootstrap on every peer, that the persisted identity survives peer replacement with the same node name and data directory, and that `ra:start_server/2` replays the original log and rejoins the existing cluster without conflicting membership. Do not claim follower rejoin until the three-member WAL integration test passes on OTP 28 and 29.
+## 36. Identity persistence assertions in three-member WAL test / 三成员 WAL 测试增加身份持久化断言
+
+Extended `three_member_wal_checkpoint_and_follower_restart` to inspect the identity file on all three members before stopping a follower. The test verifies system name, cluster name, full server ID, exact initial membership, binary UID, and equality between the persisted UID and the member's live `ra_directory:uid_of/2` result. It then continues with the existing full-BEAM follower restart, checkpoint recovery, reclaimed-sequence rejection, and retained-event read.
+
+Test commit: `e674e9c51c7f2ea4465cb92ca0c72e9d89b307e6`. CI: [run 47293346224](https://github.com/imboy-pub/imboy-journal/actions/runs/47293346224), queued. Earlier identity implementation CI runs were cancelled by newer pushes and therefore provide no pass/fail evidence.
+
+**Caution:** The identity file is currently persisted per node after initial Ra cluster creation. If the process crashes between cluster creation and completion of identity persistence, the cluster may exist without a complete identity set; current startup fails closed for missing identity with existing Ra data. A recovery/repair tool and crash-injection test for this exact window are still required.
