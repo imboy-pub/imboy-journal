@@ -11,6 +11,9 @@
     read_partition/3,
     read_partition/4,
     read_partition_page/4,
+    checkpoint/3,
+    checkpoint/4,
+    storage_engine/0,
     health/0,
     health/1,
     server_id/0
@@ -54,7 +57,12 @@ get_event(EventId, Timeout) ->
 
 -spec get_event(server_id(), binary(), timeout_ms()) -> term().
 get_event(ServerId, EventId, Timeout) ->
-    ra:leader_query(ServerId, {imboy_journal_machine, query_event, [EventId]}, Timeout).
+    case storage_engine() of
+        legacy ->
+            ra:leader_query(ServerId, {imboy_journal_machine, query_event, [EventId]}, Timeout);
+        wal ->
+            ra:process_command(ServerId, {read_event, EventId}, Timeout)
+    end.
 
 -spec read_partition(binary(), pos_integer()) -> term().
 read_partition(Partition, FromSeq) ->
@@ -76,13 +84,47 @@ read_partition(ServerId, Partition, FromSeq, Timeout) ->
 read_partition_page(Partition, FromSeq, Limit, Timeout) ->
     with_server(
         fun(ServerId) ->
-            ra:leader_query(
-                ServerId,
-                {imboy_journal_machine, query_partition_page, [Partition, FromSeq, Limit]},
-                Timeout
-            )
+            case storage_engine() of
+                legacy ->
+                    ra:leader_query(
+                        ServerId,
+                        {imboy_journal_machine, query_partition_page, [Partition, FromSeq, Limit]},
+                        Timeout
+                    );
+                wal ->
+                    ra:process_command(
+                        ServerId,
+                        {read_partition_page, Partition, FromSeq, Limit},
+                        Timeout
+                    )
+            end
         end
     ).
+
+-spec checkpoint(binary(), binary(), non_neg_integer()) -> term().
+checkpoint(ConsumerId, Partition, ThroughSeq) ->
+    checkpoint(ConsumerId, Partition, ThroughSeq, default_timeout()).
+
+-spec checkpoint(binary(), binary(), non_neg_integer(), timeout_ms()) -> term().
+checkpoint(ConsumerId, Partition, ThroughSeq, Timeout) ->
+    case storage_engine() of
+        legacy ->
+            {error, unsupported_storage_engine};
+        wal ->
+            with_server(
+                fun(ServerId) ->
+                    ra:process_command(
+                        ServerId,
+                        {checkpoint, ConsumerId, Partition, ThroughSeq},
+                        Timeout
+                    )
+                end
+            )
+    end.
+
+-spec storage_engine() -> legacy | wal.
+storage_engine() ->
+    application:get_env(imboy_journal, storage_engine, legacy).
 
 -spec health() -> term().
 health() ->
