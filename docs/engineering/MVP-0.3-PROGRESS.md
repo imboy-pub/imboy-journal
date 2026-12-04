@@ -599,3 +599,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - The separate active-owner test covers both staging and direct formal C2C writes and asserts neither inserts a row after Journal ownership is active.
 - Backend commit: `3160f2258122edee46d74749f63fd0b578bc2db8`. No Backend CI run is currently visible for the latest branch HEAD; these PG tests are committed but not yet verified.
 - Remaining: Journal append path must enforce the active cutover epoch without depending on PostgreSQL availability; PG projector callback/checkpoint transaction, Delivery Consumer, Offline Reader, Authorization Lease, and 30-minute outage drill remain incomplete.
+## 67. Align canonical PostgreSQL projector consumer ID / 统一 PostgreSQL Projector 消费者标识
+
+- Cross-repository audit found Journal `app.src` defaulted `required_consumers` to `pg_projector`, while Backend Projector defaults to `postgres-projector-v1`; Backend example config also explicitly overrode required consumers with `pg_projector`.
+- Aligned Journal application default and Backend example config to the canonical `postgres-projector-v1`; updated Backend projector contract tests to use the same identifier.
+- Backend integration contract now documents that `imboy.consumer_id` must equal an entry in Journal `imboy_journal.required_consumers`.
+- This prevents a default deployment mismatch that would reject Projector startup or break the intended WAL retention registration. CI has not yet run for the latest changes.
+- This is a configuration consistency fix only. Production Projector callback/atomic checkpoint, Journal ownership epoch, Delivery Consumer, Offline Reader, Authorization Lease, and 30-minute PG outage test remain incomplete.
