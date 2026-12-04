@@ -8,9 +8,25 @@
       {mode, single},
       {ra_system, imboy_journal},
       {cluster_name, imboy_journal},
+
+      %% Journal 数据根目录。
+      %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
+      %% current working directory (CWD) 为基准，不是本配置文件或源码目录。
+      %% 生产环境建议使用绝对路径，并确保目录位于持久化磁盘/卷上。
+      %% Ra 实际数据目录为 <data_dir>/ra，WAL 目录为 <data_dir>/ra/wal。
       {data_dir, "data/imboy_journal"},
+
+      %% 当前状态机可保留的事件总数上限，单位：条 Journal Event。
+      %% 这是当前原型的硬容量上限，不是按时间计算的保留策略；
+      %% 达到上限后新事件 append 会被拒绝。
       {max_events, 100000},
+
+      %% 单条事件 payload 的最大长度，单位：Byte（字节）。
+      %% 1048576 Byte = 1 MiB；按 Erlang binary 的 byte_size/1 计算。
       {max_payload_bytes, 1048576},
+
+      %% 预期的默认 Ra 操作等待超时，单位：毫秒（ms）。
+      %% 注意：当前公共 API 要求调用方显式传入 Timeout，本配置尚未接入默认值逻辑。
       {default_timeout, 5000}
   ]},
   {modules, []}
