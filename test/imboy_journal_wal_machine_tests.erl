@@ -1,0 +1,71 @@
+-module(imboy_journal_wal_machine_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+metadata_does_not_retain_payload_test() ->
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    Event = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"secret-body">>),
+    {S1, {ok, committed, <<"event-1">>, <<"partition-1">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 7}, {append, Event}, S0),
+    {ok, Metadata} = imboy_journal_wal_machine:query_event_metadata(<<"event-1">>, S1),
+    ?assertNot(maps:is_key(payload, Metadata)),
+    ?assertEqual(byte_size(<<"secret-body">>), maps:get(payload_bytes, Metadata)),
+    ?assertEqual([7], imboy_journal_wal_machine:live_indexes(S1)).
+
+duplicate_and_conflict_use_payload_hash_test() ->
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    E1 = event(<<"event-1">>, <<"same-key">>, <<"partition-1">>, <<"body">>),
+    E2 = E1#{payload => <<"changed">>},
+    {S1, {ok, committed, <<"event-1">>, <<"partition-1">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
+    {S1, {ok, duplicate, <<"event-1">>}} =
+        imboy_journal_wal_machine:apply(#{index => 2}, {append, E1}, S1),
+    {S1, {error, idempotency_conflict}} =
+        imboy_journal_wal_machine:apply(#{index => 3}, {append, E2}, S1).
+
+read_page_emits_wal_log_effect_test() ->
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    E = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 11}, {append, E}, S0),
+    From = {self(), make_ref()},
+    {S1, '$ra_no_reply', [{log, [11], ReadFun}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 12, from => From},
+            {read_partition_page, <<"partition-1">>, 1, 10},
+            S1
+        ),
+    ?assert(is_function(ReadFun, 1)),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S0)).
+
+checkpoint_requires_all_consumers_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        required_consumers => [<<"pg">>, <<"search">>]
+    }),
+    E = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 1}, {append, E}, S0),
+    {S2, {ok, checkpointed, 1}, []} =
+        imboy_journal_wal_machine:apply(
+            #{index => 2},
+            {checkpoint, <<"pg">>, <<"partition-1">>, 1},
+            S1
+        ),
+    ?assertEqual([1], imboy_journal_wal_machine:live_indexes(S2)),
+    {S3, {ok, checkpointed, 1}, [{release_cursor, 3, S3}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 3},
+            {checkpoint, <<"search">>, <<"partition-1">>, 1},
+            S2
+        ),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S3)),
+    ?assertEqual(0, maps:get(pending_count, S3)),
+    ?assertEqual(0, maps:get(pending_payload_bytes, S3)).
+
+event(Id, Key, Partition, Payload) ->
+    #{
+        event_id => Id,
+        idempotency_key => Key,
+        partition_key => Partition,
+        schema_version => 1,
+        event_type => <<"message.created">>,
+        payload => Payload
+    }.
