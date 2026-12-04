@@ -232,3 +232,12 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - OTP 29: compile PASS; EUnit 23 tests / 0 failures; xref PASS.
 
 **仍未达到 MVP 0.3 / MVP 0.3 remains incomplete:** PostgreSQL Projector executable implementation, PG transaction/cursor integration, Backend durable C2C vertical slice, authorization lease, disk physical-watermark backpressure, multi-node WAL snapshot install/recovery, leader change during WAL payload read, and 30-minute outage/catch-up drill remain outstanding.
+## 25. WAL 元数据索引优化与去重保留风险 / WAL metadata index optimization and dedup-retention risk
+
+**中文：** 分片序号索引从普通 Map 改为 `gb_trees`。分页按序号查找为有序树查询；checkpoint 回收通过 `take_smallest` 只遍历待回收前缀，避免每次 checkpoint 都扫描整个分片索引。这是面向高积压消费的复杂度优化，仍需 OTP 28/29 CI 与多节点 WAL 集成测试验证。
+
+同时确认一个尚未解决的容量问题：WAL checkpoint 会回收 payload metadata 和 partition index，但 `event_ids` 与 `idempotency` tombstone 目前永久保留，以支持历史重复请求返回 duplicate。这两张 Map 仍随历史事件总量无界增长。ADR-0004 已记录必须定义生产者最大重试期限，并实现有界 tombstone 保留；在此之前不能宣称 Journal 状态机元数据已完全有界。
+
+**English:** The partition sequence index has been changed from a plain Map to `gb_trees`. Page lookup uses ordered-tree access; checkpoint reclamation repeatedly takes the smallest sequence and visits only the reclaimable prefix instead of scanning the entire partition index on every checkpoint. This reduces work for high-backlog consumers and still requires OTP 28/29 CI plus multi-member WAL integration validation.
+
+A remaining capacity issue is now explicit: WAL checkpoint reclaims payload metadata and partition indexes, but `event_ids` and `idempotency` tombstones are retained forever to preserve duplicate responses for historical retries. These maps still grow without bound with lifetime event count. ADR-0004 records the need to define the producer retry horizon and implement bounded tombstone retention; until then, Journal state-machine metadata is not fully bounded.
