@@ -521,3 +521,9 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Backend PR [#128](https://github.com/imboy-pub/imboy/pull/128) remains open as Draft and now tracks the latest head `38653a7e61098ab138979c1e645e1c28180f3b7c`.
 - The PR has no reported check runs yet and GitHub reports `mergeable=false`; do not treat it as CI-passed or merge-ready.
 - No concrete PostgreSQL projection transaction, C2C Journal cutover, Journal-backed delivery/offline path, or authorization lease was implemented. PostgreSQL 30-minute outage acceptance remains NOT_TESTED.
+## 56. Projector default consumer registration mismatch / Projector 默认消费者注册不一致
+
+- Backend audit found `consumer_id` defaulted to `postgres-projector-v1` while `required_consumers` defaulted to `[pg_projector]`. With no explicit override, the Projector WAL retention startup gate rejected its own default consumer.
+- Aligned the default `required_consumers` entry with `postgres-projector-v1` and added an EUnit regression test for the default configuration.
+- Backend PR [#128](https://github.com/imboy-pub/imboy/pull/128) head: `4128c92cf5fc609aff6067b73aa2e67dea90c76b`. PR remains Draft; GitHub currently reports `mergeable=false` and no check runs. Do not mark this change CI-passed.
+- This fixes a startup configuration defect only. Concrete PostgreSQL projection, C2C cutover, delivery/offline consumers, authorization lease, and the 30-minute outage drill remain incomplete.
