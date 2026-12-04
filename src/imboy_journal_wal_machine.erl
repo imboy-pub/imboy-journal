@@ -278,7 +278,7 @@ reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
                 false ->
                     {Index, Events, Count, Bytes};
                 true ->
-                    {{_Seq, {EventId, _RaIndex}}, Index1} = gb_trees:take_smallest(Index),
+                    {_Seq, {EventId, _RaIndex}, Index1} = gb_trees:take_smallest(Index),
                     case maps:take(EventId, Events) of
                         {Metadata, Events1} ->
                             reclaim_index_through(
