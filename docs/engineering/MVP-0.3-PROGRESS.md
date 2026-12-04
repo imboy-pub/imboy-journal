@@ -21,7 +21,8 @@
 | 项目 / Item | 状态 / Status |
 |---|---|
 | Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | PARTIAL: real single-member Ra System/Cluster startup is implemented; cluster mode is not implemented |
-| 可配置 data_dir / Configurable data_dir | IMPLEMENTED for single-node Ra system |\n| 多 Journal 分片与资源隔离 / Multiple Journal partitions and resource isolation | NOT_IMPLEMENTED |
+| 可配置 data_dir / Configurable data_dir | IMPLEMENTED for single-node Ra system |
+| 多 Journal 分片与资源隔离 / Multiple Journal partitions and resource isolation | NOT_IMPLEMENTED |
 | 单节点 Ra 持久化与系统重启恢复 / Single-node Ra persistence and Ra-system restart recovery | PASS in CI integration test; hard VM restart/power-loss not tested |
 | 三节点 Ra cluster formation / Three-member Ra cluster formation | NOT_IMPLEMENTED |
 | Quorum、Leader 故障和 minority partition / Quorum, leader failure, minority partition | NOT_TESTED |
