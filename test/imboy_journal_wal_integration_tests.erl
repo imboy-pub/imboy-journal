@@ -52,8 +52,12 @@ wal_payload_read_and_checkpoint_recovery() ->
             ),
         ?assertNot(maps:is_key(payload, Metadata1)),
         ?assertNot(maps:is_key(payload, Metadata2)),
-        {ok, {_Meta2, [1, 2]}, _} =
+        {ok, {_Meta2, LiveIndexes}, _} =
             ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
+        ?assertEqual(
+            lists:sort([maps:get(raft_index, Metadata1), maps:get(raft_index, Metadata2)]),
+            LiveIndexes
+        ),
 
         %% A required consumer checkpoint releases payload metadata only after its own durable progress.
         {ok, {ok, checkpointed, 2}, _} =
