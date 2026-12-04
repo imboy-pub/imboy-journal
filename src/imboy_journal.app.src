@@ -13,6 +13,8 @@
       %% 先启动三个成员节点上的 Journal Application，再启动 seed 节点完成集群引导。
       {cluster_members, []},
       {cluster_seed_node, undefined},
+      %% seed 等待所有成员的 Ra System 就绪的最长时间，单位：毫秒。
+      {cluster_bootstrap_timeout, 60000},
 
       %% Journal 数据根目录。
       %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
