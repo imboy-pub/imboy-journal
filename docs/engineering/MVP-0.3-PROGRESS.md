@@ -593,3 +593,9 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Added a PostgreSQL integration case to `personal_order_delivery_pg_tests`: an active mapping must reject both the staging writer and `msg_c2c_repo:write_msg/8`, with no row inserted. The immutable mapping fixture is transitioned to `retired` during cleanup rather than deleted.
 - Backend commits: `6305fe466d7ab03198e02d71edcaf515dedfe122`, `c1a95971ef52817130d289d173f12b5fa2999a0f`, `56f3896decaff19cd5ff3f31686bd732af90e21d`.
 - PostgreSQL integration test and Backend compile/EUnit have not yet been run for this increment. Journal acceptance epoch enforcement and PG projection/checkpoint transaction remain outstanding.
+## 66. Real PG stale-cutover integration case / 真实 PG 过期切换集成测试
+
+- Added a PostgreSQL integration case in `personal_order_delivery_pg_tests`: accept legacy seq 1, prepare epoch A, accept legacy seq 2, assert epoch A activation fails with `{legacy_high_water_changed_since_prepare, 1, 2}`, prepare epoch B against the refreshed high-water, activate epoch B, and assert the legacy staging writer is fenced.
+- The separate active-owner test covers both staging and direct formal C2C writes and asserts neither inserts a row after Journal ownership is active.
+- Backend commit: `3160f2258122edee46d74749f63fd0b578bc2db8`. No Backend CI run is currently visible for the latest branch HEAD; these PG tests are committed but not yet verified.
+- Remaining: Journal append path must enforce the active cutover epoch without depending on PostgreSQL availability; PG projector callback/checkpoint transaction, Delivery Consumer, Offline Reader, Authorization Lease, and 30-minute outage drill remain incomplete.
