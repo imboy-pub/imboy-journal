@@ -199,9 +199,19 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                  [{ClusterName, N} || N <- lists:delete(SeedNode, Members)]],
     case node() =:= SeedNode of
         false ->
-            %% Non-seed nodes start their local Ra system first. The configured
-            %% seed creates the cluster after the member nodes are online.
-            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+            %% Non-seed nodes start their local Ra system first. On a fresh
+            %% node the seed will start all initial members. On a restarted
+            %% node, explicitly restart the previously persisted Ra server;
+            %% starting the OTP application alone does not recreate it.
+            case ra:restart_server(SystemName, ServerId) of
+                ok ->
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                {error, not_found} ->
+                    %% First boot: the seed owns initial cluster formation.
+                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                {error, Reason} ->
+                    {error, {ra_member_restart_failed, ServerId, Reason}}
+            end;
         true ->
             case ra:members(ServerId) of
                 {ok, _ExistingMembers, _Leader} ->
