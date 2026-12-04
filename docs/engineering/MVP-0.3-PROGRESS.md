@@ -179,3 +179,11 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - CI: [run 47272499119](https://github.com/imboy-pub/imboy-journal/actions/runs/47272499119), commit `afa33e4f19191daae9f129b15986f2540230c888`; OTP 28 and OTP 29 each compile PASS, EUnit 19 tests / 0 failures, xref PASS.
 
 **限制 / Limitations:** CI proves WAL payload read effect, metadata-only machine state, checkpoint gating, live-index removal, and restart recovery. It does not yet prove physical WAL segment truncation after snapshot, multi-member snapshot installation, consumer retry across leader change, PG transactional checkpoint, Backend integration, or the 30-minute outage objective.
+## 21. WAL 原型 checkpoint 恢复查询 CI / WAL prototype checkpoint recovery query CI
+
+- Workflow: [Journal CI run 47272893062](https://github.com/imboy-pub/imboy-journal/actions/runs/47272893062)
+- Tested commit: `5f8ced52f2523b15fbc5ce1cc892c2f0f7c13477`
+- OTP 28: compile PASS; EUnit 19 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 19 tests / 0 failures; xref PASS.
+- The real Ra WAL prototype test reads payloads through the Ra log effect, verifies metadata-only state and exact live indexes, commits a required consumer checkpoint, verifies payload metadata/live-index reclamation, restarts the Ra System from the same directory, then verifies the checkpoint query and idempotency state.
+- Physical WAL segment truncation after snapshot remains NOT_VERIFIED.
