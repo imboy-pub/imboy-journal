@@ -210,20 +210,27 @@ wait_for_member_on_cluster(ServerId, MemberNode, Timeout) ->
     wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline).
 
 wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline) ->
-    case ra:members(ServerId) of
-        {ok, Members, _Leader} ->
-            case lists:member({element(1, ServerId), MemberNode}, Members) of
-                true -> ok;
-                false ->
-                    Remaining = Deadline - erlang:monotonic_time(millisecond),
-                    case Remaining > 0 of
-                        true -> timer:sleep(200), wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline);
-                        false -> error({member_rejoin_timeout, MemberNode})
-                    end
-            end;
+    MemberServerId = {element(1, ServerId), MemberNode},
+    LocalMembership = ra:members(ServerId),
+    RemoteOverview = rpc:call(MemberNode, ra, member_overview, [MemberServerId, 5000], 6000),
+    Ready = case {LocalMembership, RemoteOverview} of
+        {{ok, Members, _Leader}, {ok, _Overview, _RemoteLeader}} ->
+            lists:member(MemberServerId, Members);
         _ ->
-            timer:sleep(200),
-            wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline)
+            false
+    end,
+    case Ready of
+        true ->
+            ok;
+        false ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true ->
+                    timer:sleep(200),
+                    wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline);
+                false ->
+                    error({member_rejoin_timeout, MemberNode, LocalMembership, RemoteOverview})
+            end
     end.
 
 stop_supervisor(Sup) ->
