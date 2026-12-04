@@ -66,6 +66,10 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal_cluster:init([])
         )
     after
+        _ = try whereis(imboy_journal_sup) of
+                Pid when is_pid(Pid) -> stop_supervisor(Pid);
+                _ -> ok
+            catch _:_ -> ok end,
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir),
         restore_env(OldEnv)
