@@ -111,3 +111,10 @@
 **中文：** 新增 `max_read_page_size`，单位为条 Event，默认 1000；状态机对单次分页查询强制执行上限，超限返回 `page_size_exceeded`。事件入口拒绝客户端传入保留字段 `partition_seq`，该序号只能由 Journal 状态机分配。新增测试覆盖分页上限与序号字段保护。
 
 **English:** Added `max_read_page_size`, measured in events, defaulting to 1000. The state machine enforces the cap on each page query and returns `page_size_exceeded` when exceeded. Event ingress rejects the client-supplied reserved field `partition_seq`; only the Journal state machine may assign this sequence. Tests cover both the page cap and server-owned sequence invariant.
+## 12. 最新容量边界 CI / Latest bounded-capacity CI
+
+- Workflow: [Journal CI run 47263906709](https://github.com/imboy-pub/imboy-journal/actions/runs/47263906709)
+- Tested commit: `ec63d721bda3acde7d6664721501ab1b34c98f43`
+- OTP 28: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
+- Added tests reject client-supplied `partition_seq` and enforce `max_read_page_size`.
