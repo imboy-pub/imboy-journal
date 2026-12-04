@@ -28,7 +28,8 @@ init([]) ->
                 data_dir => DataDir,
                 mode => Mode,
                 members => Members,
-                seed_node => SeedNode
+                seed_node => SeedNode,
+                storage_engine => application:get_env(imboy_journal, storage_engine, legacy)
             }};
         {error, Reason} ->
             {stop, Reason}
@@ -38,7 +39,8 @@ handle_call(server_id, _From, #{server_id := ServerId} = State) ->
     {reply, {ok, ServerId}, State};
 handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
                              data_dir := DataDir, mode := Mode,
-                             members := Members, seed_node := SeedNode} = State) ->
+                             members := Members, seed_node := SeedNode,
+                             storage_engine := StorageEngine} = State) ->
     Reply =
         try
             case ra:members(ServerId) of
@@ -51,7 +53,8 @@ handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
                         data_dir => DataDir,
                         mode => Mode,
                         configured_members => Members,
-                        seed_node => SeedNode
+                        seed_node => SeedNode,
+                        storage_engine => StorageEngine
                     }};
                 Other ->
                     {error, {ra_members, Other}}
@@ -223,11 +226,28 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
     end.
 
 machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
-    {module, imboy_journal_machine,
-     #{name => ClusterName,
-       max_events => MaxEvents,
-       max_payload_bytes => MaxPayloadBytes,
-       max_read_page_size => MaxReadPageSize}}.
+    Common = #{
+        name => ClusterName,
+        max_events => MaxEvents,
+        max_payload_bytes => MaxPayloadBytes,
+        max_read_page_size => MaxReadPageSize
+    },
+    case application:get_env(imboy_journal, storage_engine, legacy) of
+        legacy ->
+            {module, imboy_journal_machine, Common};
+        wal ->
+            RequiredConsumers = application:get_env(
+                imboy_journal, required_consumers, [<<"pg_projector">>]
+            ),
+            MaxPendingBytes = application:get_env(
+                imboy_journal, max_pending_payload_bytes, 1073741824
+            ),
+            {module, imboy_journal_wal_machine,
+             Common#{
+                 required_consumers => RequiredConsumers,
+                 max_pending_payload_bytes => MaxPendingBytes
+             }}
+    end.
 
 ra_system_config(SystemName, RaDataDir) ->
     #{
@@ -245,7 +265,8 @@ valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes,
          is_integer(MaxEvents) andalso MaxEvents > 0 andalso
          is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
          is_integer(DefaultTimeout) andalso DefaultTimeout > 0 andalso
-         is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0 of
+         is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0 andalso
+         valid_storage_engine() of
         true -> ok;
         false -> {error, invalid_configuration}
     end.
@@ -260,6 +281,7 @@ valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
         is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
         is_integer(DefaultTimeout) andalso DefaultTimeout > 0 andalso
         is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0 andalso
+        valid_storage_engine() andalso
         is_integer(BootstrapTimeout) andalso BootstrapTimeout > 0,
     MembersValid =
         is_list(Members) andalso length(Members) =:= 3 andalso
@@ -271,6 +293,9 @@ valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
         true -> ok;
         false -> {error, invalid_cluster_configuration}
     end.
+
+valid_storage_engine() ->
+    lists:member(application:get_env(imboy_journal, storage_engine, legacy), [legacy, wal]).
 
 ensure_ra_system(SystemName, SystemConfig) ->
     case ra_system:fetch(SystemName) of
