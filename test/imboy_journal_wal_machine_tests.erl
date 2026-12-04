@@ -22,15 +22,15 @@ duplicate_and_conflict_use_payload_hash_test() ->
     {S1, {error, idempotency_conflict}} =
         imboy_journal_wal_machine:apply(#{index => 3}, {append, E2}, S1).
 
-read_page_emits_wal_log_effect_test() ->
+read_page_emits_correlated_wal_log_effect_test() ->
     S0 = imboy_journal_wal_machine:init(#{name => test}),
     E = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body">>),
     {S1, _} = imboy_journal_wal_machine:apply(#{index => 11}, {append, E}, S0),
-    From = {self(), make_ref()},
-    {S1, '$ra_no_reply', [{log, [11], ReadFun}]} =
+    Ref = make_ref(),
+    {S1, {ok, read_accepted}, [{log, [11], ReadFun}]} =
         imboy_journal_wal_machine:apply(
-            #{index => 12, from => From},
-            {read_partition_page, <<"partition-1">>, 1, 10},
+            #{index => 12},
+            {read_partition_page, <<"partition-1">>, 1, 10, self(), Ref},
             S1
         ),
     ?assert(is_function(ReadFun, 1)),
@@ -130,14 +130,14 @@ reclaimed_sequence_is_not_reported_as_normal_empty_page_test() ->
     {S3, {error, {sequence_reclaimed, 1}}} =
         imboy_journal_wal_machine:apply(
             #{index => 4},
-            {read_partition_page, <<"partition-1">>, 1, 10},
+            {read_partition_page, <<"partition-1">>, 1, 10, self(), make_ref()},
             S3
         ),
     From = {self(), make_ref()},
     {S3, '$ra_no_reply', [{log, [2], _ReadFun}]} =
         imboy_journal_wal_machine:apply(
             #{index => 5, from => From},
-            {read_partition_page, <<"partition-1">>, 2, 10},
+            {read_partition_page, <<"partition-1">>, 2, 10, self(), make_ref()},
             S3
         ).
 
