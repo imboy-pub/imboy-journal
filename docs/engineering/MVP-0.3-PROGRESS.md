@@ -45,21 +45,21 @@
 
 ## 4. 下一步优先级 / Next priorities
 
-1. Implement and test Ra system startup/configuration with a dedicated data directory.
-2. Implement a real single-node Journal server and restart/recovery integration test.
-3. Add bounded event/query APIs and fix event-ID/idempotency invariants.
-4. Implement a real three-member cluster harness and quorum/failure tests.
-5. Implement consumer read/checkpoint semantics and retention barriers.
-6. Integrate one C2C durable-message vertical slice in Backend.
-7. Implement PostgreSQL projector and authorization lease.
-8. Expand the migration to every audited WebSocket business action.
-9. Run the 30-minute PostgreSQL outage and catch-up drill.
+1. Prove Ra snapshot contents are metadata-only and physical WAL segment truncation respects every required consumer's live indexes.
+2. Add leader-change/read-retry tests, multi-partition checkpoint tests, and multiple required-consumer tests.
+3. Measure pending payload capacity, Ra WAL/segment disk amplification, snapshot size, memory, append latency, and catch-up throughput.
+4. Add persistent-disk free-space monitoring and explicit disk-pressure backpressure; event-count/byte limits alone do not bound all Ra disk usage.
+5. Decide and test the deduplication retention horizon so compact idempotency indexes do not grow without bound or expire before client retries are safe.
+6. Only after the WAL prototype gates pass, wire it into the default Journal API and prove the release packages exactly one Ra 3.3.0.
+7. Integrate a Backend C2C durable-message vertical slice without bypassing authorization, E2EE, sender-device, ACK, and offline-delivery semantics.
+8. Implement the PostgreSQL Projector with its projection and checkpoint committed atomically in PostgreSQL; add authorization leases.
+9. Expand the event migration and execute the 30-minute PostgreSQL outage, catch-up, and consistency drill.
 
 ## 5. 声明规则 / Claim policy
 
-**中文：** 在第 9 项端到端演练和全部必要故障门通过之前，不得宣称 IMBoy 已实现“PostgreSQL 停机 30 分钟，核心聊天可靠运行”。
+**中文：** 在 WAL 容量、Snapshot/日志回收、Backend 消息接入、PostgreSQL Projector、权限租约和端到端 30 分钟故障演练全部通过之前，不得宣称 IMBoy 已实现“PostgreSQL 停机 30 分钟，核心聊天可靠运行”。
 
-**English:** Do not claim that IMBoy can reliably keep core chat running during a 30-minute PostgreSQL outage until the end-to-end drill in item 9 and all required fault gates have passed.
+**English:** Do not claim that IMBoy can reliably keep core chat running during a 30-minute PostgreSQL outage until WAL capacity, snapshot/log reclamation, Backend message integration, PostgreSQL projection, authorization leases, and the end-to-end 30-minute outage drill have all passed.
 ## 6. 最新 CI / Latest CI
 
 - [Journal CI run 47260820878](https://github.com/imboy-pub/imboy-journal/actions/runs/47260820878), commit `f946972a7ee1ab02a730377d2035830159f2966f`.
