@@ -1,0 +1,56 @@
+-module(imboy_journal_cluster_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+single_node_cluster_persists_across_system_restart_test_() ->
+    {timeout, 30, fun single_node_cluster_persists_across_system_restart/0}.
+
+single_node_cluster_persists_across_system_restart() ->
+    {ok, _} = application:ensure_all_started(ra),
+    Suffix = integer_to_list(erlang:unique_integer([positive])),
+    DataDir = filename:join("/tmp", "imboy-journal-eunit-" ++ Suffix),
+    SystemName = imboy_journal_eunit_system,
+    ClusterName = imboy_journal_eunit_cluster,
+    ok = application:set_env(imboy_journal, mode, single),
+    ok = application:set_env(imboy_journal, ra_system, SystemName),
+    ok = application:set_env(imboy_journal, cluster_name, ClusterName),
+    ok = application:set_env(imboy_journal, data_dir, DataDir),
+    ok = application:set_env(imboy_journal, max_events, 100),
+    ok = application:set_env(imboy_journal, max_payload_bytes, 1024),
+    try
+        {ok, Sup1} = imboy_journal_sup:start_link(),
+        unlink(Sup1),
+        {ok, ServerId} = imboy_journal:server_id(),
+        Event = #{
+            event_id => <<"event-1">>,
+            idempotency_key => <<"producer-1">>,
+            partition_key => <<"conversation-1">>,
+            schema_version => 1,
+            event_type => <<"message.created">>,
+            payload => <<"ciphertext">>
+        },
+        {ok, {ok, committed, <<"event-1">>, <<"conversation-1">>, 1}, _Leader} =
+            imboy_journal:append(Event, 5000),
+        stop_supervisor(Sup1),
+        ok = ra_system:stop(SystemName),
+
+        {ok, Sup2} = imboy_journal_sup:start_link(),
+        unlink(Sup2),
+        ?assertEqual({ok, ServerId}, imboy_journal:server_id()),
+        {ok, {_Meta, {ok, Stored}}, _Leader2} =
+            imboy_journal:get_event(<<"event-1">>, 5000),
+        ?assertEqual(Event#{partition_seq => 1}, Stored),
+        stop_supervisor(Sup2)
+    after
+        _ = catch ra_system:stop(SystemName),
+        _ = file:del_dir_r(DataDir)
+    end.
+
+stop_supervisor(Sup) ->
+    Ref = erlang:monitor(process, Sup),
+    exit(Sup, shutdown),
+    receive
+        {'DOWN', Ref, process, Sup, _Reason} ->
+            ok
+    after 5000 ->
+        error(supervisor_shutdown_timeout)
+    end.
