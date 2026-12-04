@@ -481,3 +481,9 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - 这是正确性要求：WAL 安全回收水位由必要消费者集合计算。未登记的 Projector 即使推进自己的 checkpoint，也无法阻止尚未投影的正文日志被回收。
 - 空 consumer ID 和 legacy 存储模式均明确拒绝。
 - 已增加 Callback 和消费者注册门禁测试，但 Backend 尚未在已连接 CI 中执行 compile/EUnit。这是代码级加固，不代表生产投影器已验证。
+## 50. C2C immutable event schema contract / C2C 不可变事件 Schema 合同
+
+- Backend added `docs/architecture/c2c-journal-event-schema-v1.md`.
+- It specifies the canonical C2C envelope and payload required to preserve authenticated sender/recipient, sender device, E2EE metadata/ciphertext, message type/action, trusted timestamps, burn expiry, reply snapshot, stable idempotency, and Journal-owned conversation sequence.
+- It explicitly forbids the PostgreSQL projector from calling `personal_message_order_repo:stage_c2c_ordered/3`, because that function allocates a second PostgreSQL conversation sequence. The projector must copy Journal `partition_seq` into the existing projection model and atomically commit projection rows plus PG checkpoint.
+- This is a contract only. `msg_c2c_logic:stage_and_send_c2c/11` still calls PostgreSQL `stage_with_sequence/13` or `/14`; `msg_journal_writer` does not yet serialize the complete v1 payload. No production C2C cutover or 30-minute outage proof is claimed.
