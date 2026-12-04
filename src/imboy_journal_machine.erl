@@ -12,6 +12,7 @@ init(Conf) ->
         name => maps:get(name, Conf),
         max_events => maps:get(max_events, Conf, ?DEFAULT_MAX_EVENTS),
         max_payload_bytes => maps:get(max_payload_bytes, Conf, ?DEFAULT_MAX_PAYLOAD_BYTES),
+        max_read_page_size => maps:get(max_read_page_size, Conf, 1000),
         count => 0,
         events => #{},
         idempotency => #{},
@@ -95,14 +96,22 @@ query_partition(Partition, FromSeq, State) ->
 query_partition_page(Partition, FromSeq, Limit, State)
     when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
          is_integer(Limit), Limit > 0 ->
-    PartitionIndex = maps:get(partition_index, State, #{}),
-    Events = maps:get(events, State),
-    case maps:find(Partition, PartitionIndex) of
-        error ->
-            [];
-        {ok, SequenceIndex} ->
-            read_sequence_range(FromSeq, Limit, SequenceIndex, Events, [])
-    end.
+    MaxPageSize = maps:get(max_read_page_size, State, 1000),
+    case Limit =< MaxPageSize of
+        false ->
+            {error, page_size_exceeded};
+        true ->
+            PartitionIndex = maps:get(partition_index, State, #{}),
+            Events = maps:get(events, State),
+            case maps:find(Partition, PartitionIndex) of
+                error ->
+                    [];
+                {ok, SequenceIndex} ->
+                    read_sequence_range(FromSeq, Limit, SequenceIndex, Events, [])
+            end
+    end;
+query_partition_page(_Partition, _FromSeq, _Limit, _State) ->
+    {error, invalid_page_request}.
 
 read_sequence_range(_Seq, 0, _SequenceIndex, _Events, Acc) ->
     lists:reverse(Acc);
@@ -125,6 +134,12 @@ overview(State) ->
 
 validate_event(Event, State) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
+    case maps:is_key(partition_seq, Event) of
+        true -> {error, reserved_field};
+        false -> validate_required_fields(Event, State, Required)
+    end.
+
+validate_required_fields(Event, State, Required) ->
     case lists:all(fun(Key) -> maps:is_key(Key, Event) end, Required) of
         false ->
             {error, missing_required_field};
