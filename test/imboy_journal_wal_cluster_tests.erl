@@ -45,7 +45,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
         ok = wait_for_all_member_snapshots(ClusterName, Members, 2, 20000),
         {ok, {ok, checkpointed, 2}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 2, 15000),
-        ok = trigger_compaction_all(ServerId, Members),
+        ok = trigger_compaction_all(ClusterName, Members),
         ok = wait_for_all_member_snapshots(ClusterName, Members, 4, 20000),
         {ok, {_Meta, []}, _} =
             ra:leader_query(ServerId,
