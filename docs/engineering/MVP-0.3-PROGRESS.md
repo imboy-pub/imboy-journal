@@ -259,3 +259,10 @@ CI run `47288403909` (commit `52f55bd`) compiled successfully on OTP 28 but EUni
 Updated `test/imboy_journal_wal_cluster_tests.erl` so it first commits the `pg_projector` checkpoint, then requests Ra compaction and waits for a snapshot at/after the checkpoint command. This aligns the test with the safety invariant: no payload WAL may be reclaimed before all required consumers checkpoint it.
 
 Fix commit: `ab10c3d0274bbfcf298f6d5bf316f46b3ebf6309`. CI for this commit has not yet completed. This is a test-order correction, not evidence that multi-member WAL compaction/recovery now passes.
+## 27. Ra major compaction 与 Snapshot 语义澄清 / Clarify Ra major compaction vs snapshot semantics
+
+CI `47288941332` reached OTP 29 EUnit with 24 tests and one failure. The WAL cluster test timed out waiting for `snapshot_index >= 4` after calling `ra:trigger_compaction/1`. Inspection of Ra v3.3.0 source shows `trigger_compaction/1` only casts `{ra_log_event, major_compaction}`; it is not an explicit snapshot trigger. The test incorrectly conflated log compaction with snapshot creation.
+
+Removed that invalid snapshot assertion and its now-unused helpers. The test continues to assert the consumer checkpoint, reclaimed sequence behaviour, follower restart, recovered checkpoint, and read of the still-retained next event. Snapshot creation/install and physical WAL reclamation are explicitly left as separate NOT_TESTED gates; this change does not claim they pass.
+
+Fix commits: `90f825f` and `08c02ff`. New CI: [run 47289472630](https://github.com/imboy-pub/imboy-journal/actions/runs/47289472630), queued. Previous runs were cancelled by the workflow concurrency policy when newer commits arrived.
