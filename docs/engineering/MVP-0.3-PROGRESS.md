@@ -195,3 +195,14 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 - The real single-node Ra integration test now asserts that after the required consumer checkpoint, Ra has taken a snapshot at or beyond the checkpoint command and reports `num_segments = 0`; after Ra System restart, checkpoint and deduplication state are recovered while reclaimed payload metadata remains absent.
 - Added partition-isolation tests: checkpointing partition A does not reclaim partition B; the required consumer must checkpoint each partition independently. Added checkpoint regression and unknown-consumer rejection tests.
 - Still not proven: multi-member snapshot install/reclamation, leader change during a WAL read, durable PostgreSQL transaction + checkpoint, physical disk-watermark backpressure, and the 30-minute PostgreSQL outage drill.
+## 21. WAL engine 公共 API 接入（仍为 opt-in）/ Public API wiring for WAL engine (still opt-in)
+
+**中文：** 新增 `storage_engine=wal` 实验性配置。Journal 启动时可选择 `imboy_journal_wal_machine`；`imboy_journal` 公共 API 已按 engine 分派 `append`、`get_event`、`read_partition_page`，并新增 `checkpoint/3`、`checkpoint/4`、`checkpoint_position/2`。默认仍为 `legacy`，不会自动切换现有数据目录。WAL 模式要求独立全新 Ra System/Cluster 和空数据目录；三节点启动时会校验成员的 storage engine、required consumers 和 pending-byte budget 一致。
+
+**English:** Added experimental `storage_engine=wal`. Journal startup can select `imboy_journal_wal_machine`; the public `imboy_journal` API now dispatches `append`, `get_event`, and `read_partition_page` by engine, and adds `checkpoint/3`, `checkpoint/4`, and `checkpoint_position/2`. The default remains `legacy`; existing data directories are never switched automatically. WAL mode requires a fresh isolated Ra System/Cluster and empty data directory. Cluster bootstrap checks that members agree on storage engine, required consumers, and pending-byte budget.
+
+**中文：** 新增 `reclaimed_through` 分片水位，读取已经回收的序号会明确返回 `sequence_reclaimed`，避免将已回收数据误报为正常空页。已识别的剩余风险：精确 `idempotency` 和 `event_ids` tombstone 目前不会随正文回收，尚无有界过期策略，长期元数据仍会增长。
+
+**English:** Added a per-partition `reclaimed_through` watermark; reads at reclaimed sequences explicitly return `sequence_reclaimed` instead of reporting a normal empty page. Remaining known risk: exact `idempotency` and `event_ids` tombstones are not reclaimed with payloads and have no bounded expiry policy, so long-term metadata still grows.
+
+**限制 / Limitation:** 该公共 API 接入尚需 CI 验证；WAL engine 仍未用于 Backend 生产消息流，PG Projector 的业务事务和 checkpoint 尚未集成。
