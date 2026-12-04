@@ -8,8 +8,11 @@ single_node_cluster_persists_across_system_restart() ->
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     DataDir = filename:join("/tmp", "imboy-journal-eunit-" ++ Suffix),
-    SystemName = imboy_journal_eunit_system,
-    ClusterName = imboy_journal_eunit_cluster,
+    SystemName = list_to_atom("imboy_journal_eunit_system_" ++ Suffix),
+    ClusterName = list_to_atom("imboy_journal_eunit_cluster_" ++ Suffix),
+    EnvKeys = [mode, storage_engine, ra_system, cluster_name, data_dir,
+               max_events, max_payload_bytes, default_timeout],
+    OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
     ok = application:set_env(imboy_journal, mode, single),
     ok = application:set_env(imboy_journal, storage_engine, legacy),
     ok = application:set_env(imboy_journal, ra_system, SystemName),
@@ -47,7 +50,8 @@ single_node_cluster_persists_across_system_restart() ->
         stop_supervisor(Sup2)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
-        _ = file:del_dir_r(DataDir)
+        _ = file:del_dir_r(DataDir),
+        restore_env(OldEnv)
     end.
 
 stop_supervisor(Sup) ->
@@ -59,3 +63,12 @@ stop_supervisor(Sup) ->
     after 5000 ->
         error(supervisor_shutdown_timeout)
     end.
+
+restore_env(Env) ->
+    lists:foreach(
+        fun
+            ({Key, undefined}) -> application:unset_env(imboy_journal, Key);
+            ({Key, {ok, Value}}) -> application:set_env(imboy_journal, Key, Value)
+        end,
+        Env
+    ).
