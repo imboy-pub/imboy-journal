@@ -66,12 +66,12 @@ read_event(_Meta, EventId, ReplyTo, Ref, State)
             RaIndex = maps:get(raft_index, Metadata),
             Effect = {log, [RaIndex],
                 fun(Commands) ->
-                    PayloadEvents = decode_append_commands(Commands, [
+                    Result = case decode_append_commands(Commands, [
                         {maps:get(partition_seq, Metadata), EventId}
-                    ]),
-                    Result = case PayloadEvents of
-                        [Event] -> {ok, Event};
-                        _ -> {error, wal_event_unavailable}
+                    ]) of
+                        {ok, [Event]} -> {ok, Event};
+                        {ok, _} -> {error, wal_event_unavailable};
+                        {error, _} = Error -> Error
                     end,
                     [{send_msg, ReplyTo, {imboy_journal_wal_reply, Ref, Result}}]
                 end},
@@ -191,9 +191,12 @@ read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State)
                             EventPositions = [{Seq, EventId} || {Seq, EventId, _RaIndex} <- Entries],
                             Effect = {log, RaIndexes,
                                 fun(Commands) ->
-                                    PayloadEvents = decode_append_commands(Commands, EventPositions),
+                                    Result = case decode_append_commands(Commands, EventPositions) of
+                                        {ok, PayloadEvents} -> {ok, PayloadEvents};
+                                        {error, _} = Error -> Error
+                                    end,
                                     [{send_msg, ReplyTo,
-                                      {imboy_journal_wal_reply, Ref, {ok, PayloadEvents}}}]
+                                      {imboy_journal_wal_reply, Ref, Result}}]
                                 end},
                             {State, {ok, read_accepted}, [Effect]}
                     end
@@ -219,18 +222,20 @@ page_entries(Seq, Remaining, Index, Events, Acc) ->
     end.
 
 decode_append_commands(Commands, EventPositions) when length(Commands) =:= length(EventPositions) ->
-    lists:zipwith(
-        fun
-            ({append, #{event_id := EventId} = Event}, {Seq, EventId}) ->
-                Event#{partition_seq => Seq};
-            (_Command, _Position) ->
-                error
-        end,
-        Commands,
-        EventPositions
-    );
+    decode_append_commands(Commands, EventPositions, []);
 decode_append_commands(_Commands, _EventPositions) ->
-    [].
+    {error, wal_log_entry_count_mismatch}.
+
+decode_append_commands([], [], Acc) ->
+    {ok, lists:reverse(Acc)};
+decode_append_commands(
+    [{append, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(_Commands, _Positions, _Acc) ->
+    {error, wal_log_entry_identity_mismatch}.
 
 checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State)
     when is_binary(ConsumerId), is_binary(Partition),
