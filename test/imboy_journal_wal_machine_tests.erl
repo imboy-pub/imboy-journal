@@ -60,6 +60,18 @@ checkpoint_requires_all_consumers_test() ->
     ?assertEqual(0, maps:get(pending_count, S3)),
     ?assertEqual(0, maps:get(pending_payload_bytes, S3)).
 
+pending_payload_byte_budget_is_enforced_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        max_pending_payload_bytes => 4
+    }),
+    E1 = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"1234">>),
+    E2 = event(<<"event-2">>, <<"key-2">>, <<"partition-1">>, <<"x">>),
+    {S1, {ok, committed, <<"event-1">>, <<"partition-1">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
+    {S1, {error, {capacity_exceeded, payload_bytes}}} =
+        imboy_journal_wal_machine:apply(#{index => 2}, {append, E2}, S1).
+
 event(Id, Key, Partition, Payload) ->
     #{
         event_id => Id,
