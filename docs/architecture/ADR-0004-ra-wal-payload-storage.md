@@ -1,6 +1,6 @@
 # ADR-0004：使用 Ra WAL 保存事件正文，状态机只保留元数据 / Keep Event Payloads in Ra WAL and Metadata in the State Machine
 
-- **状态 / Status：** 提议采用；需要独立原型与故障验证 / Proposed; requires a dedicated prototype and fault validation
+- **状态 / Status：** WAL 原型已实现并通过基础集成测试；尚未生产化 / WAL prototype implemented with basic integration CI; not production-ready
 - **关联 / Related：** ADR-0001, ADR-0002, ADR-0003
 - **依据 / Basis：** Ra v3.3.0 `STATE_MACHINE_TUTORIAL.md`（Reading a log、live indexes、checkpoint/release cursor）及 `ra_machine:live_indexes/1`
 
@@ -100,3 +100,35 @@ The state machine does not retain full payloads and performs no filesystem, netw
 **中文：** 这是下一阶段必须验证的存储设计，不代表当前代码已经采用。当前实现仍把 payload 保存在状态机 Map 中，且 `max_events` 是硬上限。MVP 0.3 不得在该存储模型未经容量与恢复验证前宣称满足 30 分钟目标。
 
 **English:** This is the storage design that must be validated next; it does not mean the current code has adopted it. The current implementation still stores payloads in a state-machine map and uses `max_events` as a hard cap. MVP 0.3 must not claim the 30-minute objective until this storage model passes capacity and recovery validation.
+## 8. 原型实现状态 / Prototype implementation status
+
+**中文：** 新增隔离的 `imboy_journal_wal_machine`，当前默认生产/集成路径仍使用旧的 `imboy_journal_machine`，避免未经验证就切换 Journal 存储格式。原型已实现：
+- append 时只把 payload 放入 Ra 用户命令日志；状态机 `events` 只存 metadata、payload byte count、SHA-256 和 Ra index。
+- 幂等索引保存事件 ID 与事件 hash，不保留正文。
+- `read_partition_page` 作为 Ra command，通过 `{log, Indexes, Fun}` 从已保留 WAL 读取原始 append command，再通过 Ra reply effect 返回完整事件。
+- `live_indexes/1` 返回仍待必要消费者消费的 Ra indexes。
+- 多个静态配置的 required consumers 按 partition 提交单调 checkpoint；只有所有 required consumers 都达到安全水位后，才删除 payload metadata 并发出 `release_cursor` effect。
+- pending event count 和 pending payload bytes 都有硬上限；默认 payload pending budget 为 1 GiB。
+- checkpoint 和去重 hash 在 Ra System 重启后仍可恢复。
+
+**English:** Added an isolated `imboy_journal_wal_machine`. The default Journal integration path still uses the previous `imboy_journal_machine` so the storage format is not switched before validation. The prototype implements:
+- Append commands carry payloads in the Ra user log; the state-machine `events` map stores only metadata, payload byte count, SHA-256, and Ra index.
+- Idempotency indexes retain event IDs and event hashes, not message bodies.
+- `read_partition_page` is a Ra command that uses the `{log, Indexes, Fun}` effect to read original append commands from retained WAL and returns full events through a Ra reply effect.
+- `live_indexes/1` reports Ra indexes still needed by required consumers.
+- Configured required consumers advance monotonic per-partition checkpoints; payload metadata is reclaimed and a `release_cursor` effect is emitted only when every required consumer reaches the safe watermark.
+- Pending event count and pending payload bytes have hard limits; the default pending payload budget is 1 GiB.
+- Checkpoints and deduplication hashes recover after a Ra System restart.
+
+**尚未完成 / Not yet proven：**
+- Snapshot has not yet been asserted to contain metadata only and to be installed safely across members.
+- The test observes live indexes becoming empty and checkpoint state surviving restart, but does not yet prove Ra has physically compacted/truncated all eligible WAL segments.
+- Consumer retries across leader change, multi-partition checkpoint isolation, and PG transactional checkpoint integration remain untested.
+- No Backend C2C integration, PostgreSQL outage drill, or capacity benchmark has been performed.
+
+**Not yet proven:**
+- Snapshot has not yet been asserted to contain metadata only and to be installed safely across members.
+- The test observes live indexes becoming empty and checkpoint state surviving restart, but does not yet prove Ra has physically compacted/truncated all eligible WAL segments.
+- Consumer retries across leader change, multi-partition checkpoint isolation, and PG transactional checkpoint integration remain untested.
+- No Backend C2C integration, PostgreSQL outage drill, or capacity benchmark has been performed.
+
