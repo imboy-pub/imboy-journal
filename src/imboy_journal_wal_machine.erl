@@ -46,7 +46,29 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
         {error, _} = Error -> {State, Error}
     end;
 apply(Meta, {read_partition_page, Partition, FromSeq, Limit}, State) ->
-    read_partition_page(Meta, Partition, FromSeq, Limit, State);
+    read_event(Meta, EventId, State) when is_binary(EventId) ->
+    case maps:find(EventId, maps:get(events, State)) of
+        error ->
+            {State, {error, not_found}};
+        {ok, Metadata} ->
+            RaIndex = maps:get(raft_index, Metadata),
+            From = maps:get(from, Meta, undefined),
+            Effect = {log, [RaIndex],
+                fun(Commands) ->
+                    PayloadEvents = decode_append_commands(Commands),
+                    case PayloadEvents of
+                        [Event] -> [{reply, From, {wrap_reply, {ok, Event}}}];
+                        _ -> [{reply, From, {wrap_reply, {error, wal_event_unavailable}}}]
+                    end
+                end},
+            {State, '$ra_no_reply', [Effect]}
+    end;
+read_event(_Meta, _EventId, State) ->
+    {State, {error, invalid_event_id}}.
+
+read_partition_page(Meta, Partition, FromSeq, Limit, State);
+apply(Meta, {read_event, EventId}, State) ->
+    read_event(Meta, EventId, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
 apply(_Meta, _Command, State) ->
