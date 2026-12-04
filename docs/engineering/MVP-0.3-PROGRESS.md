@@ -252,3 +252,10 @@ A remaining capacity issue is now explicit: WAL checkpoint reclaims payload meta
 - Fix commits: `b9803eb`, `17b924e`, `b5672a3`, plus the already-loaded test fix `aa94d9e`.
 - New CI: [run 47285250971](https://github.com/imboy-pub/imboy-journal/actions/runs/47285250971), pending at the time this note was written.
 - No claim of WAL correctness or 30-minute PostgreSQL autonomy until this CI and the full WAL cluster recovery tests pass.
+## 26. WAL 三节点 Snapshot 测试顺序修正 / WAL three-member snapshot test ordering correction
+
+CI run `47288403909` (commit `52f55bd`) compiled successfully on OTP 28 but EUnit had one failure: the three-member WAL test expected a snapshot before the required consumer had checkpointed. The observed leader overview had `snapshot_index = undefined`, which is correct because the retention release cursor must not advance before the consumer confirms its projection.
+
+Updated `test/imboy_journal_wal_cluster_tests.erl` so it first commits the `pg_projector` checkpoint, then requests Ra compaction and waits for a snapshot at/after the checkpoint command. This aligns the test with the safety invariant: no payload WAL may be reclaimed before all required consumers checkpoint it.
+
+Fix commit: `ab10c3d0274bbfcf298f6d5bf316f46b3ebf6309`. CI for this commit has not yet completed. This is a test-order correction, not evidence that multi-member WAL compaction/recovery now passes.
