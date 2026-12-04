@@ -161,56 +161,6 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     ),
     ok.
 
-trigger_compaction_all(ClusterName, Members) ->
-    lists:foreach(
-        fun(MemberNode) ->
-            ServerId = {ClusterName, MemberNode},
-            Result = case MemberNode =:= node() of
-                true -> ra:trigger_compaction(ServerId);
-                false -> rpc:call(MemberNode, ra, trigger_compaction, [ServerId], 10000)
-            end,
-            case Result of
-                ok -> ok;
-                Other -> error({trigger_compaction_failed, MemberNode, Other})
-            end
-        end,
-        Members
-    ),
-    ok.
-
-wait_for_all_member_snapshots(ClusterName, Members, MinimumIndex, Timeout) ->
-    lists:foreach(
-        fun(MemberNode) ->
-            ServerId = {ClusterName, MemberNode},
-            ok = wait_for_member_snapshot(ServerId, MemberNode, MinimumIndex, Timeout)
-        end,
-        Members
-    ),
-    ok.
-
-wait_for_member_snapshot(ServerId, MemberNode, MinimumIndex, Timeout) ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline).
-
-wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline) ->
-    Result = case MemberNode =:= node() of
-        true -> ra:member_overview(ServerId, 5000);
-        false -> rpc:call(MemberNode, ra, member_overview, [ServerId, 5000], 6000)
-    end,
-    case Result of
-        {ok, #{log := #{snapshot_index := Index}}, _Leader}
-            when is_integer(Index), Index >= MinimumIndex -> ok;
-        _ ->
-            Remaining = Deadline - erlang:monotonic_time(millisecond),
-            case Remaining > 0 of
-                true ->
-                    timer:sleep(100),
-                    wait_for_member_snapshot_until(ServerId, MemberNode, MinimumIndex, Deadline);
-                false ->
-                    error({snapshot_timeout, MemberNode, MinimumIndex, Result})
-            end
-    end.
-
 wait_for_member_on_cluster(ServerId, MemberNode, Timeout) ->
     Deadline = erlang:monotonic_time(millisecond) + Timeout,
     wait_for_member_on_cluster_until(ServerId, MemberNode, Deadline).
