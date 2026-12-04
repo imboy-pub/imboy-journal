@@ -36,7 +36,8 @@ init(Conf) ->
         idempotency => #{},
         partition_seq => #{},
         partition_index => #{},
-        checkpoints => #{}
+        checkpoints => #{},
+        reclaimed_through => #{}
     }.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
@@ -141,21 +142,29 @@ read_partition_page(Meta, Partition, FromSeq, Limit, State)
         false ->
             {State, {error, page_size_exceeded}};
         true ->
-            Index = maps:get(Partition, maps:get(partition_index, State), #{}),
-            Events = maps:get(events, State),
-            Entries = page_entries(FromSeq, Limit, Index, Events, []),
-            case Entries of
-                [] ->
-                    {State, {ok, []}};
-                _ ->
-                    RaIndexes = [RaIndex || {_EventId, RaIndex} <- Entries],
-                    From = maps:get(from, Meta, undefined),
-                    Effect = {log, RaIndexes,
-                        fun(Commands) ->
-                            PayloadEvents = decode_append_commands(Commands),
-                            [{reply, From, {wrap_reply, {ok, PayloadEvents}}}]
-                        end},
-                    {State, '$ra_no_reply', [Effect]}
+            ReclaimedThrough = maps:get(
+                Partition, maps:get(reclaimed_through, State, #{}), 0
+            ),
+            case FromSeq =< ReclaimedThrough of
+                true ->
+                    {State, {error, {sequence_reclaimed, ReclaimedThrough}}};
+                false ->
+                    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+                    Events = maps:get(events, State),
+                    Entries = page_entries(FromSeq, Limit, Index, Events, []),
+                    case Entries of
+                        [] ->
+                            {State, {ok, []}};
+                        _ ->
+                            RaIndexes = [RaIndex || {_EventId, RaIndex} <- Entries],
+                            From = maps:get(from, Meta, undefined),
+                            Effect = {log, RaIndexes,
+                                fun(Commands) ->
+                                    PayloadEvents = decode_append_commands(Commands),
+                                    [{reply, From, {wrap_reply, {ok, PayloadEvents}}}]
+                                end},
+                            {State, '$ra_no_reply', [Effect]}
+                    end
             end
     end;
 read_partition_page(_Meta, _Partition, _FromSeq, _Limit, State) ->
@@ -246,9 +255,15 @@ reclaim_through(Partition, ThroughSeq, State) ->
         0 -> maps:remove(Partition, PartitionIndex0);
         _ -> maps:put(Partition, Index1, PartitionIndex0)
     end,
+    Reclaimed0 = maps:get(reclaimed_through, State, #{}),
+    Reclaimed1 = maps:update_with(
+        Partition, fun(Current) -> erlang:max(Current, ThroughSeq) end,
+        ThroughSeq, Reclaimed0
+    ),
     {State#{
         events => Events1,
         partition_index => PartitionIndex1,
+        reclaimed_through => Reclaimed1,
         pending_count => maps:get(pending_count, State) - CountRemoved,
         pending_payload_bytes => maps:get(pending_payload_bytes, State) - BytesRemoved
     }, CountRemoved > 0}.
