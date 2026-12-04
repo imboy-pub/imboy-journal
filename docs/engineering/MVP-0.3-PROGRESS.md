@@ -20,9 +20,9 @@
 
 | 项目 / Item | 状态 / Status |
 |---|---|
-| Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | NOT_IMPLEMENTED |
-| 可配置 data_dir 与多 Journal 分片隔离 / Configurable data_dir and partition isolation | NOT_IMPLEMENTED |
-| 真实单节点 WAL 持久化与 VM 重启恢复 / Real single-node WAL persistence and VM restart recovery | NOT_TESTED |
+| Journal Ra application/system 启动生命周期 / Journal Ra application/system lifecycle | PARTIAL: real single-member Ra System/Cluster startup is implemented; cluster mode is not implemented |
+| 可配置 data_dir / Configurable data_dir | IMPLEMENTED for single-node Ra system |\n| 多 Journal 分片与资源隔离 / Multiple Journal partitions and resource isolation | NOT_IMPLEMENTED |
+| 单节点 Ra 持久化与系统重启恢复 / Single-node Ra persistence and Ra-system restart recovery | PASS in CI integration test; hard VM restart/power-loss not tested |
 | 三节点 Ra cluster formation / Three-member Ra cluster formation | NOT_IMPLEMENTED |
 | Quorum、Leader 故障和 minority partition / Quorum, leader failure, minority partition | NOT_TESTED |
 | 有界 Consumer API 和 checkpoint / Bounded consumer API and checkpoint | NOT_IMPLEMENTED |
@@ -72,3 +72,8 @@
 - OTP 29: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
 - The added integration test starts a real Ra system and one-member cluster, commits an event, stops the Journal supervisor and Ra system, restarts them using the same data directory, and reads the event back.
 - This proves a local single-member Ra system restart/recovery path under CI. It is not a hard power-loss test, does not prove three-member quorum, and does not prove PostgreSQL outage autonomy.
+## 8. 单节点代码状态 / Single-node implementation status
+
+**中文：** 当前已实现 `imboy_journal_cluster`，启动独立命名 Ra System，使用配置的数据目录和 `datasync` WAL 策略，并启动单成员 Ra Cluster。`imboy_journal` 提供无需调用方传入 Ra Server ID 的 `append/2`、`get_event/2`、`read_partition/3`、`health/0`。真实 Ra 集成测试已验证 append 后停止 Journal supervisor 和 Ra System，再以相同数据目录重启并读取已提交事件。多节点模式仍显式拒绝启动，避免把未实现的集群能力误报为可用。
+
+**English:** `imboy_journal_cluster` is now implemented. It starts a dedicated named Ra System using the configured data directory and `datasync` WAL policy, then starts a single-member Ra cluster. `imboy_journal` exposes `append/2`, `get_event/2`, `read_partition/3`, and `health/0` without requiring callers to provide a Ra server ID. A real Ra integration test appends an event, stops the Journal supervisor and Ra System, restarts them using the same data directory, and reads the committed event back. Multi-node mode still explicitly refuses to start so unimplemented cluster capability is not misrepresented as available.
