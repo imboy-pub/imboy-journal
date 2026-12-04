@@ -6,6 +6,7 @@ cluster_mode_bootstraps_and_keeps_quorum_test_() ->
 
 cluster_mode_bootstraps_and_keeps_quorum() ->
     ok = ensure_distribution(),
+    ok = application:set_env(imboy_journal, storage_engine, legacy),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_app_system_" ++ Suffix),
     ClusterName = list_to_atom("journal_app_cluster_" ++ Suffix),
