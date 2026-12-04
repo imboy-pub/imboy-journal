@@ -527,3 +527,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Aligned the default `required_consumers` entry with `postgres-projector-v1` and added an EUnit regression test for the default configuration.
 - Backend PR [#128](https://github.com/imboy-pub/imboy/pull/128) head: `4128c92cf5fc609aff6067b73aa2e67dea90c76b`. PR remains Draft; GitHub currently reports `mergeable=false` and no check runs. Do not mark this change CI-passed.
 - This fixes a startup configuration defect only. Concrete PostgreSQL projection, C2C cutover, delivery/offline consumers, authorization lease, and the 30-minute outage drill remain incomplete.
+## 57. Projector page-integrity gate / Projector 分页完整性门禁
+
+- Backend Projector validates each non-empty Journal page before calling the PG callback: all events must belong to the requested partition and have strictly contiguous `partition_seq` values starting at the requested `FromSeq`.
+- Gaps, duplicates/out-of-order sequence values, wrong partition keys, and malformed page items are rejected. A rejected page does not invoke the PG callback and cannot advance the Journal checkpoint.
+- The gate is applied to both supported checkpoint-position result shapes. Added EUnit cases for valid contiguous pages, gaps, wrong partition, and malformed items.
+- Backend HEAD: `d8358dc16ca3cce2f46a69a5a357009b16504f9a`. PR [#128](https://github.com/imboy-pub/imboy/pull/128) remains Draft; GitHub reports `mergeable=false` and no check runs for this HEAD. The new code is not CI-verified.
+- This protects against checkpoint skipping caused by malformed/incomplete pages. It does not implement a concrete PostgreSQL projection callback, C2C Journal acceptance, delivery/offline consumers, authorization lease, or the 30-minute outage drill.
