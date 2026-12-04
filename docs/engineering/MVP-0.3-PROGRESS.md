@@ -586,3 +586,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - If a legacy write occurred between prepare and activate, activation fails with `legacy_high_water_changed_since_prepare`; callers must prepare a new epoch rather than activate a stale sequence origin.
 - Added pure EUnit tests for unchanged, changed, and invalid high-water values. Backend has not run CI or live PostgreSQL integration tests for this change.
 - This closes the stale-origin window on the legacy side. Journal acceptance epoch enforcement and the PG projection + checkpoint transaction remain unimplemented.
+## 65. Fence direct formal C2C writer bypass / 封堵直接写正式表的旧 C2C 绕过入口
+
+- Audit found `personal_message_order_repo:stage_tx/5` was fenced but `formal_tx/5` (used by direct formal C2C writers) only acquired the conversation lock and could bypass active Journal ownership.
+- Added the same `assert_legacy_c2c_owner/2` check after the shared conversation lock in `formal_tx/5`, covering both staging and direct formal writes.
+- Added a PostgreSQL integration case to `personal_order_delivery_pg_tests`: an active mapping must reject both the staging writer and `msg_c2c_repo:write_msg/8`, with no row inserted. The immutable mapping fixture is transitioned to `retired` during cleanup rather than deleted.
+- Backend commits: `6305fe466d7ab03198e02d71edcaf515dedfe122`, `c1a95971ef52817130d289d173f12b5fa2999a0f`, `56f3896decaff19cd5ff3f31686bd732af90e21d`.
+- PostgreSQL integration test and Backend compile/EUnit have not yet been run for this increment. Journal acceptance epoch enforcement and PG projection/checkpoint transaction remain outstanding.
