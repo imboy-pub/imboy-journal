@@ -177,7 +177,10 @@ overview() ->
 
 -spec storage_engine() -> legacy | wal.
 storage_engine() ->
-    application:get_env(imboy_journal, storage_engine, legacy).
+    try imboy_journal_cluster:storage_engine()
+    catch
+        exit:_ -> application:get_env(imboy_journal, storage_engine, legacy)
+    end.
 
 max_read_page_size() ->
     application:get_env(imboy_journal, max_read_page_size, 1000).
