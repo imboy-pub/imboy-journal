@@ -98,3 +98,11 @@
 
 **限制 / Limitation:** 当前旧版 `read_partition/3` 仍保留无界结果语义以兼容既有 API；新消费者应使用 `read_partition_page/4`。尚未实现 consumer checkpoint、snapshot-aware retention 和安全日志回收。
 **Limitation:** The legacy `read_partition/3` retains unbounded-result semantics for compatibility; new consumers should use `read_partition_page/4`. Consumer checkpoints, snapshot-aware retention, and safe log reclamation remain unimplemented.
+## 10. 最新 CI：默认超时与有界分页 / Latest CI: default timeout and bounded pagination
+
+- Workflow: [Journal CI run 47263363037](https://github.com/imboy-pub/imboy-journal/actions/runs/47263363037)
+- Commit: `77e73e464d6a0e5fba6b1e7e453f7ad1e048766f`
+- OTP 28: compile PASS; EUnit 9 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 9 tests / 0 failures; xref PASS.
+- Covers configured default timeout overloads, bounded per-partition page query, and the page query after single-node Ra restart recovery.
+- Does not cover multi-member cluster, consumer checkpoint, log retention, Backend integration, PostgreSQL projector, authorization leases, or the 30-minute outage drill.
