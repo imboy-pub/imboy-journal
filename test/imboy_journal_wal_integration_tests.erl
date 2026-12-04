@@ -103,7 +103,7 @@ wal_payload_read_and_checkpoint_recovery() ->
             ),
         {ok, {_Meta4, []}, _} =
             ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
-        {ok, {ok, duplicate, <<"wal-event-1">>}, _} =
+        {ok, {ok, duplicate, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
             ra:process_command(ServerId, {append, Event1}, 5000),
 
         ok = ra_system:stop(SystemName),
