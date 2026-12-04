@@ -6,6 +6,7 @@ cluster_mode_bootstraps_and_keeps_quorum_test_() ->
 
 cluster_mode_bootstraps_and_keeps_quorum() ->
     ok = ensure_distribution(),
+    OldStorageEngine = application:get_env(imboy_journal, storage_engine),
     ok = application:set_env(imboy_journal, storage_engine, legacy),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_app_system_" ++ Suffix),
@@ -23,7 +24,8 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
                                   filename:join(BaseDir, "peer-b")),
         ok = configure_local_journal(SystemName, ClusterName, Members, node(),
                                      filename:join(BaseDir, "local")),
-        {ok, _StartedApps} = application:ensure_all_started(imboy_journal),
+        {ok, LocalSup} = imboy_journal_sup:start_link(),
+        unlink(LocalSup),
         {ok, ServerId} = imboy_journal:server_id(),
         Event1 = event(<<"app-cluster-event-1">>, <<"app-cluster-key-1">>),
         {ok, {ok, committed, <<"app-cluster-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
@@ -50,13 +52,28 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         Event3 = event(<<"app-cluster-event-3">>, <<"app-cluster-key-3">>),
         NoQuorumResult = imboy_journal:append(Event3, 2000),
         ?assertNotMatch({ok, {ok, committed, _, _, _}, _}, NoQuorumResult),
-        ?assertEqual({ok, ServerId}, imboy_journal:server_id())
+        ?assertEqual({ok, ServerId}, imboy_journal:server_id()),
+        stop_supervisor(LocalSup)
     after
-        _ = try application:stop(imboy_journal) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
-        _ = file:del_dir_r(BaseDir)
+        _ = file:del_dir_r(BaseDir),
+        restore_storage_engine(OldStorageEngine)
     end.
+
+stop_supervisor(Sup) ->
+    Ref = erlang:monitor(process, Sup),
+    exit(Sup, shutdown),
+    receive
+        {'DOWN', Ref, process, Sup, _Reason} -> ok
+    after 5000 ->
+        error(supervisor_shutdown_timeout)
+    end.
+
+restore_storage_engine(undefined) ->
+    application:unset_env(imboy_journal, storage_engine);
+restore_storage_engine({ok, Value}) ->
+    application:set_env(imboy_journal, storage_engine, Value).
 
 ensure_distribution() ->
     case node() of
