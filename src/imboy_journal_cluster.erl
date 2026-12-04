@@ -80,14 +80,16 @@ start_single_node() ->
     MaxEvents = application:get_env(imboy_journal, max_events, 100000),
     MaxPayloadBytes = application:get_env(imboy_journal, max_payload_bytes, 1048576),
     DefaultTimeout = application:get_env(imboy_journal, default_timeout, 5000),
-    case valid_config(SystemName, ClusterName, DataDir0, MaxEvents, MaxPayloadBytes, DefaultTimeout) of
+    MaxReadPageSize = application:get_env(imboy_journal, max_read_page_size, 1000),
+    case valid_config(SystemName, ClusterName, DataDir0, MaxEvents, MaxPayloadBytes,
+                      DefaultTimeout, MaxReadPageSize) of
         ok ->
             DataDir = filename:absname(DataDir0),
             RaDataDir = filename:join(DataDir, "ra"),
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
                 ok ->
                     start_ra_system(SystemName, RaDataDir, ClusterName,
-                                    MaxEvents, MaxPayloadBytes);
+                                    MaxEvents, MaxPayloadBytes, MaxReadPageSize);
                 {error, Reason} ->
                     {error, {data_dir_unavailable, Reason}}
             end;
@@ -95,17 +97,20 @@ start_single_node() ->
             Error
     end.
 
-valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes, DefaultTimeout) ->
+valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes,
+             DefaultTimeout, MaxReadPageSize) ->
     case is_atom(SystemName) andalso is_atom(ClusterName) andalso
          is_list(DataDir) andalso DataDir =/= [] andalso
          is_integer(MaxEvents) andalso MaxEvents > 0 andalso
          is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
-         is_integer(DefaultTimeout) andalso DefaultTimeout > 0 of
+         is_integer(DefaultTimeout) andalso DefaultTimeout > 0 andalso
+         is_integer(MaxReadPageSize) andalso MaxReadPageSize > 0 of
         true -> ok;
         false -> {error, invalid_configuration}
     end.
 
-start_ra_system(SystemName, RaDataDir, ClusterName, MaxEvents, MaxPayloadBytes) ->
+start_ra_system(SystemName, RaDataDir, ClusterName, MaxEvents, MaxPayloadBytes,
+                MaxReadPageSize) ->
     SystemConfig = #{
         name => SystemName,
         names => ra_system:derive_names(SystemName),
@@ -117,7 +122,8 @@ start_ra_system(SystemName, RaDataDir, ClusterName, MaxEvents, MaxPayloadBytes) 
         ok ->
             Machine = {module, imboy_journal_machine,
                        #{name => ClusterName, max_events => MaxEvents,
-                         max_payload_bytes => MaxPayloadBytes}},
+                         max_payload_bytes => MaxPayloadBytes,
+                         max_read_page_size => MaxReadPageSize}},
             ServerId = {ClusterName, node()},
             case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, [ServerId]) of
                 {ok, [ServerId], []} ->
