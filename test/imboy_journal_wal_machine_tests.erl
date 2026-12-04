@@ -114,6 +114,33 @@ checkpoint_rejects_regression_and_unknown_consumers_test() ->
             #{index => 4}, {checkpoint, <<"unknown">>, <<"partition-1">>, 1}, S2
         ).
 
+reclaimed_sequence_is_not_reported_as_normal_empty_page_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        required_consumers => [<<"pg">>]
+    }),
+    E1 = event(<<"event-1">>, <<"key-1">>, <<"partition-1">>, <<"body-1">>),
+    E2 = event(<<"event-2">>, <<"key-2">>, <<"partition-1">>, <<"body-2">>),
+    {S1, _} = imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
+    {S2, _} = imboy_journal_wal_machine:apply(#{index => 2}, {append, E2}, S1),
+    {S3, {ok, checkpointed, 1}, [{release_cursor, 3, S3}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 3}, {checkpoint, <<"pg">>, <<"partition-1">>, 1}, S2
+        ),
+    {S3, {error, {sequence_reclaimed, 1}}} =
+        imboy_journal_wal_machine:apply(
+            #{index => 4},
+            {read_partition_page, <<"partition-1">>, 1, 10},
+            S3
+        ),
+    From = {self(), make_ref()},
+    {S3, '$ra_no_reply', [{log, [2], _ReadFun}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 5, from => From},
+            {read_partition_page, <<"partition-1">>, 2, 10},
+            S3
+        ).
+
 pending_payload_byte_budget_is_enforced_test() ->
     S0 = imboy_journal_wal_machine:init(#{
         name => test,
