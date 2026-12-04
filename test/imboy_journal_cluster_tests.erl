@@ -40,6 +40,9 @@ single_node_cluster_persists_across_system_restart() ->
         {ok, {_Meta, {ok, Stored}}, _Leader2} =
             imboy_journal:get_event(<<"event-1">>, 5000),
         ?assertEqual(Event#{partition_seq => 1}, Stored),
+        {ok, {_PageMeta, [PageEvent]}, _PageLeader} =
+            imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
+        ?assertEqual(<<"event-1">>, maps:get(event_id, PageEvent)),
         stop_supervisor(Sup2)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
