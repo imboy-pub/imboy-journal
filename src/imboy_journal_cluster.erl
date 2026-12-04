@@ -79,7 +79,8 @@ start_single_node() ->
     DataDir0 = application:get_env(imboy_journal, data_dir, "data/imboy_journal"),
     MaxEvents = application:get_env(imboy_journal, max_events, 100000),
     MaxPayloadBytes = application:get_env(imboy_journal, max_payload_bytes, 1048576),
-    case valid_config(SystemName, ClusterName, DataDir0, MaxEvents, MaxPayloadBytes) of
+    DefaultTimeout = application:get_env(imboy_journal, default_timeout, 5000),
+    case valid_config(SystemName, ClusterName, DataDir0, MaxEvents, MaxPayloadBytes, DefaultTimeout) of
         ok ->
             DataDir = filename:absname(DataDir0),
             RaDataDir = filename:join(DataDir, "ra"),
@@ -94,11 +95,12 @@ start_single_node() ->
             Error
     end.
 
-valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes) ->
+valid_config(SystemName, ClusterName, DataDir, MaxEvents, MaxPayloadBytes, DefaultTimeout) ->
     case is_atom(SystemName) andalso is_atom(ClusterName) andalso
          is_list(DataDir) andalso DataDir =/= [] andalso
          is_integer(MaxEvents) andalso MaxEvents > 0 andalso
-         is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 of
+         is_integer(MaxPayloadBytes) andalso MaxPayloadBytes > 0 andalso
+         is_integer(DefaultTimeout) andalso DefaultTimeout > 0 of
         true -> ok;
         false -> {error, invalid_configuration}
     end.
