@@ -1,0 +1,90 @@
+# MVP 0.3 验收矩阵 / MVP 0.3 Acceptance Matrix
+
+- **状态 / Status：** 验收设计，尚未执行 / Acceptance design; not yet executed
+- **关联 / Related：** ADR-0001, ADR-0002
+
+## 1. 验收原则 / Acceptance principles
+
+**中文：** 本文件定义目标测试，不代表测试已经通过。所有生产可靠性声明必须由真实 Ra 节点、真实持久化目录和可重复故障注入支持。Mock 只能用于单元测试，不能证明复制、磁盘持久化或恢复保证。
+
+**English:** This document defines target tests; it does not mean the tests have passed. Production reliability claims must be supported by real Ra nodes, real persistence directories, and repeatable fault injection. Mocks may be used for unit tests but cannot prove replication, disk durability, or recovery guarantees.
+
+## 2. Journal core / Journal 核心
+
+| ID | 中文场景 | Expected result | English scenario |
+|---|---|---|---|
+| J-001 | 单成员 append 后重启 VM | 已确认事件仍可读取 | Single-member append followed by VM restart; acknowledged event remains readable |
+| J-002 | 相同幂等键重复 append | 返回同一逻辑事件，不新增序号 | Duplicate append with same idempotency key returns same logical event and sequence |
+| J-003 | 同分片并发 append | 序号唯一且严格递增 | Concurrent appends in one partition receive unique, increasing sequence numbers |
+| J-004 | 不同分片并发 append | 允许并行，不承诺全局顺序 | Different partitions may progress concurrently; no global order is promised |
+| J-005 | payload 超过上限 | 明确拒绝，不截断 | Oversized payload is rejected, never truncated |
+| J-006 | 磁盘达到硬上限 | 有界拒绝新写入，不删除未确认数据 | Hard disk limit causes bounded rejection; unacknowledged data is not silently deleted |
+| J-007 | append 调用超时但命令可能已提交 | 同幂等键查询/重试得到原结果 | Timeout with possible commit is resolved by querying/retrying the same idempotency key |
+| J-008 | 非法事件/未知 schema | 在边界拒绝 | Invalid event or unknown schema is rejected at ingress |
+
+## 3. Three-member Ra / 三成员 Ra
+
+| ID | 中文场景 | Expected result | English scenario |
+|---|---|---|---|
+| R-001 | 三节点多数派 append | 满足真实持久化合同后才 ACK | Three-member append is acknowledged only after the actual durability contract |
+| R-002 | Leader 进程终止 | 重新选举后继续服务 | Leader process termination; service resumes after election |
+| R-003 | 一个 Follower 终止 | 多数派仍可提交 | One follower terminates; remaining quorum can commit |
+| R-004 | 少数派网络分区 | 少数派拒绝 durable append | Minority partition rejects durable append |
+| R-005 | Leader 本地写后、多数派提交前崩溃 | 客户端不得已收到成功 ACK | Leader crashes after local write but before quorum commit; client must not have received success |
+| R-006 | 多数派提交后 Leader 与一个 Follower 故障 | 已确认事件仍存在 | After quorum commit, leader and one follower fail; acknowledged event remains |
+| R-007 | 节点全量重启 | 集群和已确认事件可恢复 | Full cluster restart recovers membership and acknowledged events |
+| R-008 | Follower 磁盘损坏 | 隔离并按受支持流程重建副本 | Follower disk corruption is isolated and replica is rebuilt using supported procedure |
+
+## 4. Snapshot and retention / Snapshot 与日志保留
+
+| ID | 中文场景 | Expected result | English scenario |
+|---|---|---|---|
+| S-001 | Snapshot 创建期间节点崩溃 | 恢复到最后有效 Snapshot 和日志 | Crash during snapshot creation recovers from last valid snapshot and log |
+| S-002 | Snapshot 安装中断 | 不破坏先前有效状态 | Interrupted snapshot installation does not corrupt previous valid state |
+| S-003 | 慢消费者 checkpoint 落后 | 不回收其仍需要的日志 | Slow consumer prevents reclamation of required log entries |
+| S-004 | 所有必要消费者追平 | 按策略安全压缩日志 | Logs compact only after all required consumers have advanced |
+| S-005 | 格式版本升级 | 旧数据可按兼容策略读取或明确拒绝升级 | Format upgrade reads old data compatibly or explicitly blocks unsupported upgrade |
+
+## 5. PostgreSQL maintenance / PostgreSQL 维护
+
+| ID | 中文场景 | Expected result | English scenario |
+|---|---|---|---|
+| P-001 | 停止 PostgreSQL 30 分钟 | durable Journal 接收和实时投递继续 | Stop PostgreSQL for 30 minutes; durable Journal acceptance and realtime delivery continue |
+| P-002 | 接收方离线 | 事件仍可靠接受，稍后可补拉 | Offline recipient does not prevent durable acceptance and can later backfill |
+| P-003 | PG 恢复 | Projector 从 checkpoint 自动追平 | Projector automatically catches up from checkpoint after PG recovery |
+| P-004 | PG 事务提交后 Projector 崩溃 | 重放不产生逻辑重复 | Projector crash after PG commit does not create logical duplicates on replay |
+| P-005 | PG 提交结果未知 | 重试安全，checkpoint 与投影原子提交 | Unknown PG commit outcome is safe to retry; projection and checkpoint are atomic |
+| P-006 | 回放期间持续有新消息 | 实时业务优先，积压逐步减少 | New messages continue during replay; realtime workload is prioritized and backlog decreases |
+| P-007 | Projector 长时间失败 | 有界退避，不无限占用内存/连接 | Long projector failure backs off without unbounded memory/connection use |
+| P-008 | Journal 容量达到上限 | 明确拒绝新 durable 写入，不谎报成功 | Journal capacity limit explicitly rejects new durable writes without false success |
+
+## 6. Authorization lease / 权限租约
+
+| ID | 中文场景 | Expected result | English scenario |
+|---|---|---|---|
+| A-001 | 有效租约下 PG 停机 | 允许策略范围内普通聊天 | Ordinary chat within policy remains available under a valid lease during PG outage |
+| A-002 | 租约过期 | 拒绝需要新授权的操作 | Operations requiring fresh authorization are rejected after lease expiry |
+| A-003 | 敏感权限变更 | 无权威状态时 fail-closed | Sensitive authorization changes fail closed without authoritative state |
+| A-004 | 节点隔离且发生撤权 | 在约定传播/租约上限内停止旧权限 | Isolated node stops honoring stale authorization within the defined propagation/lease bound |
+| A-005 | 篡改租约或租户不匹配 | 拒绝 append | Tampered lease or tenant mismatch rejects append |
+
+## 7. End-to-end WebSocket event inventory / WebSocket 业务事件清单
+
+**中文：** 每个现有 WebSocket action 必须建立一行清单，记录 action、handler、logic/DS 调用、PG 依赖、durability class、幂等键、分片键、投递行为、失败语义、测试用例。未完成逐项审计前，不得宣称“所有 WebSocket 业务事件已接入 Journal”。
+
+**English:** Every existing WebSocket action must have an inventory row recording action, handler, logic/DS calls, PostgreSQL dependencies, durability class, idempotency key, partition key, delivery behaviour, failure semantics, and test case. Do not claim all WebSocket business events are Journal-backed until this inventory is complete.
+
+## 8. Required evidence / 必需证据
+
+每个测试结果至少记录 / Every test result records:
+- Exact commit SHA / 精确提交 SHA
+- OTP and Ra versions / OTP 与 Ra 版本
+- OS and filesystem / 操作系统与文件系统
+- Exact command and exit code / 命令及退出码
+- Fault injection procedure / 故障注入步骤
+- Before/after event IDs and counts / 故障前后事件 ID 与数量
+- Journal commit and consumer positions / Journal 提交位置与消费者位置
+- Logs and checksums / 日志与校验和
+
+测试状态仅允许 NOT_RUN、PASS、FAIL、BLOCKED、WAIVED_WITH_REASON。豁免不能将未测试的持久化保证变成 PASS。
+Test statuses are limited to NOT_RUN, PASS, FAIL, BLOCKED, and WAIVED_WITH_REASON. A waiver never converts an untested durability guarantee into PASS.
