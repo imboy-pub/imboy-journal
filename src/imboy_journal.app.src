@@ -23,6 +23,9 @@
       {required_consumers, [<<"pg_projector">>]},
       %% WAL 模式下待投影 payload 的最大逻辑字节数，单位：Byte；不是磁盘物理空间上限。
       {max_pending_payload_bytes, 1073741824},
+      %% WAL 状态机最多累计多少条待消费事件后提示 Ra 保存元数据 Snapshot，单位：条 Event。
+      %% Snapshot 不回收 live-index 保护的 payload WAL；所有必要消费者 checkpoint 后才推进 release cursor。
+      {snapshot_interval, 1000},
 
       %% Journal 数据根目录。
       %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
