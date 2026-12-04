@@ -1,7 +1,7 @@
 -module(imboy_journal_cluster).
 -behaviour(gen_server).
 
--export([start_link/0, server_id/0, status/0]).
+-export([start_link/0, server_id/0, status/0, storage_engine/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -type server_id() :: {atom(), node()}.
@@ -17,6 +17,10 @@ server_id() ->
 -spec status() -> {ok, map()} | {error, term()}.
 status() ->
     gen_server:call(?MODULE, status).
+
+-spec storage_engine() -> legacy | wal.
+storage_engine() ->
+    gen_server:call(?MODULE, storage_engine).
 
 -spec init([]) -> {ok, map()} | {stop, term()}.
 init([]) ->
@@ -37,6 +41,8 @@ init([]) ->
 
 handle_call(server_id, _From, #{server_id := ServerId} = State) ->
     {reply, {ok, ServerId}, State};
+handle_call(storage_engine, _From, #{storage_engine := Engine} = State) ->
+    {reply, Engine, State};
 handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
                              data_dir := DataDir, mode := Mode,
                              members := Members, seed_node := SeedNode,
