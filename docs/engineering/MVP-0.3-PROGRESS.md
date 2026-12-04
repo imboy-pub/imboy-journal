@@ -579,3 +579,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - `activate/2` takes that same lock before switching `prepared -> active`, so it waits for in-flight legacy accepts to finish. The existing `personal_message_order_repo:stage_tx/5` now checks the active mapping under the lock and refuses further legacy PostgreSQL C2C acceptance.
 - This closes the legacy-writer side of the split-brain window. The Journal acceptance path still does not enforce the active epoch, and no PostgreSQL projector callback/atomic checkpoint transaction exists yet.
 - No live PostgreSQL integration tests or Backend CI have run for this increment. Keep Journal C2C acceptance disabled until prepare/activate/fencing and crash-recovery tests pass.
+## 64. Reject stale prepared cutover mappings / 拒绝过期 prepared 切换映射
+
+- A correctness race was identified: legacy PostgreSQL writes remain permitted while a mapping is `prepared`, so the high-water mark captured by `prepare/4` can become stale before `activate`.
+- Backend `activate/3` now accepts the authenticated conversation endpoints and epoch, takes the same per-conversation advisory lock, reloads the prepared row, recomputes high-water across counter/staging/formal/archive, and activates only if the high-water is unchanged.
+- If a legacy write occurred between prepare and activate, activation fails with `legacy_high_water_changed_since_prepare`; callers must prepare a new epoch rather than activate a stale sequence origin.
+- Added pure EUnit tests for unchanged, changed, and invalid high-water values. Backend has not run CI or live PostgreSQL integration tests for this change.
+- This closes the stale-origin window on the legacy side. Journal acceptance epoch enforcement and the PG projection + checkpoint transaction remain unimplemented.
