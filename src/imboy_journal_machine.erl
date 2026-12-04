@@ -15,7 +15,8 @@ init(Conf) ->
         count => 0,
         events => #{},
         idempotency => #{},
-        partition_seq => #{}
+        partition_seq => #{},
+        partition_index => #{}
     }.
 
 -spec apply(term(), term(), map()) -> {map(), term()}.
@@ -61,11 +62,15 @@ append_new_event(Event, EventId, IdemKey, Partition, State) ->
             Stored = Event#{partition_seq => Seq},
             Events = maps:put(EventId, Stored, maps:get(events, State)),
             Idem = maps:put(IdemKey, EventId, maps:get(idempotency, State)),
+            PartitionIndex = maps:get(partition_index, State),
+            PartitionEntries = maps:get(Partition, PartitionIndex, #{}),
+            UpdatedPartitionEntries = maps:put(Seq, EventId, PartitionEntries),
             {State#{
                 count => Count + 1,
                 events => Events,
                 idempotency => Idem,
-                partition_seq => maps:put(Partition, Seq, Seqs)
+                partition_seq => maps:put(Partition, Seq, Seqs),
+                partition_index => maps:put(Partition, UpdatedPartitionEntries, PartitionIndex)
             }, {ok, committed, EventId, Partition, Seq}}
     end.
 
@@ -85,6 +90,30 @@ query_partition(Partition, FromSeq, State) ->
             maps:get(partition_seq, Event) >= FromSeq
         ]
     ).
+
+-spec query_partition_page(binary(), pos_integer(), pos_integer(), map()) -> [map()].
+query_partition_page(Partition, FromSeq, Limit, State)
+    when is_binary(Partition), is_integer(FromSeq), FromSeq > 0,
+         is_integer(Limit), Limit > 0 ->
+    PartitionIndex = maps:get(partition_index, State, #{}),
+    Events = maps:get(events, State),
+    case maps:find(Partition, PartitionIndex) of
+        error ->
+            [];
+        {ok, SequenceIndex} ->
+            read_sequence_range(FromSeq, Limit, SequenceIndex, Events, [])
+    end.
+
+read_sequence_range(_Seq, 0, _SequenceIndex, _Events, Acc) ->
+    lists:reverse(Acc);
+read_sequence_range(Seq, Remaining, SequenceIndex, Events, Acc) ->
+    case maps:find(Seq, SequenceIndex) of
+        {ok, EventId} ->
+            Event = maps:get(EventId, Events),
+            read_sequence_range(Seq + 1, Remaining - 1, SequenceIndex, Events, [Event | Acc]);
+        error ->
+            lists:reverse(Acc)
+    end.
 
 -spec overview(map()) -> map().
 overview(State) ->
