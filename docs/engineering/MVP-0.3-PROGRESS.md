@@ -118,3 +118,12 @@
 - OTP 28: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
 - OTP 29: compile PASS; EUnit 11 tests / 0 failures; xref PASS.
 - Added tests reject client-supplied `partition_seq` and enforce `max_read_page_size`.
+## 13. 三成员集群引导代码 / Three-member cluster bootstrap code
+
+**中文：** 新增 `mode=cluster` 的三成员配置入口：`cluster_members`、`cluster_seed_node`。每个成员节点启动自己的 Ra System 和独立 `data_dir`；仅 seed 节点调用 Ra 集群引导，其他节点等待 seed 引导。当前只允许恰好三个唯一成员，且本节点和 seed 必须在成员列表中。Journal 的状态 API 会返回实际 Ra 成员和 Leader。
+
+**English:** Added a three-member `mode=cluster` configuration using `cluster_members` and `cluster_seed_node`. Each member starts its local Ra system with an independent `data_dir`; only the seed invokes cluster bootstrap while other members wait for the seed. Exactly three unique members are currently required, and both the local node and seed must belong to the member list. Journal status reports the actual Ra members and leader.
+
+**验证限制 / Validation limitation：** 最新 CI 仅证明 OTP 28/29 编译、现有 EUnit 和 xref 通过；尚未启动三个真实 Erlang 分布式节点验证 cluster bootstrap、quorum、Leader 故障、少数派分区或独立节点重启。该模式是已编写但未完成运行验证的实现，不得作为生产 HA 交付。
+
+**Validation limitation:** Latest CI proves OTP 28/29 compilation, existing EUnit tests, and xref only. It has not started three real distributed Erlang nodes to validate cluster bootstrap, quorum, leader failure, minority partition, or independent node restart. This mode is implemented in code but not runtime-validated and must not be treated as production HA.
