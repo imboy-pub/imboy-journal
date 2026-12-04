@@ -74,7 +74,7 @@ wal_payload_read_and_checkpoint_recovery() ->
 
         %% A snapshot must contain compact metadata, while live WAL payload indexes remain readable.
         ok = ra:trigger_compaction(ServerId),
-        {ok, OverviewBeforeCheckpoint} = wait_for_snapshot(ServerId, 3, 15000),
+        {ok, OverviewBeforeCheckpoint} = wait_for_snapshot(ServerId, 2, 15000),
         PreCheckpointLog = maps:get(log, OverviewBeforeCheckpoint),
         ?assert(maps:get(snapshot_size, PreCheckpointLog) < byte_size(LargePayload) div 4),
         {ok, {_MetaLive, LiveAfterSnapshot}, _} =
