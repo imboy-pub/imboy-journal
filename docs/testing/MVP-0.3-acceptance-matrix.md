@@ -53,7 +53,7 @@
 | P-002 | 接收方离线 | 事件仍可靠接受，稍后可补拉 | Offline recipient does not prevent durable acceptance and can later backfill |
 | P-003 | PG 恢复 | Projector 从 checkpoint 自动追平 | Projector automatically catches up from checkpoint after PG recovery |
 | P-004 | PG 事务提交后 Projector 崩溃 | 重放不产生逻辑重复 | Projector crash after PG commit does not create logical duplicates on replay |
-| P-005 | PG 提交结果未知 | 重试安全，checkpoint 与投影原子提交 | Unknown PG commit outcome is safe to retry; projection and checkpoint are atomic |
+| P-005 | PG 提交结果未知 | PG 业务投影与 PG cursor 在同一事务；事务提交后才推进 Journal retention checkpoint | Unknown PG commit outcome is safe to retry; PG projection and PG cursor are atomic, and Journal retention checkpoint advances only after PG commit |
 | P-006 | 回放期间持续有新消息 | 实时业务优先，积压逐步减少 | New messages continue during replay; realtime workload is prioritized and backlog decreases |
 | P-007 | Projector 长时间失败 | 有界退避，不无限占用内存/连接 | Long projector failure backs off without unbounded memory/connection use |
 | P-008 | Journal 容量达到上限 | 明确拒绝新 durable 写入，不谎报成功 | Journal capacity limit explicitly rejects new durable writes without false success |
@@ -88,3 +88,42 @@
 
 测试状态仅允许 NOT_RUN、PASS、FAIL、BLOCKED、WAIVED_WITH_REASON。豁免不能将未测试的持久化保证变成 PASS。
 Test statuses are limited to NOT_RUN, PASS, FAIL, BLOCKED, and WAIVED_WITH_REASON. A waiver never converts an untested durability guarantee into PASS.
+
+## 9. 30-minute load and capacity profile / 30 分钟负载与容量合同
+
+**中文：** P-001 不允许只做“停 PG 后发几条消息”的轻量演示。每次正式验收必须在测试报告中固定并记录：
+- durable event arrival rate：持续平均值、峰值 events/s；
+- payload size：平均值、P95、P99 和最大值（Byte）；
+- C2C/C2G 等 durable action 比例、每条事件的元数据大小；
+- 30 分钟停机窗口内持续流量，以及恢复追平期间持续到达的新流量；
+- 三个 Ra 成员各自的磁盘容量、可用空间阈值、文件系统、WAL/snapshot 实际占用；
+- Projector 正常处理能力 μ（events/s）、PG 恢复后保留给实时查询的资源预算；
+- 预期追平时限。
+
+容量至少按下式计算初始 payload 下界（再加实测 Ra WAL、元数据、Snapshot 和安全余量）：
+
+`backlog_events = arrival_rate_events_per_sec × 1800`
+
+`payload_backlog_bytes = backlog_events × measured_average_payload_bytes`
+
+三副本集群总磁盘成本至少包含每个成员的 WAL/segment/snapshot 实际占用，不能把逻辑 payload budget 当作物理磁盘上限。恢复后若持续到达速率为 λ、Projector 有效处理速率为 μ，则必须满足 μ > λ；理想化追平时间约为 `backlog_events / (μ - λ)`，最终以实测为准。
+
+**English:** P-001 must not be a lightweight demonstration that merely sends a few messages while PG is stopped. Every formal acceptance run must fix and record:
+- durable event arrival rate: sustained average and peak events/s;
+- payload size: average, P95, P99, and maximum bytes;
+- durable action mix (C2C/C2G, etc.) and per-event metadata size;
+- sustained traffic during the 30-minute outage and new arrivals during catch-up;
+- per-member disk capacity, free-space thresholds, filesystem, and actual WAL/segment/snapshot usage;
+- normal Projector throughput μ (events/s) and resources reserved for realtime PG queries after recovery;
+- target catch-up deadline.
+
+At minimum, calculate the initial payload lower bound (then add measured Ra WAL, metadata, snapshots, and safety margin):
+
+`backlog_events = arrival_rate_events_per_sec × 1800`
+
+`payload_backlog_bytes = backlog_events × measured_average_payload_bytes`
+
+Total disk cost for three replicas must include actual WAL/segment/snapshot usage on every member; the logical payload budget is not a physical disk limit. After PG recovers, with continuing arrival rate λ and effective Projector throughput μ, require μ > λ. The idealized catch-up time is approximately `backlog_events / (μ - λ)`; final acceptance uses measured results.
+
+**状态 / Status:** 当前未定义正式生产负载 profile，P-001 仍为 NOT_RUN。不得将默认 `max_events=100000` 或 `max_pending_payload_bytes=1GiB` 解释为已满足 30 分钟容量。
+**Status:** The formal production load profile is not yet defined; P-001 remains NOT_RUN. The default `max_events=100000` and `max_pending_payload_bytes=1GiB` must not be represented as proof of 30-minute capacity.
