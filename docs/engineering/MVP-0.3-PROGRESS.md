@@ -206,3 +206,12 @@ ADR-0004 提议将事件正文保留在 Ra 复制 WAL 中，状态机只保存�
 **English:** Added a per-partition `reclaimed_through` watermark; reads at reclaimed sequences explicitly return `sequence_reclaimed` instead of reporting a normal empty page. Remaining known risk: exact `idempotency` and `event_ids` tombstones are not reclaimed with payloads and have no bounded expiry policy, so long-term metadata still grows.
 
 **限制 / Limitation:** 该公共 API 接入尚需 CI 验证；WAL engine 仍未用于 Backend 生产消息流，PG Projector 的业务事务和 checkpoint 尚未集成。
+## 22. WAL 公共 API 集成验证 / WAL public API integration validation
+
+- CI: [run 47275960404](https://github.com/imboy-pub/imboy-journal/actions/runs/47275960404), commit `126650cfeb12b123386293d2f5c3b53a70965a29`.
+- OTP 28: compile PASS; EUnit 23 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 23 tests / 0 failures; xref PASS.
+- Public API now supports opt-in WAL engine dispatch for append, get_event, bounded partition reads, consumer checkpoints, and checkpoint-position queries. Default remains legacy.
+- Storage-engine marker prevents in-place legacy/WAL format switching; cluster seed verifies all configured members agree on storage engine and WAL consumer/budget settings.
+- The public API integration test covers append, WAL read effects, checkpoint, reclaimed sequence errors, Ra System restart, checkpoint recovery, and duplicate retry.
+- Still not production-ready: PostgreSQL projector/transactional checkpoint, actual Backend C2C integration, bounded dedup tombstone retention, physical disk-watermark admission/backpressure, three-member WAL snapshot transfer, leader failover during WAL read, and 30-minute PostgreSQL outage drill.
