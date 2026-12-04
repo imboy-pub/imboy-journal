@@ -30,7 +30,7 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal:append(Event),
         {ok, {_PartitionMeta, [{<<"conversation-1">>, 1}]}, _} =
             imboy_journal:list_partitions(),
-        {ok, {_OverviewMeta, Overview}} = imboy_journal:overview(),
+        {ok, {_OverviewMeta, Overview}, _OverviewLeader} = imboy_journal:overview(),
         ?assertEqual(1, maps:get(pending_count, Overview)),
         {ok, {ok, Event}, _} = imboy_journal:get_event(<<"api-event-1">>),
         {ok, {ok, [Event]}, _} =
