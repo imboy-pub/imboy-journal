@@ -5,9 +5,14 @@
   {mod, {imboy_journal_app, []}},
   {applications, [kernel, stdlib, crypto, ra]},
   {env, [
+      %% single：本机一成员 Ra；cluster：三个独立 Erlang 节点组成 Ra 集群。
       {mode, single},
       {ra_system, imboy_journal},
       {cluster_name, imboy_journal},
+      %% cluster 模式配置：三个完整分布式 node() 名称；seed 必须属于 members。
+      %% 先启动三个成员节点上的 Journal Application，再启动 seed 节点完成集群引导。
+      {cluster_members, []},
+      {cluster_seed_node, undefined},
 
       %% Journal 数据根目录。
       %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
