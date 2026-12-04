@@ -1,0 +1,103 @@
+-module(imboy_journal_wal_integration_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+wal_payload_read_and_checkpoint_recovery_test_() ->
+    {timeout, 60, fun wal_payload_read_and_checkpoint_recovery/0}.
+
+wal_payload_read_and_checkpoint_recovery() ->
+    {ok, _} = application:ensure_all_started(ra),
+    Suffix = integer_to_list(erlang:unique_integer([positive])),
+    DataDir = filename:join("/tmp", "imboy-journal-wal-eunit-" ++ Suffix),
+    SystemName = list_to_atom("imboy_journal_wal_system_" ++ Suffix),
+    ClusterName = list_to_atom("imboy_journal_wal_cluster_" ++ Suffix),
+    ServerId = {ClusterName, node()},
+    MachineConf = {module, imboy_journal_wal_machine, #{
+        name => ClusterName,
+        required_consumers => [<<"pg_projector">>],
+        max_events => 100,
+        max_payload_bytes => 4096,
+        max_read_page_size => 10
+    }},
+    ok = filelib:ensure_dir(filename:join(DataDir, "ra/.keep")),
+    SystemConfig = #{
+        name => SystemName,
+        names => ra_system:derive_names(SystemName),
+        data_dir => filename:join(DataDir, "ra"),
+        wal_data_dir => filename:join(DataDir, "ra/wal"),
+        wal_sync_method => datasync
+    },
+    try
+        {ok, _RaPid} = ra_system:start(SystemConfig),
+        {ok, [ServerId], []} = ra:start_cluster(SystemName, ClusterName, MachineConf, [ServerId]),
+        Event1 = event(<<"wal-event-1">>, <<"wal-key-1">>, <<"conversation-1">>, <<"ciphertext-1">>),
+        Event2 = event(<<"wal-event-2">>, <<"wal-key-2">>, <<"conversation-1">>, <<"ciphertext-2">>),
+        {ok, {ok, committed, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
+            ra:process_command(ServerId, {append, Event1}, 5000),
+        {ok, {ok, committed, <<"wal-event-2">>, <<"conversation-1">>, 2}, _} =
+            ra:process_command(ServerId, {append, Event2}, 5000),
+
+        %% The replicated state machine stores metadata only; payloads are fetched from Ra log.
+        {ok, {ok, [Event1, Event2]}, _} =
+            ra:process_command(
+                ServerId,
+                {read_partition_page, <<"conversation-1">>, 1, 10},
+                5000
+            ),
+        {ok, {_Meta1, [Metadata1, Metadata2]}, _} =
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_wal_machine, query_partition_metadata,
+                 [<<"conversation-1">>, 1, 10]},
+                5000
+            ),
+        ?assertNot(maps:is_key(payload, Metadata1)),
+        ?assertNot(maps:is_key(payload, Metadata2)),
+        {ok, {_Meta2, [1, 2]}, _} =
+            ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
+
+        %% A required consumer checkpoint releases payload metadata only after its own durable progress.
+        {ok, {ok, checkpointed, 2}, _} =
+            ra:process_command(
+                ServerId,
+                {checkpoint, <<"pg_projector">>, <<"conversation-1">>, 2},
+                5000
+            ),
+        {ok, {_Meta3, []}, _} =
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_wal_machine, query_partition_metadata,
+                 [<<"conversation-1">>, 1, 10]},
+                5000
+            ),
+        {ok, {_Meta4, []}, _} =
+            ra:leader_query(ServerId, {imboy_journal_wal_machine, query_live_indexes, []}, 5000),
+        {ok, {ok, duplicate, <<"wal-event-1">>}, _} =
+            ra:process_command(ServerId, {append, Event1}, 5000),
+
+        ok = ra_system:stop(SystemName),
+        {ok, _RaPid2} = ra_system:start(SystemConfig),
+        {ok, [ServerId], []} =
+            ra:start_or_restart_cluster(SystemName, ClusterName, MachineConf, [ServerId]),
+        {ok, {_Meta5, []}, _} =
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_wal_machine, query_partition_metadata,
+                 [<<"conversation-1">>, 1, 10]},
+                5000
+            ),
+        {ok, {ok, duplicate, <<"wal-event-2">>}, _} =
+            ra:process_command(ServerId, {append, Event2}, 5000)
+    after
+        _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
+        _ = file:del_dir_r(DataDir)
+    end.
+
+event(Id, Key, Partition, Payload) ->
+    #{
+        event_id => Id,
+        idempotency_key => Key,
+        partition_key => Partition,
+        schema_version => 1,
+        event_type => <<"message.created">>,
+        payload => Payload
+    }.
