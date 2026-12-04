@@ -92,7 +92,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
 choose_follower(ClusterName, {ClusterName, Node1},
                 _Peer1, _Peer1Name, Node1, _Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
     {Peer2, Peer2Name, Node2, Peer2Dir};
-choose_follower(ClusterName, {ClusterName, Node2},
+choose_follower(ClusterName, {ClusterName, _Node2},
                 Peer1, Peer1Name, Node1, Peer1Dir, _Peer2, _Peer2Name, _Node2, _Peer2Dir) ->
     {Peer1, Peer1Name, Node1, Peer1Dir};
 choose_follower(_ClusterName, _Leader,
