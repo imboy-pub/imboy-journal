@@ -27,8 +27,8 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
                                   filename:join(BaseDir, "peer-b")),
         ok = configure_local_journal(SystemName, ClusterName, Members, node(),
                                      filename:join(BaseDir, "local")),
-        {ok, LocalSup} = imboy_journal_sup:start_link(),
-        unlink(LocalSup),
+        {ok, _LocalSup} = imboy_journal_sup:start_link(),
+        unlink(whereis(imboy_journal_sup)),
         {ok, ServerId} = imboy_journal:server_id(),
         Event1 = event(<<"app-cluster-event-1">>, <<"app-cluster-key-1">>),
         {ok, {ok, committed, <<"app-cluster-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
@@ -55,9 +55,14 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         Event3 = event(<<"app-cluster-event-3">>, <<"app-cluster-key-3">>),
         NoQuorumResult = imboy_journal:append(Event3, 2000),
         ?assertNotMatch({ok, {ok, committed, _, _, _}, _}, NoQuorumResult),
-        ?assertEqual({ok, ServerId}, imboy_journal:server_id()),
+        ?assertEqual({ok, ServerId}, imboy_journal:server_id())
     after
-        _ = try stop_supervisor(LocalSup) catch _:_ -> ok end,
+        _ = try
+                case whereis(imboy_journal_sup) of
+                    SupPid when is_pid(SupPid) -> stop_supervisor(SupPid);
+                    _ -> ok
+                end
+            catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir),
