@@ -344,3 +344,16 @@ Extended `three_member_wal_checkpoint_and_follower_restart` to inspect the ident
 Test commit: `e674e9c51c7f2ea4465cb92ca0c72e9d89b307e6`. CI: [run 47293346224](https://github.com/imboy-pub/imboy-journal/actions/runs/47293346224), queued. Earlier identity implementation CI runs were cancelled by newer pushes and therefore provide no pass/fail evidence.
 
 **Caution:** The identity file is currently persisted per node after initial Ra cluster creation. If the process crashes between cluster creation and completion of identity persistence, the cluster may exist without a complete identity set; current startup fails closed for missing identity with existing Ra data. A recovery/repair tool and crash-injection test for this exact window are still required.
+## 37. Backend C2C / PostgreSQL Projector integration contract published / Backend C2C 与 PostgreSQL Projector 集成合同已发布
+
+Published the Backend-side implementation contract at [docs/architecture/journal-c2c-integration-contract.md](https://github.com/imboy-pub/imboy/blob/feat/message-journal-mvp-02/docs/architecture/journal-c2c-integration-contract.md), commit `f719c102eb0d08e039be186cc879692ea9a53710`.
+
+The contract records the existing `msg_c2c_logic:stage_and_send_c2c/11` behavior and defines the Journal event envelope, durable ACK boundary, conversation sequence mapping, duplicate/unknown-timeout semantics, PostgreSQL Projector transaction + cursor atomicity, post-commit Journal checkpoint, realtime/offline delivery separation, migration/rollback rules, and authorization lease requirements during PG outage.
+
+This is an implementation contract, not a code integration. Backend Makefile `DEPS` still does not include `ra` or `imboy_journal`; C2C still calls `msg_store_ds:stage_with_sequence`; Projector and authorization leases remain unimplemented.
+
+## 38. CI runner queue status / CI Runner 排队状态
+
+Journal workflow [47293384552](https://github.com/imboy-pub/imboy-journal/actions/runs/47293384552), commit `5f66fb8e6d3b8f32e3e77775205fbe6fc2b4dd29`, remains `queued` with both OTP 28 and OTP 29 jobs queued. It was created at `2026-12-04T07:57:21Z` and had not started at the latest status check. Earlier workflow runs were cancelled by the workflow's `cancel-in-progress: true` concurrency group as newer commits were pushed. No current identity-recovery CI pass is available.
+
+Do not keep pushing code commits merely to poll or restart a queued workflow; that would cancel the previous run again. Keep the branch stable until the runner executes, then fix only concrete failures.
