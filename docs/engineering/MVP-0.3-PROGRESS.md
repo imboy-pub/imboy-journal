@@ -501,3 +501,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Added Writer-level tests verifying `append_context/1` encodes the validated context before invoking Journal append and rejects missing trusted acceptance time.
 - Backend HEAD: `96fecb5762bcbe35852fab962b82e1c5683a9cf3`. GitHub push-workflow lookup for this HEAD returned no runs; these changes are not CI-verified.
 - No C2C production cutover, concrete PostgreSQL projection transaction, delivery consumer, offline Journal read path, or authorization lease was implemented in this increment.
+## 53. C2C global event identity collision fix / C2C 全局事件 ID 冲突修复
+
+- Backend C2C Schema v1 encoder now derives Journal `event_id` from sender UID + sender device ID + original client `msg_id`, using a length-delimited deterministic format. The original client `msg_id` remains in the event payload for business projection.
+- This closes a correctness gap: the prior encoder used the raw client message ID as a Journal-global event ID, while idempotency was sender/device scoped. Two users/devices could legitimately reuse the same client ID and collide globally.
+- Added EUnit cases proving different senders/devices receive distinct Journal event IDs while preserving original `msg_id` in the payload.
+- Backend branch HEAD at documentation update: `c71264af4a37eff0328246412212bb5141e69437`. No GitHub push workflow was found for this HEAD; tests are not CI-verified.
+- This remains encoder-level work only. C2C main path, PostgreSQL projector transaction, delivery/offline consumers, and authorization lease are not implemented.
