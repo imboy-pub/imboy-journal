@@ -49,7 +49,7 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
         {ok, {_Meta1, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
-        {ok, {ok, duplicate, <<"api-event-1">>}, _} = imboy_journal:append(Event),
+        {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
 
