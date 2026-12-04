@@ -33,9 +33,6 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
         {ok, {ok, checkpointed, 1}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 1),
-        {ok, ServerId} = imboy_journal:server_id(),
-        ok = ra:trigger_compaction(ServerId),
-        {ok, _Overview} = wait_for_snapshot({ok, ServerId}, 15000),
         {ok, {error, not_found}, _} = imboy_journal:get_event(<<"api-event-1">>),
         {ok, {error, {sequence_reclaimed, 1}}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
@@ -54,26 +51,6 @@ wal_engine_is_available_through_public_api() ->
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)
-    end.
-
-wait_for_snapshot({ok, ServerId}, Timeout) ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_for_snapshot_until(ServerId, Deadline).
-
-wait_for_snapshot_until(ServerId, Deadline) ->
-    case ra:member_overview(ServerId, 5000) of
-        {ok, #{log := #{snapshot_index := SnapshotIndex}} = Overview, _}
-            when is_integer(SnapshotIndex) ->
-            {ok, Overview};
-        _ ->
-            Remaining = Deadline - erlang:monotonic_time(millisecond),
-            case Remaining > 0 of
-                true ->
-                    timer:sleep(100),
-                    wait_for_snapshot_until(ServerId, Deadline);
-                false ->
-                    error(snapshot_timeout)
-            end
     end.
 
 stop_supervisor(Sup) ->
