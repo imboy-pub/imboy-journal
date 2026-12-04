@@ -37,6 +37,9 @@
 | `cluster_members` | Erlang node 名称列表 / Node atoms | cluster 模式必须恰好配置三个唯一成员节点，包含本节点和 seed |
 | `cluster_seed_node` | Erlang node atom | 唯一负责首次引导集群的 seed 节点，必须属于 `cluster_members` |
 | `cluster_bootstrap_timeout` | 毫秒 / ms | seed 等待所有成员 Ra System 就绪的最长时间；默认 60000 ms |
+| `storage_engine` | `legacy` / `wal` | 存储状态机；默认 `legacy`。`wal` 是实验性 opt-in 模式，只能在全新数据目录启用 |
+| `required_consumers` | Consumer ID 列表 | WAL 模式的必要消费者；所有必要消费者分别完成分片 checkpoint 后才允许回收该分片正文 |
+| `max_pending_payload_bytes` | Byte | WAL 模式下待消费 payload 的逻辑字节上限；默认 1 GiB，不等于 Ra 实际磁盘空间上限 |
 
 **`data_dir` 路径解析 / Path resolution**
 
@@ -64,6 +67,15 @@
 
 **English:** `mode=single` starts a one-member local Ra cluster. `mode=cluster` currently implements a three-member configuration: start the Journal application and local Ra system on each member first, then start the configured seed node to bootstrap the three-member cluster. `cluster_members` must be a list of three full Erlang node-name atoms, and `cluster_seed_node` must be one of them; each node uses its own persistent `data_dir`. This bootstrap path has passed compilation and static checks, but real three-node operation, failover, and restart tests have not yet passed, so HA must not be claimed as verified. `max_events` remains a hard state-machine cap, not a log-retention/compaction policy; durable appends are rejected when reached.
 
+### WAL storage mode (experimental) / WAL 正文存储模式（实验性）
+
+**中文：** 默认 `storage_engine=legacy`，保持现有状态机行为。设置 `storage_engine=wal` 时，Journal 使用 `imboy_journal_wal_machine`：append 正文写入 Ra WAL，状态机只保存元数据；`get_event/1`、`read_partition_page/4` 通过 Ra log effect 取回正文；`checkpoint/3` 或 `checkpoint/4` 推进指定消费者的分片进度；`checkpoint_position/2` 查询 checkpoint。所有必要消费者都推进后，才允许回收相应分片的元数据并推进 Ra release cursor。
+
+**English:** The default is `storage_engine=legacy`, preserving the existing state-machine behaviour. With `storage_engine=wal`, Journal uses `imboy_journal_wal_machine`: append payloads are stored in the Ra WAL while the state machine retains metadata only; `get_event/1` and `read_partition_page/4` retrieve payloads through a Ra log effect; `checkpoint/3` or `checkpoint/4` advances one consumer's partition progress; `checkpoint_position/2` reads a checkpoint. A partition's metadata and log may be reclaimed only after every required consumer has advanced.
+
+**重要 / Important:** WAL 模式与 legacy 状态机的数据结构不同。只能在新的、独立的 Ra System/Cluster 和空数据目录中启用；禁止对已有 legacy Ra 数据目录直接切换 engine。WAL 模式仍属实验性，尚未完成三成员 Snapshot 安装/回收、PG 事务 checkpoint、磁盘水位背压和 30 分钟停机演练。`max_pending_payload_bytes` 只限制逻辑 payload 总量，不代替物理磁盘容量监控。
+
+WAL state format differs from the legacy machine. Enable it only with a new, isolated Ra System/Cluster and an empty data directory; never switch the engine in-place on an existing legacy Ra data directory. WAL mode remains experimental: three-member snapshot install/reclamation, PostgreSQL transactional checkpoints, physical disk-watermark backpressure, and the 30-minute outage drill are not yet complete. `max_pending_payload_bytes` limits logical payload bytes and does not replace physical disk monitoring.
 ## 3. API / 接口
 
 ### `server_id/0`
@@ -119,9 +131,9 @@ Reads events in one partition from the given sequence. Ordering is partition-loc
 
 ### `read_partition_page(Partition, FromSeq, Limit, Timeout)`
 
-Reads at most `Limit` events from one partition, starting at `FromSeq`. The query uses a partition-local sequence index and does not scan/sort every event in the journal state. `Limit` must be a positive integer no greater than the configured `max_read_page_size` (default 1000). Larger requests return `{error, page_size_exceeded}`. This is the preferred API for consumers; keep each page bounded.
+Reads at most `Limit` events from one partition, starting at `FromSeq`. In legacy mode this is a bounded leader query. In WAL mode it is a Ra command that uses a partition-local sequence index and a `{log, Indexes, Fun}` effect to read payloads from retained WAL. `Limit` must be a positive integer no greater than the configured `max_read_page_size` (default 1000). Larger requests return `{error, page_size_exceeded}`. This is the preferred API for consumers; keep each page bounded.
 
-从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。查询使用分片内序号索引，不再扫描并排序整个 Journal 状态。 `Limit` 必须是正整数且不得超过配置的 `max_read_page_size`（默认 1000）；超过时返回 `{error, page_size_exceeded}`。消费者应优先使用此分页接口，避免无界读取。
+从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。legacy 模式使用有界 Leader Query；WAL 模式使用 Ra command、分片序号索引和 `{log, Indexes, Fun}` effect 从保留的 WAL 读取正文。 `Limit` 必须是正整数且不得超过配置的 `max_read_page_size`（默认 1000）；超过时返回 `{error, page_size_exceeded}`。消费者应优先使用此分页接口，避免无界读取。
 
 ### `health/0`
 
