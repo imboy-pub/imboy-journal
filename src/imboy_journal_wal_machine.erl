@@ -123,8 +123,8 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
             Idempotency = maps:put(IdemKey, {EventId, EventHash}, maps:get(idempotency, State)),
             PartitionIndex = maps:get(partition_index, State),
-            PartitionEntries = maps:get(Partition, PartitionIndex, #{}),
-            UpdatedEntries = maps:put(Seq, {EventId, RaftIndex}, PartitionEntries),
+            PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
+            UpdatedEntries = gb_trees:insert(Seq, {EventId, RaftIndex}, PartitionEntries),
             State1 = State#{
                 pending_count => PendingCount + 1,
                 pending_payload_bytes => PendingBytes + PayloadBytes,
@@ -164,7 +164,7 @@ read_partition_page(Meta, Partition, FromSeq, Limit, State)
                 true ->
                     {State, {error, {sequence_reclaimed, ReclaimedThrough}}};
                 false ->
-                    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+                    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
                     Events = maps:get(events, State),
                     Entries = page_entries(FromSeq, Limit, Index, Events, []),
                     case Entries of
@@ -188,8 +188,8 @@ read_partition_page(_Meta, _Partition, _FromSeq, _Limit, State) ->
 page_entries(_Seq, 0, _Index, _Events, Acc) ->
     lists:reverse(Acc);
 page_entries(Seq, Remaining, Index, Events, Acc) ->
-    case maps:find(Seq, Index) of
-        {ok, {EventId, RaIndex}} ->
+    case gb_trees:lookup(Seq, Index) of
+        {value, {EventId, RaIndex}} ->
             case maps:is_key(EventId, Events) of
                 true -> page_entries(Seq + 1, Remaining - 1, Index, Events,
                                      [{EventId, RaIndex} | Acc]);
@@ -246,29 +246,14 @@ reclaim_partition(Partition, State) ->
 reclaim_through(_Partition, 0, State) ->
     {State, false};
 reclaim_through(Partition, ThroughSeq, State) ->
-    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events0 = maps:get(events, State),
     {Index1, Events1, CountRemoved, BytesRemoved} =
-        maps:fold(
-            fun(Seq, {EventId, _RaIndex}, {IdxAcc, EvAcc, CountAcc, BytesAcc})
-                when Seq =< ThroughSeq ->
-                    case maps:take(EventId, EvAcc) of
-                        {Metadata, EvRest} ->
-                            {maps:remove(Seq, IdxAcc), EvRest, CountAcc + 1,
-                             BytesAcc + maps:get(payload_bytes, Metadata)};
-                        error ->
-                            {maps:remove(Seq, IdxAcc), EvAcc, CountAcc, BytesAcc}
-                    end;
-               (_Seq, _Entry, Acc) ->
-                    Acc
-            end,
-            {Index, Events0, 0, 0},
-            Index
-        ),
+        reclaim_index_through(ThroughSeq, Index, Events0, 0, 0),
     PartitionIndex0 = maps:get(partition_index, State),
-    PartitionIndex1 = case map_size(Index1) of
-        0 -> maps:remove(Partition, PartitionIndex0);
-        _ -> maps:put(Partition, Index1, PartitionIndex0)
+    PartitionIndex1 = case gb_trees:is_empty(Index1) of
+        true -> maps:remove(Partition, PartitionIndex0);
+        false -> maps:put(Partition, Index1, PartitionIndex0)
     end,
     Reclaimed0 = maps:get(reclaimed_through, State, #{}),
     Reclaimed1 = maps:update_with(
@@ -283,6 +268,32 @@ reclaim_through(Partition, ThroughSeq, State) ->
         pending_payload_bytes => maps:get(pending_payload_bytes, State) - BytesRemoved
     }, CountRemoved > 0}.
 
+reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
+    case gb_trees:is_empty(Index) of
+        true ->
+            {Index, Events, Count, Bytes};
+        false ->
+            {SmallestSeq, _} = gb_trees:smallest(Index),
+            case SmallestSeq =< ThroughSeq of
+                false ->
+                    {Index, Events, Count, Bytes};
+                true ->
+                    {{_Seq, {EventId, _RaIndex}}, Index1} = gb_trees:take_smallest(Index),
+                    case maps:take(EventId, Events) of
+                        {Metadata, Events1} ->
+                            reclaim_index_through(
+                                ThroughSeq,
+                                Index1,
+                                Events1,
+                                Count + 1,
+                                Bytes + maps:get(payload_bytes, Metadata)
+                            );
+                        error ->
+                            reclaim_index_through(ThroughSeq, Index1, Events, Count, Bytes)
+                    end
+            end
+    end.
+
 -spec query_event_metadata(binary(), map()) -> {ok, map()} | error.
 query_event_metadata(EventId, State) ->
     maps:find(EventId, maps:get(events, State)).
@@ -296,7 +307,7 @@ query_checkpoint(ConsumerId, Partition, State) ->
     maps:get({ConsumerId, Partition}, maps:get(checkpoints, State), 0).
 
 query_partition_metadata(Partition, FromSeq, Limit, State) ->
-    Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events = maps:get(events, State),
     [maps:get(EventId, Events) || {EventId, _} <-
         page_entries(FromSeq, Limit, Index, Events, [])].
@@ -306,7 +317,7 @@ live_indexes(State) ->
     lists:sort(lists:usort([
         RaIndex
      || Entries <- maps:values(maps:get(partition_index, State)),
-        {_Seq, {_EventId, RaIndex}} <- maps:to_list(Entries)
+        {_Seq, {_EventId, RaIndex}} <- gb_trees:to_list(Entries)
     ])).
 
 -spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
