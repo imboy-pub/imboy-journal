@@ -280,3 +280,12 @@ CI `47290432204` still failed on OTP 28 and 29 (24 tests, 1 failure): a restarte
 Updated the `name_not_registered` path to recreate the local Ra server using `ra:start_server(SystemName, ClusterName, ServerId, Machine, ServerIds)` against that member's existing persistent data directory. The intent is to restore the Ra process from its on-disk log and rejoin the existing cluster, not create a new cluster identity. This needs CI confirmation; it is not yet proven safe against all UID/log identity and membership edge cases.
 
 Fix commit: `c5dc2af075174fe259793393f06b2f3f1358667d`. The full-BEAM follower restart test must pass on OTP 28 and 29 before claiming member recovery.
+## 30. Seed-owned Ra member identity during initial cluster formation / 首次集群引导由 Seed 统一分配成员身份
+
+CI `47290975185` compiled on OTP 28/29 but EUnit reported 21 tests, 0 assertion failures, and 2 cancelled tests. The Journal cluster supervisor failed with `cluster_quorum_not_started`: only the seed was reported as started, while both peer members were not started.
+
+Review of Ra v3.3.0 `ra:start_cluster/4` and `ra:start_server/5` shows that each independently created server receives a generated UID. The previous non-seed `name_not_registered` path called `ra:start_server/5` before seed bootstrap, creating member identities independently; the seed then attempted to create the initial cluster with a different generated UID set. This is incompatible with coherent cluster bootstrap.
+
+Removed independent `ra:start_server/5` from the fresh non-seed path. Non-seed nodes now start their Ra System and wait; the seed alone invokes `ra:start_or_restart_cluster/4` and assigns the initial member identity set consistently. This should address fresh cluster formation. It does not yet solve the separate case where only one already-formed follower BEAM restarts while the seed and leader remain online; that requires a coordinated rejoin path and dedicated test.
+
+Fix commit: `82e95dc0ff3f5e9fddc7dabe5a76ce6a17c8177d`. CI has been triggered by the commit; no result is claimed yet.
