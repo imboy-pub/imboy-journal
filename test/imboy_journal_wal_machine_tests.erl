@@ -65,6 +65,19 @@ read_page_emits_correlated_wal_log_effect_test() ->
     after 1000 ->
         ?assert(false)
     end,
+    BadRef = make_ref(),
+    {S1, {ok, read_accepted}, [{log, [11], BadReadFun}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 13},
+            {read_partition_page, <<"partition-1">>, 1, 10, self(), BadRef},
+            S1
+        ),
+    BadReadFun([{append, E#{event_id => <<"different-event">>}}]),
+    receive
+        {imboy_journal_wal_reply, BadRef, {error, wal_log_entry_identity_mismatch}} -> ok
+    after 1000 ->
+        ?assert(false)
+    end,
     ?assertEqual([], imboy_journal_wal_machine:live_indexes(S0)).
 
 checkpoint_requires_all_consumers_test() ->
