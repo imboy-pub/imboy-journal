@@ -196,6 +196,8 @@ page_entries(Seq, Remaining, Index, Events, Acc) ->
                                      [{EventId, RaIndex} | Acc]);
                 false -> lists:reverse(Acc)
             end;
+        none ->
+            lists:reverse(Acc);
         error ->
             lists:reverse(Acc)
     end.
