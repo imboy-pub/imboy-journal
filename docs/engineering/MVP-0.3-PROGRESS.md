@@ -323,3 +323,17 @@ Alternative: contribute an upstream Ra API that reconstructs the local directory
 Backend branch `feat/message-journal-mvp-02` currently pins `dep_ra = ... v3.3.0`, but its Makefile `DEPS` list does not include `ra` or `imboy_journal`, and the C2C message path still uses PostgreSQL staging/transaction logic. The Journal repository is not yet an actual Backend runtime dependency. Backend Projector, atomic PG projection checkpoint, C2C Journal append, offline replay, and 30-minute PostgreSQL outage remain NOT_IMPLEMENTED.
 
 Next implementation order: (1) stable Ra member identity + safe single-follower BEAM rejoin; (2) test leader restart and three independent failure domains; (3) bounded WAL retention and disk watermarks; (4) define a versioned Backend event contract; (5) add Journal dependency and implement PG projector transaction/checkpoint; (6) migrate C2C with explicit accepted/committed semantics; (7) 30-minute fault drill.
+## 35. Stable Ra member identity implementation / 稳定 Ra 成员身份持久化实现
+
+Implemented an initial stable-identity recovery path in `imboy_journal_cluster.erl`.
+
+- After seed-owned initial cluster creation, the seed queries each member's original UID from `ra_directory:uid_of(System, {ClusterName, Node})` and asks that member to persist an identity record under `<data_dir>/identity/<cluster>.term`.
+- The identity record binds schema version, Ra system, cluster, full server ID, original UID, and the exact initial member list.
+- The file is written to a temporary file, synced, and renamed into place before the seed reports Journal cluster startup as successful.
+- On a returning non-seed node where the Ra directory mapping is absent, Journal loads the identity record and calls public `ra:start_server/2` with the original UID, `log_init_args`, initial membership, and machine config.
+- If identity is missing while the Ra data directory is non-empty, startup fails closed instead of generating a new UID or silently treating the node as a fresh member.
+- Malformed, mismatched, or unreadable identity records also fail closed.
+
+Commits: `e271f09` (initial identity persistence/recovery), `fad660c` (lookup by full `{ClusterName, Node}` server ID).
+
+**Validation status:** This is a first implementation and has not yet passed CI. It still needs proof that the `ra_directory:uid_of/2` result is available immediately after cluster bootstrap on every peer, that the persisted identity survives peer replacement with the same node name and data directory, and that `ra:start_server/2` replays the original log and rejoins the existing cluster without conflicting membership. Do not claim follower rejoin until the three-member WAL integration test passes on OTP 28 and 29.
