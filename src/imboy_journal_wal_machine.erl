@@ -49,7 +49,6 @@ apply(_Meta, _Command, State) ->
 append_event(RaftIndex, Event, State) ->
     EventId = maps:get(event_id, Event),
     IdemKey = maps:get(idempotency_key, Event),
-    Partition = maps:get(partition_key, Event),
     EventHash = crypto:hash(sha256, term_to_binary(Event)),
     case maps:find(IdemKey, maps:get(idempotency, State)) of
         {ok, {ExistingId, ExistingHash}} when ExistingHash =:= EventHash ->
@@ -80,7 +79,7 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             Seq = maps:get(Partition, Seqs, 0) + 1,
             EventId = maps:get(event_id, Event),
             IdemKey = maps:get(idempotency_key, Event),
-            Metadata = maps:without([payload], Event)#{
+            Metadata = (maps:without([payload], Event))#{
                 partition_seq => Seq,
                 raft_index => RaftIndex,
                 payload_bytes => PayloadBytes,
@@ -204,7 +203,7 @@ reclaim_through(Partition, ThroughSeq, State) ->
                         error ->
                             {maps:remove(Seq, IdxAcc), EvAcc, CountAcc, BytesAcc}
                     end;
-               (Seq, _Entry, Acc) ->
+               (_Seq, _Entry, Acc) ->
                     Acc
             end,
             {Index, Events0, 0, 0},
@@ -251,7 +250,7 @@ overview(State) ->
         required_consumers => maps:get(required_consumers, State)
     }.
 
-validate_event(Event, State) ->
+validate_event(Event, _State) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
     case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
         true -> {error, reserved_field};
@@ -272,9 +271,10 @@ validate_event(Event, State) ->
                         is_integer(SchemaVersion) andalso SchemaVersion > 0 andalso
                         is_binary(EventType) andalso byte_size(EventType) > 0 andalso
                         is_binary(Payload),
+                    MaxPayloadBytes = maps:get(max_payload_bytes, _State),
                     case Valid of
                         false -> {error, invalid_event};
-                        true when byte_size(Payload) > maps:get(max_payload_bytes, State) ->
+                        true when byte_size(Payload) > MaxPayloadBytes ->
                             {error, payload_too_large};
                         true -> ok
                     end
