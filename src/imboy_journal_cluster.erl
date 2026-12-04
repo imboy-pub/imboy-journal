@@ -205,7 +205,7 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
     Ready = lists:all(
         fun(MemberNode) ->
             case rpc:call(MemberNode, ra_system, fetch, [SystemName], 500) of
-                System when is_map(System) -> true;
+                System when is_map(System) -> member_storage_config_matches(MemberNode);
                 _ -> false
             end
         end,
@@ -223,6 +223,34 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
                 false ->
                     {error, {cluster_members_not_ready, Members}}
             end
+    end.
+
+member_storage_config_matches(MemberNode) ->
+    LocalEngine = application:get_env(imboy_journal, storage_engine, legacy),
+    RemoteEngine = rpc:call(
+        MemberNode, application, get_env, [imboy_journal, storage_engine, legacy], 500
+    ),
+    case RemoteEngine =:= LocalEngine of
+        false ->
+            false;
+        true when LocalEngine =:= legacy ->
+            true;
+        true ->
+            LocalConsumers = application:get_env(
+                imboy_journal, required_consumers, [<<"pg_projector">>]
+            ),
+            LocalMaxPending = application:get_env(
+                imboy_journal, max_pending_payload_bytes, 1073741824
+            ),
+            RemoteConsumers = rpc:call(
+                MemberNode, application, get_env,
+                [imboy_journal, required_consumers, [<<"pg_projector">>]], 500
+            ),
+            RemoteMaxPending = rpc:call(
+                MemberNode, application, get_env,
+                [imboy_journal, max_pending_payload_bytes, 1073741824], 500
+            ),
+            RemoteConsumers =:= LocalConsumers andalso RemoteMaxPending =:= LocalMaxPending
     end.
 
 machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
