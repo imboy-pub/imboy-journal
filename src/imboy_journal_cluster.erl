@@ -296,10 +296,14 @@ machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
             MaxPendingBytes = application:get_env(
                 imboy_journal, max_pending_payload_bytes, 1073741824
             ),
+            SnapshotInterval = application:get_env(
+                imboy_journal, snapshot_interval, 1000
+            ),
             {module, imboy_journal_wal_machine,
              Common#{
                  required_consumers => RequiredConsumers,
-                 max_pending_payload_bytes => MaxPendingBytes
+                 max_pending_payload_bytes => MaxPendingBytes,
+                 snapshot_interval => SnapshotInterval
              }}
     end.
 
@@ -402,6 +406,10 @@ valid_storage_engine() ->
             MaxPendingBytes = application:get_env(
                 imboy_journal, max_pending_payload_bytes, 1073741824
             ),
+            SnapshotInterval = application:get_env(
+                imboy_journal, snapshot_interval, 1000
+            ),
+            is_integer(SnapshotInterval) andalso SnapshotInterval > 0 andalso
             is_list(Consumers) andalso Consumers =/= [] andalso
             lists:all(fun(C) -> is_binary(C) andalso byte_size(C) > 0 end, Consumers) andalso
             length(lists:usort(Consumers)) =:= length(Consumers) andalso
