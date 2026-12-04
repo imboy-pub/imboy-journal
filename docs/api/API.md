@@ -34,6 +34,9 @@
 | `max_payload_bytes` | Byte | 单条事件 payload 的最大二进制字节数；1,048,576 Byte = 1 MiB |
 | `default_timeout` | 毫秒 / ms | 默认 Ra 操作等待时间；`append/1`、`get_event/1`、`read_partition/2` 使用该值，显式超时重载可覆盖；启动时校验正整数 |
 | `max_read_page_size` | 条 / Events | 单次分页查询最大返回事件数；默认 1000，超过上限返回 `page_size_exceeded` |
+| `cluster_members` | Erlang node 名称列表 / Node atoms | cluster 模式必须恰好配置三个唯一成员节点，包含本节点和 seed |
+| `cluster_seed_node` | Erlang node atom | 唯一负责首次引导集群的 seed 节点，必须属于 `cluster_members` |
+| `cluster_bootstrap_timeout` | 毫秒 / ms | seed 等待所有成员 Ra System 就绪的最长时间；默认 60000 ms |
 
 **`data_dir` 路径解析 / Path resolution**
 
@@ -57,7 +60,7 @@
 - `max_payload_bytes` is measured using binary byte size, not character count.
 - `default_timeout` is expressed in milliseconds. `append/1`, `get_event/1`, and `read_partition/2` use it; overloads with an explicit timeout override it. Startup rejects non-positive or non-integer values.
 
-**中文：** `mode=single` 启动本机一成员 Ra。`mode=cluster` 当前实现三成员配置：每个成员节点先启动 Journal Application 和本地 Ra System，再启动配置的 seed 节点，由 seed 引导三成员集群。`cluster_members` 必须是三个完整 Erlang node 名称组成的 atom 列表，`cluster_seed_node` 必须属于该列表；每个节点使用本地持久化 `data_dir`。该引导路径已经通过编译和静态检查，但真实三节点运行、故障切换和重启测试尚未通过，暂不得宣称 HA 已验证。`max_events` 是当前状态机硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝。
+**中文：** `mode=single` 启动本机一成员 Ra。`mode=cluster` 当前实现三成员配置：每个成员节点先启动 Journal Application 和本地 Ra System，再启动配置的 seed 节点，由 seed 引导三成员集群。`cluster_members` 必须是三个完整 Erlang node 名称组成的 atom 列表，`cluster_seed_node` 必须属于该列表；每个节点使用本地持久化 `data_dir`。Seed 会在 `cluster_bootstrap_timeout` 范围内等待所有成员节点的 Ra System 可通过分布式 RPC 探测，再引导集群；因此部署时应保证三个 BEAM 节点使用一致的 Erlang cookie、可互相解析和连接。该引导路径已经通过编译和单元测试，但真实三节点运行、故障切换和重启测试尚未通过，暂不得宣称 HA 已验证。`max_events` 是当前状态机硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝。
 
 **English:** `mode=single` starts a one-member local Ra cluster. `mode=cluster` currently implements a three-member configuration: start the Journal application and local Ra system on each member first, then start the configured seed node to bootstrap the three-member cluster. `cluster_members` must be a list of three full Erlang node-name atoms, and `cluster_seed_node` must be one of them; each node uses its own persistent `data_dir`. This bootstrap path has passed compilation and static checks, but real three-node operation, failover, and restart tests have not yet passed, so HA must not be claimed as verified. `max_events` remains a hard state-machine cap, not a log-retention/compaction policy; durable appends are rejected when reached.
 
