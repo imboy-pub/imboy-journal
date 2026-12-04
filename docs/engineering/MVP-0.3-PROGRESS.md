@@ -487,3 +487,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - It specifies the canonical C2C envelope and payload required to preserve authenticated sender/recipient, sender device, E2EE metadata/ciphertext, message type/action, trusted timestamps, burn expiry, reply snapshot, stable idempotency, and Journal-owned conversation sequence.
 - It explicitly forbids the PostgreSQL projector from calling `personal_message_order_repo:stage_c2c_ordered/3`, because that function allocates a second PostgreSQL conversation sequence. The projector must copy Journal `partition_seq` into the existing projection model and atomically commit projection rows plus PG checkpoint.
 - This is a contract only. `msg_c2c_logic:stage_and_send_c2c/11` still calls PostgreSQL `stage_with_sequence/13` or `/14`; `msg_journal_writer` does not yet serialize the complete v1 payload. No production C2C cutover or 30-minute outage proof is claimed.
+## 51. Backend C2C schema v1 encoder / Backend C2C Schema v1 编码器
+
+- Backend branch `feat/message-journal-mvp-02` adds `msg_journal_c2c_event:encode/1` and `decode/1`.
+- The encoder validates the server-validated C2C context, preserves exact payload JSON bytes, carries opaque E2EE metadata, timestamps, sender device, expiry and reply snapshot, and creates stable event/idempotency/partition keys.
+- `msg_journal_writer:append_context/1` connects the encoder to the Journal writer adapter.
+- Added EUnit cases for schema round-trip, required trusted timestamp, invalid sender/recipient, and unsupported schema version.
+- This module is not yet called from `msg_c2c_logic`; no PostgreSQL projector transaction or delivery/offline consumer exists. No Backend CI run is currently available for these commits.
