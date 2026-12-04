@@ -39,9 +39,11 @@ wal_engine_is_available_through_public_api() ->
             imboy_journal:list_partitions(),
         {ok, {_OverviewMeta, Overview}, _OverviewLeader} = imboy_journal:overview(),
         ?assertEqual(1, maps:get(pending_count, Overview)),
-        {ok, {ok, Event}, _} = imboy_journal:get_event(<<"api-event-1">>),
-        {ok, {ok, [Event]}, _} =
+        {ok, {ok, EventWithSeq}, _} = imboy_journal:get_event(<<"api-event-1">>),
+        ?assertEqual(Event#{partition_seq => 1}, EventWithSeq),
+        {ok, {ok, [PageEvent]}, _} =
             imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 5000),
+        ?assertEqual(Event#{partition_seq => 1}, PageEvent),
         {ok, {ok, checkpointed, 1}, _} =
             imboy_journal:checkpoint(<<"pg_projector">>, <<"conversation-1">>, 1),
         {ok, {error, not_found}, _} = imboy_journal:get_event(<<"api-event-1">>),
