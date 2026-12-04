@@ -141,3 +141,11 @@
 - OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
 - `imboy_journal_cluster_mode_tests` starts two real peer BEAM nodes plus the test node, starts Journal applications on all three, lets the seed bootstrap the configured three-member cluster, commits an event, stops one follower peer, then commits a second event through the remaining quorum.
 - This validates the Journal application's three-member bootstrap and continued commit after one BEAM peer is stopped, all on one CI host. It does not prove three independent physical failure domains, minority network partition behaviour, leader loss, disk/power failure, or independent peer restart.
+## 16. Leader 故障转移与少数派拒绝写入 / Leader failover and minority write rejection
+
+- Workflow: [Journal CI run 47265455089](https://github.com/imboy-pub/imboy-journal/actions/runs/47265455089)
+- Commit: `b1b44e746996c1e5e57269d3f66dd8749c76bad3`
+- OTP 28: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 13 tests / 0 failures; xref PASS.
+- The Journal cluster-mode integration test now transfers leadership to a peer when needed, stops the leader BEAM peer, waits for a new leader, verifies a subsequent durable append, then stops the remaining peer and verifies a single remaining member cannot commit another event.
+- Scope: three BEAM nodes on one CI host. This validates Ra leader failover and quorum rejection under peer-process loss; it does not validate independent physical failure domains, network packet partition, power loss, or disk corruption.
