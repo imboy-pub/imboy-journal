@@ -111,6 +111,12 @@ Reads events in one partition from the given sequence. Ordering is partition-loc
 
 从指定分片序号开始读取事件。只保证分片内顺序，不提供跨分片全局顺序。
 
+### `read_partition_page(Partition, FromSeq, Limit, Timeout)`
+
+Reads at most `Limit` events from one partition, starting at `FromSeq`. The query uses a partition-local sequence index and does not scan/sort every event in the journal state. `Limit` must be a positive integer. This is the preferred API for consumers; keep each page bounded.
+
+从指定分片序号 `FromSeq` 开始，最多读取 `Limit` 条事件。查询使用分片内序号索引，不再扫描并排序整个 Journal 状态。 `Limit` 必须是正整数。消费者应优先使用此分页接口，避免无界读取。
+
 ### `health/0`
 
 Returns Ra member/leader information for the configured local server.
@@ -124,6 +130,7 @@ Returns Ra member/leader information for the configured local server.
 - Reusing an event ID with a different idempotency key returns `event_id_conflict`.
 - Payload must be binary and no larger than `max_payload_bytes`.
 - Sequence is allocated by the state machine and is monotonic within a partition.
+- `read_partition_page/4` bounds query result size and uses the per-partition sequence index.
 - The current prototype keeps event and deduplication maps in Ra state and has a hard event-count cap; consumer-aware compaction is not implemented.
 
 - 使用相同幂等键和相同事件重试，返回原 event ID，不分配新序号。
@@ -131,6 +138,7 @@ Returns Ra member/leader information for the configured local server.
 - 不同幂等键重复使用 event ID，返回 `event_id_conflict`。
 - payload 必须为 binary，且不得超过 `max_payload_bytes`。
 - 序号由状态机分配，并在单分片内单调递增。
+- `read_partition_page/4` 限制查询返回数量，并使用分片序号索引。
 - 当前原型在 Ra 状态中保存事件和去重 Map，并设置事件数量硬上限；尚未实现基于消费者进度的安全压缩。
 
 ## 5. 当前限制 / Current limitations
