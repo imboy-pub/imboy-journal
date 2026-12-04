@@ -16,6 +16,14 @@
       %% seed 等待所有成员的 Ra System 就绪的最长时间，单位：毫秒。
       {cluster_bootstrap_timeout, 60000},
 
+      %% legacy：旧的内存状态机；wal：事件正文保留在 Ra WAL，状态机仅保存元数据。
+      %% WAL 模式只允许在全新的 Journal 数据目录中启用，不可直接切换已有 legacy 数据目录。
+      {storage_engine, legacy},
+      %% WAL 模式的必要消费者；所有消费者都完成某分片 checkpoint 后才允许回收该分片日志。
+      {required_consumers, [<<"pg_projector">>]},
+      %% WAL 模式下待投影 payload 的最大逻辑字节数，单位：Byte；不是磁盘物理空间上限。
+      {max_pending_payload_bytes, 1073741824},
+
       %% Journal 数据根目录。
       %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的
       %% current working directory (CWD) 为基准，不是本配置文件或源码目录。
