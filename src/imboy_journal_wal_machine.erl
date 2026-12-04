@@ -83,8 +83,19 @@ append_event(RaftIndex, Event, State) ->
     IdemKey = maps:get(idempotency_key, Event),
     EventHash = crypto:hash(sha256, term_to_binary(Event)),
     case maps:find(IdemKey, maps:get(idempotency, State)) of
+        {ok, {ExistingId, ExistingHash, ExistingPartition, ExistingSeq}}
+            when ExistingHash =:= EventHash ->
+            {State, {ok, duplicate, ExistingId, ExistingPartition, ExistingSeq}};
+        %% Backward compatibility for snapshots written before sequence tombstones.
         {ok, {ExistingId, ExistingHash}} when ExistingHash =:= EventHash ->
-            {State, {ok, duplicate, ExistingId}};
+            case maps:find(ExistingId, maps:get(events, State)) of
+                {ok, Metadata} ->
+                    {State, {ok, duplicate, ExistingId,
+                             maps:get(partition_key, Metadata),
+                             maps:get(partition_seq, Metadata)}};
+                error ->
+                    {State, {error, duplicate_sequence_unavailable}}
+            end;
         {ok, _} ->
             {State, {error, idempotency_conflict}};
         error ->
@@ -122,7 +133,9 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             },
             Events = maps:put(EventId, Metadata, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
-            Idempotency = maps:put(IdemKey, {EventId, EventHash}, maps:get(idempotency, State)),
+            Idempotency = maps:put(
+                IdemKey, {EventId, EventHash, Partition, Seq}, maps:get(idempotency, State)
+            ),
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
             UpdatedEntries = gb_trees:insert(Seq, {EventId, RaftIndex}, PartitionEntries),
