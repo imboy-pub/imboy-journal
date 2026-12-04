@@ -127,3 +127,9 @@
 **验证限制 / Validation limitation：** 最新 CI 仅证明 OTP 28/29 编译、现有 EUnit 和 xref 通过；尚未启动三个真实 Erlang 分布式节点验证 cluster bootstrap、quorum、Leader 故障、少数派分区或独立节点重启。该模式是已编写但未完成运行验证的实现，不得作为生产 HA 交付。
 
 **Validation limitation:** Latest CI proves OTP 28/29 compilation, existing EUnit tests, and xref only. It has not started three real distributed Erlang nodes to validate cluster bootstrap, quorum, leader failure, minority partition, or independent node restart. This mode is implemented in code but not runtime-validated and must not be treated as production HA.
+## 14. Cluster seed readiness 与 CI / Cluster seed readiness and CI
+
+- Added `cluster_bootstrap_timeout` (milliseconds, default 60000). The seed waits for all configured member Ra systems to become reachable before attempting the initial Ra cluster bootstrap.
+- Cluster bootstrap configuration and readiness code compiled and passed the current unit/static CI: [run 47264657140](https://github.com/imboy-pub/imboy-journal/actions/runs/47264657140), commit `f45729cec0cbdfeeb28bb791884a8090dba4c4e8`.
+- OTP 28 and OTP 29: compile PASS, EUnit PASS, xref PASS.
+- This CI does not start three distributed Erlang nodes. Real cluster formation, quorum, failover, minority partition, and independent node restart remain NOT_TESTED.
