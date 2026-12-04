@@ -1,0 +1,97 @@
+# Journal API 参考 / Journal API Reference
+
+- **状态 / Status：** 单节点 API 已实现；多节点 API 契约待实现 / Single-node API implemented; multi-node contract pending implementation
+- **模块 / Module：** `imboy_journal`
+
+## 1. 启动 / Startup
+
+**中文：** 将 `imboy_journal` OTP Application 加入 Release，并确保 `ra` 依赖可用。启动 `imboy_journal` 时，监督树会启动 `imboy_journal_cluster`，读取应用环境，创建独立 Ra System 和单成员 Cluster。默认数据目录为 `data/imboy_journal/ra`。
+
+**English:** Add the `imboy_journal` OTP application to the release and ensure the `ra` dependency is available. Starting `imboy_journal` starts `imboy_journal_cluster` under its supervision tree, reads application environment, and creates a dedicated Ra system and single-member cluster. The default data directory is `data/imboy_journal/ra`.
+
+## 2. 配置 / Configuration
+
+```erlang
+{imboy_journal, [
+    {mode, single},
+    {ra_system, imboy_journal},
+    {cluster_name, imboy_journal},
+    {data_dir, "data/imboy_journal"},
+    {max_events, 100000},
+    {max_payload_bytes, 1048576},
+    {default_timeout, 5000}
+]}.
+```
+
+**中文：** `mode=single` 是当前唯一已实现的启动模式。`mode=cluster` 目前明确返回 `cluster_mode_not_implemented`，不得用于生产部署。`max_events` 是当前原型状态机的硬上限，不是日志保留/压缩策略；达到上限后 durable append 会被拒绝，直到未来实现安全回收。
+
+**English:** `mode=single` is the only implemented startup mode at present. `mode=cluster` explicitly returns `cluster_mode_not_implemented` and must not be used in production. `max_events` is the current prototype state-machine hard cap, not a log-retention/compaction policy; durable appends are rejected at the cap until safe reclamation is implemented.
+
+## 3. API / 接口
+
+### `server_id/0`
+
+Returns `{ok, {ClusterName, Node}}` after the Journal cluster process has started, or `{error, not_started}`.
+
+Journal 集群启动后返回 `{ok, {ClusterName, Node}}`；未启动返回 `{error, not_started}`。
+
+### `append(Event, Timeout)`
+
+Submits a durable append command to the local single-member Ra server. The event must contain `event_id`, `idempotency_key`, `partition_key`, `schema_version`, `event_type`, and binary `payload`.
+
+向本地单成员 Ra Server 提交 durable append。事件必须包含 `event_id`、`idempotency_key`、`partition_key`、`schema_version`、`event_type` 和 binary `payload`。
+
+Typical Ra result shape:
+
+```erlang
+{ok, {ok, committed, EventId, Partition, PartitionSeq}, LeaderId}
+{ok, {ok, duplicate, ExistingEventId}, LeaderId}
+{ok, {error, idempotency_conflict}, LeaderId}
+{ok, {error, event_id_conflict}, LeaderId}
+{ok, {error, capacity_exceeded}, LeaderId}
+{timeout, ServerId}
+```
+
+**Important:** A timeout is an unknown outcome. Retry with the same idempotency key; do not generate a new key for the same logical event. The current API passes through Ra's raw result and does not yet normalize all result variants.
+
+**重要：** 超时代表结果未知。必须使用相同幂等键重试；同一逻辑事件不得重新生成幂等键。当前 API 透传 Ra 原始结果，尚未统一归一化所有返回类型。
+
+### `get_event(EventId, Timeout)`
+
+Reads an event by ID using a Ra leader query. Result contains Ra query metadata and the state-machine result.
+
+通过 Ra Leader Query 按 ID 读取事件。返回值包含 Ra 查询元数据和状态机查询结果。
+
+### `read_partition(Partition, FromSeq, Timeout)`
+
+Reads events in one partition from the given sequence. Ordering is partition-local; no cross-partition total ordering is provided.
+
+从指定分片序号开始读取事件。只保证分片内顺序，不提供跨分片全局顺序。
+
+### `health/0`
+
+Returns Ra member/leader information for the configured local server.
+
+返回当前配置的 Ra 成员与 Leader 信息。
+
+## 4. 事件不变量 / Event invariants
+
+- Reusing an idempotency key with the same event returns the original event ID and does not allocate another sequence.
+- Reusing an idempotency key with different event content returns `idempotency_conflict`.
+- Reusing an event ID with a different idempotency key returns `event_id_conflict`.
+- Payload must be binary and no larger than `max_payload_bytes`.
+- Sequence is allocated by the state machine and is monotonic within a partition.
+- The current prototype keeps event and deduplication maps in Ra state and has a hard event-count cap; consumer-aware compaction is not implemented.
+
+- 使用相同幂等键和相同事件重试，返回原 event ID，不分配新序号。
+- 相同幂等键提交不同事件内容，返回 `idempotency_conflict`。
+- 不同幂等键重复使用 event ID，返回 `event_id_conflict`。
+- payload 必须为 binary，且不得超过 `max_payload_bytes`。
+- 序号由状态机分配，并在单分片内单调递增。
+- 当前原型在 Ra 状态中保存事件和去重 Map，并设置事件数量硬上限；尚未实现基于消费者进度的安全压缩。
+
+## 5. 当前限制 / Current limitations
+
+**中文：** 当前通过真实 CI 验证的是单节点 Ra 系统启动、提交、停止、重新启动和同数据目录恢复。三节点成员引导、quorum、Leader 故障、网络分区、硬断电、消费者 checkpoint、Snapshot/日志回收、Backend RPC、PostgreSQL Projector 和 30 分钟 PG 停机演练均未完成。
+
+**English:** The real CI validation currently covers single-node Ra system startup, append, stop, restart, and recovery from the same data directory. Three-member bootstrap, quorum, leader failure, network partition, hard power loss, consumer checkpoints, snapshot/log reclamation, Backend RPC, PostgreSQL Projector, and the 30-minute PostgreSQL outage drill are not yet implemented or tested.
