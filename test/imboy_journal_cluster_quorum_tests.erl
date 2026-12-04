@@ -41,9 +41,9 @@ three_member_cluster_commits_with_one_follower_down() ->
         {ok, {ok, committed, <<"quorum-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
             ra:process_command(LocalServer, {append, Event2}, 15000)
     after
-        _ = catch ra_system:stop(SystemName),
-        _ = catch peer:stop(Peer1),
-        _ = catch peer:stop(Peer2),
+        _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
+        _ = try peer:stop(Peer1) catch _:_ -> ok end,
+        _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir)
     end.
 
@@ -66,6 +66,7 @@ start_peer(Name) ->
     peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
 
 ensure_ra_system_local(SystemName, DataDir) ->
+    {ok, _} = application:ensure_all_started(ra),
     ok = filelib:ensure_dir(filename:join(DataDir, ".keep")),
     Config = ra_system_config(SystemName, DataDir),
     case ra_system:start(Config) of
@@ -75,6 +76,7 @@ ensure_ra_system_local(SystemName, DataDir) ->
     end.
 
 ensure_ra_system_remote(Node, SystemName, DataDir) ->
+    {ok, _} = rpc:call(Node, application, ensure_all_started, [ra], 10000),
     ok = rpc:call(Node, filelib, ensure_dir, [filename:join(DataDir, ".keep")]),
     Config = ra_system_config(SystemName, DataDir),
     case rpc:call(Node, ra_system, start, [Config], 10000) of
