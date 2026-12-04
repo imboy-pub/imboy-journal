@@ -28,8 +28,8 @@ three_member_wal_checkpoint_and_follower_restart() ->
         ok = start_remote_journal(Node2, SystemName, ClusterName, Members, node(), Peer2Dir),
         ok = configure_local_journal(SystemName, ClusterName, Members, node(),
                                      filename:join(BaseDir, "local")),
-        {ok, LocalSup} = imboy_journal_sup:start_link(),
-        unlink(LocalSup),
+        {ok, _LocalSup} = imboy_journal_sup:start_link(),
+        unlink(whereis(imboy_journal_sup)),
         {ok, ServerId} = imboy_journal:server_id(),
         %% Verify every member persisted the same cluster identity before
         %% exercising a full BEAM restart.
@@ -88,7 +88,12 @@ three_member_wal_checkpoint_and_follower_restart() ->
             _ = try peer:stop(RestartedPeer) catch _:_ -> ok end
         end
     after
-        _ = try stop_supervisor(LocalSup) catch _:_ -> ok end,
+        _ = try
+                case whereis(imboy_journal_sup) of
+                    SupPid when is_pid(SupPid) -> stop_supervisor(SupPid);
+                    _ -> ok
+                end
+            catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir),
