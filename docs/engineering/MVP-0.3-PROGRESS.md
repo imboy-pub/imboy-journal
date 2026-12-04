@@ -614,3 +614,10 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - Backend commits: migration up `df8862485bd044556d4364a5d233a3dd55f9e673`, down `9f22acf5293f9d82195f336ef5d346c004831d64`, callback `c7494459503386e52043ee0976ac69767d2a078b`, contract `22d09b8677dca6d5149ea474cf168891d2006d35`.
 - This is the first concrete callback implementation, but it has not been compiled or run against PostgreSQL CI. It remains opt-in; no production supervisor wiring or C2C acceptance cutover is enabled.
 - Required validation remains: migration fresh-install/rollback safety, duplicate replay, conflicting message identity, transaction rollback, crash after PG commit before Journal checkpoint, and existing msg_store_worker processing of projected staging.
+## 68. C2C projector PG integration and replay identity / C2C 投影 PG 集成与重放身份校验
+
+- Backend requires MVP cutover `journal_start_seq = 1`, because both the generic Journal consumer checkpoint and new PG checkpoint start at zero; non-one origins need a deliberate consumer-offset seeding protocol and are rejected for now.
+- Added real PostgreSQL integration coverage to `personal_order_delivery_pg_tests`: valid Schema v1 event projects into staging and PG checkpoint in one callback transaction; replaying the same event is idempotent; replaying the same msg_id with altered payload is rejected.
+- Callback replay identity now checks sender/recipient, mapped conv_seq, msg_type, action, payload JSON, E2EE metadata and sender device across staging/formal/archive copies, not merely msg_id and sequence.
+- Backend commits: `ece3580ebb014555cddb932b879b191d68b9631e` (sequence-one cutover precondition), `901617b363f0a48e4a12a0a8bc64649de86cb3ca` (strict replay identity), `c1ad80d7e064c74e4c4de013dda8a59079b8554e` (PG integration test), `e3d057b3ae3f09481f6703c9b59a86c5d087bc47` (altered-payload replay rejection).
+- No Backend CI run is visible for latest HEAD. The new integration test and callback are not compiled or PostgreSQL-verified yet; Projector production wiring, Delivery Consumer, Offline Reader, Authorization Lease and 30-minute outage drill remain incomplete.
