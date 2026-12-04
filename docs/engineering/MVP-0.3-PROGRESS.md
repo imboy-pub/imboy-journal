@@ -458,3 +458,14 @@ Do not replace `msg_store_ds:stage_with_sequence/13` with `msg_journal_writer:ap
 - callback 合同要求 PostgreSQL 投影写入与 `(consumer, partition)` 的 PG checkpoint 在同一事务提交。这样即使 PG commit 后、Journal checkpoint 前进程崩溃，也能安全重放。
 - 新增 `docs/architecture/journal-projector-callback-contract.md`。
 - 重要限制：尚无具体 PostgreSQL callback；runner 未加入默认监督树，必须保持禁用。C2C 仍使用 PostgreSQL staging。这是框架和合同，不是已经交付的 Projector。
+## 48. Backend Projector runner correction / Backend Projector runner 修正
+
+- Backend `msg_journal_projector` now normalizes both legacy direct page results and WAL nested Ra log-effect results. The prior implementation would reject the WAL shape and therefore could not project WAL events.
+- Startup now fails closed unless the configured callback module loads and exports `project_batch/3`; invalid batch configuration also fails startup.
+- Manual partition invocation has a finite caller timeout.
+- Backend commit with these fixes: `dd12f1e03115b6df525dcb2ab3c135fe53efa23a`; subsequent contract clarification: `4e4f36ab47d09f231b212a405d7b5e8bfafcb340`.
+- No Backend push workflow was triggered for the feature branch, and no compile/EUnit result is claimed for these changes.
+
+**Important remaining blocker:** the existing C2C Journal writer event is not yet a complete canonical projection envelope, and the current PostgreSQL staging repository allocates its own conversation sequence in a separate acceptance transaction. A real projector must preserve Journal `partition_seq` and atomically write projection rows plus PG-side checkpoint in one transaction. Reusing `msg_store_ds:stage_with_sequence` would allocate a second sequence and is not safe.
+
+**重要阻塞：** 当前 C2C Journal writer 事件还不是完整的 canonical projection envelope；现有 PostgreSQL staging repository 会在独立接受事务中自行分配会话序号。真正的 Projector 必须保留 Journal `partition_seq`，并在同一事务中写入投影行和 PG 侧 checkpoint。直接复用 `msg_store_ds:stage_with_sequence` 会再次分配序号，不安全。
