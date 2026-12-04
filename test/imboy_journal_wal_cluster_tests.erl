@@ -126,7 +126,10 @@ start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) 
     end.
 
 configure_local_journal(SystemName, ClusterName, Members, SeedNode, DataDir) ->
-    ok = application:load(imboy_journal),
+    case application:load(imboy_journal) of
+        ok -> ok;
+        {error, {already_loaded, imboy_journal}} -> ok
+    end,
     set_journal_env(node(), SystemName, ClusterName, Members, SeedNode, DataDir).
 
 set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
