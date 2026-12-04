@@ -62,3 +62,13 @@
 **中文：** 后续 `actions/checkout` 升级提交 `d3da218` 的 CI 已排队；以上 PASS 证据对应 `05dd786`，不得错误归因到后续提交。
 
 **English:** CI for the subsequent `actions/checkout` update commit `d3da218` is queued. The PASS evidence above belongs to `05dd786` and must not be attributed to the later commit.
+### Latest real Ra integration CI / 最新真实 Ra 集成 CI
+
+- [Journal CI run 47261572274](https://github.com/imboy-pub/imboy-journal/actions/runs/47261572274), commit `04a3e28358f4726fc9246feb33f59a024af2f6c4`.
+- OTP 28: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
+- OTP 29: compile PASS; EUnit 8 tests / 0 failures; xref PASS.
+- Includes a real one-member Ra system/cluster append and Ra-system stop/restart recovery test.
+- Does not cover hard VM/power loss, multi-member quorum, minority partitions, or PostgreSQL outage.
+
+最新 CI 证明单成员 Ra 在同一 VM 内停止并重启 Ra System 后，可以从原数据目录恢复已提交事件；这不是 VM 重启或断电证明，也不是三节点可靠性证明。
+The latest CI proves that a single-member Ra system can recover a committed event from the same data directory after stopping and restarting the Ra System within one VM. It does not prove VM restart or power-loss recovery, nor three-member reliability.
