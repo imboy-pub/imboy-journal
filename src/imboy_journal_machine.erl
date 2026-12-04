@@ -188,8 +188,9 @@ query_partition_page(Partition, FromSeq, Limit, State)
         true when FromSeq =< Released -> {error, {cursor_expired, Released + 1}};
         true ->
             Index = maps:get(Partition, maps:get(partition_index, State), #{}),
+            LastSequence = maps:get(Partition, maps:get(partition_seq, State), 0),
             read_sequence_range(FromSeq, Limit, maps:get(max_read_bytes, State),
-                                Index, maps:get(events, State), [])
+                                LastSequence, Index, maps:get(events, State), [])
     end;
 query_partition_page(_Partition, _FromSeq, _Limit, _State) ->
     {error, invalid_page_request}.
@@ -204,7 +205,7 @@ query_page(AfterSeq, Limit, State)
         true when AfterSeq > Last -> {error, cursor_ahead};
         true ->
             Events = read_sequence_range(AfterSeq + 1, Limit, maps:get(max_read_bytes, State),
-                                        maps:get(sequence_index, State), maps:get(events, State), []),
+                                        Last, maps:get(sequence_index, State), maps:get(events, State), []),
             case Events of
                 {error, _} = Error -> Error;
                 _ ->
@@ -220,21 +221,33 @@ query_page(AfterSeq, Limit, State)
 query_page(_AfterSeq, _Limit, _State) ->
     {error, invalid_page_request}.
 
-read_sequence_range(_Seq, 0, _Bytes, _Index, _Events, Acc) ->
+read_sequence_range(_Seq, 0, _Bytes, _LastSequence, _Index, _Events, Acc) ->
     lists:reverse(Acc);
-read_sequence_range(Seq, Remaining, Bytes, Index, Events, Acc) ->
+read_sequence_range(Seq, _Remaining, _Bytes, LastSequence, _Index, _Events, Acc)
+    when Seq > LastSequence ->
+    lists:reverse(Acc);
+read_sequence_range(Seq, Remaining, Bytes, LastSequence, Index, Events, Acc) ->
     case maps:find(Seq, Index) of
         {ok, EventId} ->
-            Event = maps:get(EventId, Events),
-            EventBytes = maps:get(payload_bytes, Event),
-            case EventBytes =< Bytes of
-                true -> read_sequence_range(Seq + 1, Remaining - 1, Bytes - EventBytes,
-                                            Index, Events, [Event | Acc]);
-                false when Acc =:= [] -> {error, read_byte_limit_exceeded};
-                false -> lists:reverse(Acc)
+            case maps:find(EventId, Events) of
+                {ok, Event} ->
+                    EventBytes = maps:get(payload_bytes, Event),
+                    case EventBytes =< Bytes of
+                        true ->
+                            read_sequence_range(Seq + 1, Remaining - 1, Bytes - EventBytes,
+                                                LastSequence, Index, Events, [Event | Acc]);
+                        false when Acc =:= [] ->
+                            {error, read_byte_limit_exceeded};
+                        false ->
+                            lists:reverse(Acc)
+                    end;
+                error ->
+                    {error, {sequence_metadata_missing, Seq, EventId}}
             end;
         error ->
-            lists:reverse(Acc)
+            %% Never turn an index hole inside the retained range into a
+            %% successful short/empty page. Consumers must see corruption.
+            {error, {sequence_index_gap, Seq, LastSequence}}
     end.
 
 -spec init_aux(atom()) -> map().
