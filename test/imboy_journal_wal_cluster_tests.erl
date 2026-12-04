@@ -87,8 +87,8 @@ three_member_wal_checkpoint_and_follower_restart() ->
         after
             _ = try peer:stop(RestartedPeer) catch _:_ -> ok end
         end,
-        stop_supervisor(LocalSup)
     after
+        _ = try stop_supervisor(LocalSup) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir),
