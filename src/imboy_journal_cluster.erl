@@ -292,7 +292,7 @@ restore_member_from_identity(SystemName, ClusterName, ServerId, Machine,
 persist_member_identities(SystemName, ClusterName, ServerIds, Members) ->
     lists:foldl(
         fun({ClusterName, MemberNode}, ok) ->
-            case rpc:call(MemberNode, ra_directory, uid_of, [SystemName, ClusterName], 5000) of
+            case rpc:call(MemberNode, ra_directory, uid_of, [SystemName, {ClusterName, MemberNode}], 5000) of
                 Uid when is_binary(Uid) ->
                     Identity = #{
                         schema_version => 1,
