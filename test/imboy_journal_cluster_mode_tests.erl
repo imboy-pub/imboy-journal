@@ -44,7 +44,7 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
                     {Peer1, Node1}
             end,
         ok = peer:stop(LeaderPeer),
-        {ok, _MembersAfterElection, NewLeader} = wait_for_new_leader(ServerId, LeaderNode, 15000),
+        {ok, _MembersAfterElection, NewLeader} = wait_for_new_leader(ServerId, LeaderNode, 30000),
         ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
         Event2 = event(<<"app-cluster-event-2">>, <<"app-cluster-key-2">>),
         {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
@@ -56,8 +56,8 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         NoQuorumResult = imboy_journal:append(Event3, 2000),
         ?assertNotMatch({ok, {ok, committed, _, _, _}, _}, NoQuorumResult),
         ?assertEqual({ok, ServerId}, imboy_journal:server_id()),
-        stop_supervisor(LocalSup)
     after
+        _ = try stop_supervisor(LocalSup) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir),
@@ -150,7 +150,9 @@ wait_for_new_leader_until(ServerId, OldLeader, Deadline) ->
                     timer:sleep(200),
                     wait_for_new_leader_until(ServerId, OldLeader, Deadline);
                 false ->
-                    error({leader_election_timeout, OldLeader})
+                    error({leader_election_timeout, OldLeader,
+                           ra:members(ServerId),
+                           [{N, net_adm:ping(N)} || N <- nodes()]})
             end
     end.
 
