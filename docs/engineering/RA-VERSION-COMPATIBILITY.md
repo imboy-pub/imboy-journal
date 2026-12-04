@@ -30,10 +30,10 @@
 
 | ID | 验证 / Gate | 状态 / Status |
 |---|---|---|
-| V-01 | Journal rebar3 compile on OTP 28 | NOT_RUN |
-| V-02 | Journal EUnit on OTP 28 | NOT_RUN |
-| V-03 | Journal xref on OTP 28 | NOT_RUN |
-| V-04 | Journal compile/EUnit on OTP 29 | NOT_RUN |
+| V-01 | Journal rebar3 compile on OTP 28 | PASS — CI run 47260397406, commit 05dd786 |
+| V-02 | Journal EUnit on OTP 28 | PASS — 3 tests, 0 failures; CI run 47260397406 |
+| V-03 | Journal xref on OTP 28 | PASS — CI run 47260397406 |
+| V-04 | Journal compile/EUnit on OTP 29 | PASS — 3 tests, 0 failures; xref pass; CI run 47260397406 |
 | V-05 | Backend clean dependency resolution includes exactly Ra 3.3.0 | BLOCKED: Journal not yet in active Backend DEPS graph |
 | V-06 | Backend full compile and relevant tests after Journal integration | NOT_RUN |
 | V-07 | Single-node Journal real disk restart/recovery | NOT_RUN |
@@ -51,3 +51,14 @@
 **中文：** 新增 Journal CI 将在 OTP 28 和 29 上执行 compile、EUnit 和 xref。CI 未运行前所有状态保持 NOT_RUN。通过这些门禁也不能代替三节点真实故障测试或 PostgreSQL 30 分钟端到端演练。
 
 **English:** The new Journal CI runs compile, EUnit, and xref on OTP 28 and 29. All statuses remain NOT_RUN until CI actually runs. Passing these checks does not replace real three-node fault tests or the end-to-end 30-minute PostgreSQL outage drill.
+## 6. 已执行的 CI 证据 / Executed CI evidence
+
+- Workflow: [Journal CI run 47260397406](https://github.com/imboy-pub/imboy-journal/actions/runs/47260397406)
+- Commit: `05dd7860fbc6bb72dfe7d81b4a2c727c8cd72def`
+- OTP 28: compile PASS; EUnit 3/3 PASS; xref PASS.
+- OTP 29: compile PASS; EUnit 3/3 PASS; xref PASS.
+- Scope: compile/static cross-reference and the three existing state-machine EUnit tests only. This does not test real Ra server startup, disk recovery, multi-member quorum, or PostgreSQL outage autonomy.
+
+**中文：** 后续 `actions/checkout` 升级提交 `d3da218` 的 CI 已排队；以上 PASS 证据对应 `05dd786`，不得错误归因到后续提交。
+
+**English:** CI for the subsequent `actions/checkout` update commit `d3da218` is queued. The PASS evidence above belongs to `05dd786` and must not be attributed to the later commit.
