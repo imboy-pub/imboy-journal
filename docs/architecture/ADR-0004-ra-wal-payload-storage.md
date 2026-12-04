@@ -132,3 +132,24 @@ The state machine does not retain full payloads and performs no filesystem, netw
 - Consumer retries across leader change, multi-partition checkpoint isolation, and PG transactional checkpoint integration remain untested.
 - No Backend C2C integration, PostgreSQL outage drill, or capacity benchmark has been performed.
 
+
+## 8. 幂等墓碑保留 / Idempotency tombstone retention
+
+**中文：** 当前 WAL 状态机在消费者 checkpoint 后回收 payload 元数据和分片索引，但仍永久保留 `event_ids` 与 `idempotency` 去重 Map，以便对旧请求返回 duplicate。这避免重复接受，却意味着状态机元数据仍随历史总消息量无界增长。不能把 payload 从 Snapshot 移除就宣称 Journal 已有有界内存。
+
+下一步必须定义生产者最大重试期限（客户端 ACK 丢失、断线重连、后台重试的上限），并设计有界去重保留：
+- 未完成必要消费者 checkpoint 的事件，其幂等记录绝不能回收。
+- 已完成投影的事件，其去重墓碑至少保留到已确认的生产者重试期限结束。
+- 墓碑过期后的重试语义必须明确；不得静默接受同一逻辑事件并产生重复投递。
+- 去重容量必须纳入 30 分钟停机和恢复追平容量模型。
+- 通过属性测试覆盖边界时间、重放、leader failover 和 Snapshot 恢复。
+
+**English:** The current WAL state machine reclaims payload metadata and partition indexes after consumer checkpoints, but permanently retains the `event_ids` and `idempotency` deduplication maps so old requests can still return duplicate. This prevents duplicate acceptance but means state-machine metadata still grows without bound with the lifetime message count. Removing payloads from snapshots alone does not make Journal memory bounded.
+
+The next step must define the maximum producer retry horizon (lost client ACKs, reconnects, and background retries) and implement bounded dedup retention:
+- Never reclaim idempotency records for events not yet checkpointed by every required consumer.
+- Keep dedup tombstones for projected events at least until the confirmed producer retry horizon expires.
+- Define retry semantics after tombstone expiry; never silently accept the same logical event and create duplicate delivery.
+- Include dedup capacity in the 30-minute outage and catch-up capacity model.
+- Add property tests for expiry boundaries, replay, leader failover, and snapshot recovery.
+
