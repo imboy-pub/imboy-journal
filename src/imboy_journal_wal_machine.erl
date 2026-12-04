@@ -339,7 +339,10 @@ reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
 query_event_metadata(EventId, State) ->
     maps:find(EventId, maps:get(events, State)).
 
--spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) -> [map()].
+-spec query_partition_metadata(binary(), pos_integer(), pos_integer(), map()) ->
+    [map()] | {error, {sequence_index_gap, pos_integer(), non_neg_integer()} |
+                    {sequence_metadata_missing, pos_integer(), binary()} |
+                    {sequence_index_error, pos_integer()}}.
 query_live_indexes(State) ->
     live_indexes(State).
 
