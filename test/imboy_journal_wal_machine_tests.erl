@@ -17,10 +17,32 @@ duplicate_and_conflict_use_payload_hash_test() ->
     E2 = E1#{payload => <<"changed">>},
     {S1, {ok, committed, <<"event-1">>, <<"partition-1">>, 1}} =
         imboy_journal_wal_machine:apply(#{index => 1}, {append, E1}, S0),
-    {S1, {ok, duplicate, <<"event-1">>}} =
+    {S1, {ok, duplicate, <<"event-1">>, <<"partition-1">>, 1}} =
         imboy_journal_wal_machine:apply(#{index => 2}, {append, E1}, S1),
     {S1, {error, idempotency_conflict}} =
         imboy_journal_wal_machine:apply(#{index => 3}, {append, E2}, S1).
+
+
+retry_after_checkpoint_returns_original_sequence_test() ->
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test,
+        required_consumers => [<<"pg_projector">>]
+    }),
+    Event = event(<<"event-retry">>, <<"idem-retry">>, <<"c2c:10:20">>, <<"payload">>),
+    {S1, {ok, committed, <<"event-retry">>, <<"c2c:10:20">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 41}, {append, Event}, S0),
+    {S2, {ok, checkpointed, 1}, [{release_cursor, 42, S2}]} =
+        imboy_journal_wal_machine:apply(
+            #{index => 42},
+            {checkpoint, <<"pg_projector">>, <<"c2c:10:20">>, 1},
+            S1
+        ),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S2)),
+    ?assertEqual(0, maps:get(pending_count, S2)),
+    ?assertEqual(
+        {ok, duplicate, <<"event-retry">>, <<"c2c:10:20">>, 1},
+        element(2, imboy_journal_wal_machine:apply(#{index => 43}, {append, Event}, S2))
+    ).
 
 read_page_emits_correlated_wal_log_effect_test() ->
     S0 = imboy_journal_wal_machine:init(#{name => test}),
@@ -91,7 +113,7 @@ checkpoint_reclaims_only_the_checkpointed_partition_test() ->
         ),
     ?assertEqual([], imboy_journal_wal_machine:live_indexes(S4)),
     ?assertEqual(0, maps:get(pending_count, S4)),
-    ?assertEqual({ok, duplicate, <<"event-a">>},
+    ?assertEqual({ok, duplicate, <<"event-a">>, <<"partition-a">>, 1},
         element(2, imboy_journal_wal_machine:apply(#{index => 14}, {append, EventA}, S4))).
 
 checkpoint_rejects_regression_and_unknown_consumers_test() ->
