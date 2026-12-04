@@ -295,7 +295,23 @@ valid_cluster_config(SystemName, ClusterName, DataDir, Members, SeedNode,
     end.
 
 valid_storage_engine() ->
-    lists:member(application:get_env(imboy_journal, storage_engine, legacy), [legacy, wal]).
+    case application:get_env(imboy_journal, storage_engine, legacy) of
+        legacy ->
+            true;
+        wal ->
+            Consumers = application:get_env(
+                imboy_journal, required_consumers, [<<"pg_projector">>]
+            ),
+            MaxPendingBytes = application:get_env(
+                imboy_journal, max_pending_payload_bytes, 1073741824
+            ),
+            is_list(Consumers) andalso Consumers =/= [] andalso
+            lists:all(fun(C) -> is_binary(C) andalso byte_size(C) > 0 end, Consumers) andalso
+            length(lists:usort(Consumers)) =:= length(Consumers) andalso
+            is_integer(MaxPendingBytes) andalso MaxPendingBytes > 0;
+        _ ->
+            false
+    end.
 
 ensure_ra_system(SystemName, SystemConfig) ->
     case ra_system:fetch(SystemName) of
