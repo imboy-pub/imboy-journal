@@ -124,6 +124,10 @@ read_sequence_range(Seq, Remaining, SequenceIndex, Events, Acc) ->
             lists:reverse(Acc)
     end.
 
+-spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
+query_partitions(State) ->
+    lists:sort(maps:to_list(maps:get(partition_seq, State))).
+
 -spec overview(map()) -> map().
 overview(State) ->
     #{
