@@ -18,6 +18,10 @@
       %% 仅首次创建三成员集群时显式设为 true；正常重启保持 false。
       %% Explicitly enable only for initial three-member bootstrap, not recovery.
       {cluster_allow_bootstrap, false},
+      {storage_engine, legacy},
+      {required_consumers, [<<"pg_projector">>]},
+      {max_pending_payload_bytes, 1073741824},
+      {snapshot_interval, 1000},
 
       %% Journal 数据根目录。
       %% 支持相对路径和绝对路径；相对路径以 BEAM OS 进程启动时的

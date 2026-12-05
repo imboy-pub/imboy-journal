@@ -1,7 +1,7 @@
 -module(imboy_journal_cluster).
 -behaviour(gen_server).
 
--export([start_link/0, server_id/0, status/0, admission_ready/1, sync_identity/2,
+-export([start_link/0, server_id/0, status/0, storage_engine/0, admission_ready/1, sync_identity/2,
          activate_member/2, bootstrap_store_is_new/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -14,6 +14,9 @@ start_link() ->
 -spec server_id() -> {ok, server_id()} | {error, term()}.
 server_id() ->
     gen_server:call(?MODULE, server_id).
+
+storage_engine() ->
+    gen_server:call(?MODULE, storage_engine).
 
 -spec status() -> {ok, map()} | {error, term()}.
 status() ->
@@ -39,7 +42,8 @@ init([]) ->
                 data_dir => DataDir,
                 mode => Mode,
                 members => Members,
-                seed_node => SeedNode
+                seed_node => SeedNode,
+                storage_engine => application:get_env(imboy_journal, storage_engine, legacy)
             }};
         {error, Reason} ->
             {stop, Reason}
@@ -51,9 +55,12 @@ handle_call(server_id, _From, #{server_id := {ClusterName, _} = ServerId} = Stat
         false -> {error, member_not_ready}
     end,
     {reply, Reply, State};
+handle_call(storage_engine, _From, #{storage_engine := Engine} = State) ->
+    {reply, Engine, State};
 handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
                              data_dir := DataDir, mode := Mode,
-                             members := Members, seed_node := SeedNode} = State) ->
+                             members := Members, seed_node := SeedNode,
+                             storage_engine := StorageEngine} = State) ->
     Reply =
         try
             case ra:members(ServerId) of
@@ -66,7 +73,8 @@ handle_call(status, _From, #{server_id := ServerId, system_name := SystemName,
                         data_dir => DataDir,
                         mode => Mode,
                         configured_members => Members,
-                        seed_node => SeedNode
+                        seed_node => SeedNode,
+                        storage_engine => StorageEngine
                     }};
                 Other ->
                     {error, {ra_members, Other}}
@@ -344,6 +352,12 @@ validate_existing_uid(Uid) when is_binary(Uid), byte_size(Uid) > 0 -> ok;
 validate_existing_uid(_) -> {error, existing_store_missing_identity}.
 
 prepare_ra_system(SystemName, ClusterName, RaDataDir) ->
+    case ensure_storage_engine_marker(filename:dirname(RaDataDir), RaDataDir) of
+        ok -> prepare_ra_system_after_engine_check(SystemName, ClusterName, RaDataDir);
+        Error -> Error
+    end.
+
+prepare_ra_system_after_engine_check(SystemName, ClusterName, RaDataDir) ->
     case record_store_state(SystemName, ClusterName, RaDataDir) of
         ok ->
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
@@ -391,24 +405,59 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
             end
     end.
 
+ensure_storage_engine_marker(DataDir, RaDataDir) ->
+    Marker = filename:join(DataDir, ".imboy_journal_storage_engine"),
+    Engine = application:get_env(imboy_journal, storage_engine, legacy),
+    Expected = atom_to_binary(Engine, utf8),
+    case file:read_file(Marker) of
+        {ok, Expected} -> ok;
+        {ok, Actual} -> {error, {storage_engine_mismatch, Actual, Expected}};
+        {error, enoent} ->
+            case {Engine, file:list_dir(RaDataDir)} of
+                {wal, {ok, [_|_]}} -> {error, wal_engine_requires_empty_data_dir};
+                {wal, {error, enoent}} -> write_storage_engine_marker(Marker, Expected);
+                {wal, {ok, []}} -> write_storage_engine_marker(Marker, Expected);
+                {legacy, _} -> write_storage_engine_marker(Marker, Expected);
+                {_, {error, Reason}} -> {error, {ra_data_dir_inspection_failed, Reason}}
+            end;
+        {error, Reason} -> {error, {storage_engine_marker_read_failed, Reason}}
+    end.
+
+write_storage_engine_marker(Marker, Expected) ->
+    case file:write_file(Marker, Expected, [exclusive]) of
+        ok -> ok;
+        {error, eexist} ->
+            case file:read_file(Marker) of
+                {ok, Expected} -> ok;
+                {ok, Actual} -> {error, {storage_engine_mismatch, Actual, Expected}};
+                {error, Reason} -> {error, {storage_engine_marker_read_failed, Reason}}
+            end;
+        {error, Reason} -> {error, {storage_engine_marker_write_failed, Reason}}
+    end.
+
 machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
-    Extra = maps:from_list([
-        {Key, application:get_env(imboy_journal, Key, Default)}
-        || {Key, Default} <- [
-            {max_total_payload_bytes, 268435456},
-            {max_read_bytes, 4194304},
-            {max_dedup_entries, 1000000},
-            {max_partitions, 100000},
-            {required_consumers, []},
-            {max_compact_batch, 1000}
-        ]
-    ]),
-    ok = validate_storage_config(Extra, MaxPayloadBytes),
-    {module, imboy_journal_machine,
-     Extra#{name => ClusterName,
-       max_events => MaxEvents,
-       max_payload_bytes => MaxPayloadBytes,
-       max_read_page_size => MaxReadPageSize}}.
+    Common = #{name => ClusterName, max_events => MaxEvents,
+               max_payload_bytes => MaxPayloadBytes, max_read_page_size => MaxReadPageSize},
+    case application:get_env(imboy_journal, storage_engine, legacy) of
+        legacy ->
+            Extra = maps:from_list([
+                {Key, application:get_env(imboy_journal, Key, Default)}
+                || {Key, Default} <- [
+                    {max_total_payload_bytes, 268435456}, {max_read_bytes, 4194304},
+                    {max_dedup_entries, 1000000}, {max_partitions, 100000},
+                    {required_consumers, []}, {max_compact_batch, 1000}
+                ]
+            ]),
+            ok = validate_storage_config(Extra, MaxPayloadBytes),
+            {module, imboy_journal_machine, maps:merge(Common, Extra)};
+        wal ->
+            Consumers = application:get_env(imboy_journal, required_consumers, [<<"pg_projector">>]),
+            PendingBytes = application:get_env(imboy_journal, max_pending_payload_bytes, 1073741824),
+            SnapshotInterval = application:get_env(imboy_journal, snapshot_interval, 1000),
+            {module, imboy_journal_wal_machine,
+             Common#{required_consumers => Consumers, max_pending_payload_bytes => PendingBytes,
+                     snapshot_interval => SnapshotInterval}}
+    end.
 
 validate_storage_config(Conf, MaxPayloadBytes) ->
     Positive = [max_total_payload_bytes, max_read_bytes, max_dedup_entries,
