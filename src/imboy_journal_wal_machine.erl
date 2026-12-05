@@ -8,6 +8,7 @@
     query_event_metadata/2,
     query_partition_metadata/4,
     query_checkpoint/3,
+    query_partition_owner/2,
     query_live_indexes/1,
     query_partitions/1,
     live_indexes/1,
@@ -523,6 +524,17 @@ live_indexes(State) ->
      || Entries <- maps:values(maps:get(partition_index, State)),
         {_Seq, {_EventId, RaIndex}} <- gb_trees:to_list(Entries)
     ])).
+
+%% Ownership is part of committed Ra state, not a PostgreSQL lookup.
+-spec query_partition_owner(binary(), map()) ->
+    {ok, unowned | {active | retired, pos_integer()}} | {error, term()}.
+query_partition_owner(Partition, State) when is_binary(Partition), byte_size(Partition) > 0 ->
+    case maps:find(Partition, maps:get(partition_owners, State, #{})) of
+        {ok, {_From, Owner}} -> {ok, Owner};
+        error -> {ok, unowned}
+    end;
+query_partition_owner(_, _) ->
+    {error, invalid_partition_key}.
 
 -spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
 query_partitions(State) ->
