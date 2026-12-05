@@ -52,7 +52,7 @@ wal_engine_is_available_through_public_api() ->
         {ok, {_Meta1, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
-        lease_deadline_fails_closed(),
+        lease_append_uses_ra_admission_time(),
         owner_before_restart(),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
@@ -80,7 +80,7 @@ wal_engine_is_available_through_public_api() ->
         restore_env(OldEnv)
     end.
 
-lease_deadline_fails_closed() ->
+lease_append_uses_ra_admission_time() ->
     P = <<"c2c:101:202">>, T = <<"tenant-A">>, D = <<"D1">>, Session = <<"S1">>,
     Scopes = [{user,T,101}, {user,T,202}, {device,T,101,D}, {session,T,101,Session},
               {relation,T,101,202}, {relation,T,202,101}],
@@ -92,16 +92,33 @@ lease_deadline_fails_closed() ->
     Identity = #{tenant => T, actor => 101, subject => 202, device => D, session => Session},
     {ok, {ok, Versions}, _} = imboy_journal:current_lease_versions(c2c_send, Identity, 5000),
     Now = erlang:system_time(millisecond),
-    Proof = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000},
+    Proof = Identity#{aud => c2c_send, versions => Versions,
+                      issued_at_ms => Now, expires_at_ms => Now + 60000},
     Event = (event(<<"leased">>, <<"leased">>))#{partition_key => P, producer_id => <<"101">>,
                                                  event_type => <<"message.c2c.accepted">>},
-    {ok, ok, _} = imboy_journal:check_c2c_lease(Proof, 5000),
-    {error, lease_commit_deadline_unavailable} = imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
-    {ok, Server} = imboy_journal:server_id(),
-    {ok, {error, unsupported_command}, _} =
-        ra:process_command(Server, {append_if_owner_and_lease, 1, Proof, Event}, 5000),
-    {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased">>),
-    {ok, {ok, []}, _} = imboy_journal:read_partition_page(P, 1, 10, 5000).
+    {ok, {ok, committed, <<"leased">>, P, 1}, _} =
+        imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
+    %% Lost response / same idempotency key returns the original committed receipt.
+    {ok, {ok, duplicate, <<"leased">>, P, 1}, _} =
+        imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
+    %% A later revocation is ordered after the committed append. It cannot
+    %% erase that receipt, but it fences any new message using the stale proof.
+    {ok, ok, _} = imboy_journal:set_lease_fence({relation,T,101,202}, 2, revoked, 5000),
+    {ok, {ok, duplicate, <<"leased">>, P, 1}, _} =
+        imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
+    NewEvent = Event#{event_id => <<"leased-after-revoke">>,
+                      idempotency_key => <<"leased-after-revoke">>},
+    {ok, {error, lease_fence_mismatch}, _} =
+        imboy_journal:append_if_owner_and_lease(NewEvent, 1, Proof, 5000),
+    ExpiredProof = Proof#{issued_at_ms => Now - 60000, expires_at_ms => Now - 1},
+    ExpiredEvent = Event#{event_id => <<"leased-expired">>,
+                          idempotency_key => <<"leased-expired">>},
+    {ok, {error, lease_expired}, _} =
+        imboy_journal:append_if_owner_and_lease(ExpiredEvent, 1, ExpiredProof, 5000),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased-after-revoke">>),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased-expired">>),
+    {ok, {ok, [#{event_id := <<"leased">>, partition_seq := 1}]}, _} =
+        imboy_journal:read_partition_page(P, 1, 10, 5000).
 
 owner_before_restart() ->
     P = <<"owned">>,
