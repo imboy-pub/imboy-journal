@@ -21,7 +21,7 @@
 
 %% Ra negotiates the effective version in its log before owner commands can run.
 -spec version() -> pos_integer().
-version() -> 2.
+version() -> 3.
 
 -define(MAX_EPOCH, 16#7fffffffffffffff).
 
@@ -51,7 +51,7 @@ init(Conf) ->
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
-    when is_integer(Old), Old >= 0, Old < V, V =< 2 ->
+    when is_integer(Old), Old >= 0, Old < V, V =< 3 ->
     {State, ok};
 apply(Meta, {append, Event}, State) when is_map(Event) ->
     append_with_owner(Meta, unowned, Event, State);
@@ -65,13 +65,13 @@ apply(#{machine_version := V}, {transition_partition_owner, Partition, From, To}
     transition_owner(Partition, From, To, State);
 apply(#{machine_version := V}, {transition_partition_owner, _, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_transition}};
-apply(#{machine_version := 2} = Meta, {set_lease_fence, Key, Version, Status}, State) ->
+apply(#{machine_version := V} = Meta, {set_lease_fence, Key, Version, Status}, State) when V >= 2 ->
     control_result(Meta, imboy_journal_lease:publish(Key, Version, Status, State));
-apply(#{machine_version := 2} = Meta, {protect_partition, P, Tenant}, State) ->
+apply(#{machine_version := V} = Meta, {protect_partition, P, Tenant}, State) when V >= 2 ->
     control_result(Meta, imboy_journal_lease:protect(P, Tenant, State));
-apply(#{machine_version := 2} = Meta, {current_lease_versions, Aud, Identity}, State) ->
+apply(#{machine_version := V} = Meta, {current_lease_versions, Aud, Identity}, State) when V >= 2 ->
     control_result(Meta, {State, imboy_journal_lease:current_versions(Aud, Identity, State)});
-apply(#{machine_version := 2} = Meta, {check_lease, Aud, Proof}, State) ->
+apply(#{machine_version := V} = Meta, {check_lease, Aud, Proof}, State) when V >= 2 ->
     control_result(Meta, {State, imboy_journal_lease:check(Aud, Proof, Meta, State)});
 apply(_Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
     read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
@@ -103,7 +103,7 @@ append_owned(Meta, Expected, Event, State) ->
             Owners = maps:get(partition_owners, State, #{}),
             case maps:get(Partition, Owners, {undefined, unowned}) of
                 {_From, Expected} ->
-                    append_event(maps:get(index, Meta), Event, State);
+                    append_event(Meta, Event, State);
                 _ ->
                     {State, {error, partition_owner_mismatch}}
             end;
@@ -162,36 +162,55 @@ read_event(_Meta, EventId, ReplyTo, Ref, State)
 read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
-append_event(RaftIndex, Event, State) ->
+append_event(Meta, Event, State) ->
     EventId = maps:get(event_id, Event),
-    IdemKey = maps:get(idempotency_key, Event),
-    EventHash = crypto:hash(sha256, term_to_binary(Event)),
-    case maps:find(IdemKey, maps:get(idempotency, State)) of
-        {ok, {ExistingId, ExistingHash, ExistingPartition, ExistingSeq}}
-            when ExistingHash =:= EventHash ->
-            {State, {ok, duplicate, ExistingId, ExistingPartition, ExistingSeq}};
-        %% Backward compatibility for snapshots written before sequence tombstones.
-        {ok, {ExistingId, ExistingHash}} when ExistingHash =:= EventHash ->
-            case maps:find(ExistingId, maps:get(events, State)) of
-                {ok, Metadata} ->
-                    {State, {ok, duplicate, ExistingId,
-                             maps:get(partition_key, Metadata),
-                             maps:get(partition_seq, Metadata)}};
-                error ->
-                    {State, {error, duplicate_sequence_unavailable}}
-            end;
-        {ok, _} ->
-            {State, {error, idempotency_conflict}};
+    Key = maps:get(idempotency_key, Event),
+    Version = maps:get(machine_version, Meta, 0),
+    case maps:find(Key, maps:get(idempotency, State)) of
+        {ok, Tombstone} ->
+            {State, check_tombstone(Version, Event, Tombstone, State)};
         error ->
             case maps:is_key(EventId, maps:get(event_ids, State)) of
-                true ->
-                    {State, {error, event_id_conflict}};
-                false ->
-                    append_new_event(RaftIndex, Event, EventHash, State)
+                true -> {State, {error, event_id_conflict}};
+                false -> append_new_event(Meta, Event, Version, State)
             end
     end.
 
-append_new_event(RaftIndex, Event, EventHash, State) ->
+check_tombstone(V, #{event_id := Id, partition_key := P} = Event, {Id, Hash, P, Seq}, _State) ->
+    compare_fingerprint(V, Event, Hash, {ok, duplicate, Id, P, Seq});
+check_tombstone(V, #{event_id := Id} = Event, {Id, Hash}, State) ->
+    %% Snapshots from before sequence tombstones can still have live metadata.
+    Match = case maps:find(Id, maps:get(events, State)) of
+        {ok, #{partition_key := P, partition_seq := Seq}} -> {ok, duplicate, Id, P, Seq};
+        error -> {error, duplicate_sequence_unavailable}
+    end,
+    compare_fingerprint(V, Event, Hash, Match);
+check_tombstone(_V, _Event, _DifferentIdentity, _State) ->
+    {error, idempotency_conflict}.
+
+compare_fingerprint(_V, Event, {canonical_etf_v1, Hash}, Match) ->
+    case canonical_hash(Event) =:= Hash of
+        true -> Match;
+        false -> {error, idempotency_conflict}
+    end;
+compare_fingerprint(V, Event, LegacyHash, Match) ->
+    case crypto:hash(sha256, term_to_binary(Event)) =:= LegacyHash of
+        true -> Match;
+        false when V >= 3 -> {error, legacy_idempotency_unverified};
+        false -> {error, idempotency_conflict}
+    end.
+
+canonical_hash(Event) ->
+    crypto:hash(sha256, term_to_binary(Event, [deterministic, {minor_version, 2}])).
+
+new_fingerprint(V, Event) when V >= 3 ->
+    Hash = canonical_hash(Event),
+    {Hash, {canonical_etf_v1, Hash}};
+new_fingerprint(_V, Event) ->
+    Hash = crypto:hash(sha256, term_to_binary(Event)),
+    {Hash, Hash}.
+
+append_new_event(#{index := RaftIndex}, Event, Version, State) ->
     PendingCount = maps:get(pending_count, State),
     PendingBytes = maps:get(pending_payload_bytes, State),
     MaxEvents = maps:get(max_events, State),
@@ -209,6 +228,7 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             Seq = maps:get(Partition, Seqs, 0) + 1,
             EventId = maps:get(event_id, Event),
             IdemKey = maps:get(idempotency_key, Event),
+            {EventHash, Fingerprint} = new_fingerprint(Version, Event),
             Metadata = (maps:without([payload], Event))#{
                 partition_seq => Seq,
                 raft_index => RaftIndex,
@@ -218,7 +238,7 @@ append_new_event(RaftIndex, Event, EventHash, State) ->
             Events = maps:put(EventId, Metadata, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
             Idempotency = maps:put(
-                IdemKey, {EventId, EventHash, Partition, Seq}, maps:get(idempotency, State)
+                IdemKey, {EventId, Fingerprint, Partition, Seq}, maps:get(idempotency, State)
             ),
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
