@@ -46,6 +46,14 @@ wal_payload_snapshot_restart_and_partition_retention() ->
         {ok, {ok, ReadEvents}, _} =
             imboy_journal:read_partition_page(<<"conversation">>, 1, 10, 5000),
         ?assertEqual(Events, [maps:without([partition_seq], E) || E <- ReadEvents]),
+        OtherPartition = <<"second-conversation">>,
+        Other = (event(4))#{partition_key => OtherPartition},
+        {ok, {ok, committed, <<"e4">>, OtherPartition, 1}, _} = imboy_journal:append(Other),
+        lists:foreach(fun(Consumer) ->
+            {ok, {ok, checkpointed, 1}, _} = imboy_journal:checkpoint(Consumer, OtherPartition, 1)
+        end, [<<"pg">>, <<"offline">>]),
+        assert_reclaimed_partition(Other),
+        assert_payloads(Events),
         {ok, Wal} = ra_system:lookup_name(System, wal),
         ok = ra_log_wal:force_roll_over(Wal),
         BeforeSnapshot = maps:get(snapshot_index, ra:key_metrics(ServerId)),
@@ -58,6 +66,8 @@ wal_payload_snapshot_restart_and_partition_retention() ->
 
         {ok, Sup2} = imboy_journal_sup:start_link(),
         unlink(Sup2),
+        assert_reclaimed_partition(Other),
+        ?assertEqual({ok, 0}, checkpoint_position(<<"pg">>, <<"conversation">>)),
         assert_payloads(Events),
         {ok, {ok, checkpointed, 3}, _} =
             imboy_journal:checkpoint(<<"pg">>, <<"conversation">>, 3),
@@ -90,6 +100,13 @@ wal_payload_snapshot_restart_and_partition_retention() ->
         end, OldEnv),
         _ = file:del_dir_r(DataDir)
     end.
+
+assert_reclaimed_partition(#{partition_key := Partition, event_id := Id} = Event) ->
+    ?assertEqual({ok, 1}, checkpoint_position(<<"pg">>, Partition)),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(Id),
+    {ok, {error, {sequence_reclaimed, 1}}, _} =
+        imboy_journal:read_partition_page(Partition, 1, 10, 5000),
+    {ok, {ok, duplicate, Id, Partition, 1}, _} = imboy_journal:append(Event).
 
 assert_payloads(Events) ->
     lists:foreach(fun(#{event_id := Id} = Event) ->

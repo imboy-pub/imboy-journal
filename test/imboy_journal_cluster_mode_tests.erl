@@ -35,24 +35,45 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
             imboy_journal:append(Event1, 15000),
         {ok, RaMembers, Leader} = imboy_journal:health(),
         ?assertEqual(3, length(RaMembers)),
-        {LeaderPeer, LeaderNode} =
-            case Leader of
-                {ClusterName, Node1} -> {Peer1, Node1};
-                {ClusterName, Node2} -> {Peer2, Node2};
-                {ClusterName, _LocalNode} ->
-                    ok = ra:transfer_leadership(ServerId, {ClusterName, Node1}, 15000),
-                    ok = wait_for_leader(ServerId, {ClusterName, Node1}, 15000),
-                    {Peer1, Node1}
-            end,
+        {LeaderPeer, LeaderNode, PeerName, PeerDir} = case Leader of
+            {ClusterName, Node1} -> {Peer2, Node2, Peer2Name, filename:join(BaseDir, "peer-b")};
+            _ -> {Peer1, Node1, Peer1Name, filename:join(BaseDir, "peer-a")}
+        end,
+        ok = ra:transfer_leadership(ServerId, {ClusterName, LeaderNode}, 15000),
+        ok = wait_for_leader(ServerId, {ClusterName, LeaderNode}, 15000),
         {ok, _, {ClusterName, LeaderNode}} = imboy_journal:health(),
         verify_remote_leader_disk_guard(ServerId, LeaderNode),
-        ok = peer:stop(LeaderPeer),
+        assert_history_and_retry([Event1]),
+        BeforeCrash = event(<<"before-crash">>, <<"before-crash-key">>),
+        {ok, {ok, committed, <<"before-crash">>, <<"conversation-1">>, 2}, _} =
+            imboy_journal:append(BeforeCrash, 15000),
+        unlink(LeaderPeer),
+        Monitor = monitor(process, LeaderPeer),
+        ok = erpc:cast(LeaderNode, erlang, halt, [137, [{flush, false}]]),
+        receive {'DOWN', Monitor, process, LeaderPeer, _} -> ok
+        after 10000 -> error(leader_vm_did_not_exit)
+        end,
         {ok, _MembersAfterElection, NewLeader} =
             wait_for_new_leader(ServerId, {ClusterName, LeaderNode}, 15000),
         ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
+        assert_history_and_retry([Event1, BeforeCrash]),
         Event2 = event(<<"app-cluster-event-2">>, <<"app-cluster-key-2">>),
-        {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
+        {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 3}, _Leader2} =
             imboy_journal:append(Event2, 15000),
+        {ok, {Position, Partitions}, _} = imboy_journal:list_partitions(),
+        {ok, Rejoined, LeaderNode} = start_peer(PeerName),
+        try
+            ok = start_remote_journal(LeaderNode, SystemName, ClusterName, Members, node(), PeerDir),
+            {ok, {_, Partitions}, _} = ra:local_query({ClusterName, LeaderNode},
+                {imboy_journal_wal_machine, query_partitions, []},
+                #{condition => {applied, Position}, timeout => 15000}),
+            ?assertEqual([{<<"conversation-1">>, 3}], Partitions),
+            {ok, {ok, Stored}, _} = rpc:call(LeaderNode, imboy_journal, get_event,
+                                              [maps:get(event_id, Event2), 10000], 15000),
+            ?assertEqual(Event2#{partition_seq => 3}, Stored)
+        after
+            peer:stop(Rejoined)
+        end,
         RemainingPeer = case LeaderNode of Node1 -> Peer2; Node2 -> Peer1 end,
         ok = peer:stop(RemainingPeer),
         timer:sleep(1000),
@@ -67,6 +88,14 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir)
     end.
+
+assert_history_and_retry([First | _] = Events) ->
+    Expected = [E#{partition_seq => Seq} || {E, Seq} <- lists:zip(Events, lists:seq(1, length(Events)))],
+    {ok, {ok, Expected}, _} = imboy_journal:read_partition_page(<<"conversation-1">>, 1, 10, 15000),
+    Id = maps:get(event_id, First),
+    {ok, {ok, Stored}, _} = imboy_journal:get_event(Id),
+    ?assertEqual(hd(Expected), Stored),
+    {ok, {ok, duplicate, Id, <<"conversation-1">>, 1}, _} = imboy_journal:append(First, 15000).
 
 verify_remote_leader_disk_guard(ServerId, LeaderNode) ->
     %% The controller retains the disabled default; the remote member decides.
