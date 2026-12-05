@@ -10,7 +10,7 @@
     partition_owner/2,
     activate_partition_cutover/7,
     partition_cutover/2,
-    current_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
+    current_lease_versions/3, ensure_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     get_event/1,
     get_event/2,
     get_event/3,
