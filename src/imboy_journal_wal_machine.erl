@@ -21,8 +21,9 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
+-define(MACHINE_VERSION, 4).
 -spec version() -> pos_integer().
-version() -> 3.
+version() -> ?MACHINE_VERSION.
 
 -define(MAX_EPOCH, 16#7fffffffffffffff).
 
@@ -52,21 +53,13 @@ init(Conf) ->
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
-    when is_integer(Old), Old >= 0, Old < V, V =< 3 ->
+    when is_integer(Old), Old >= 0, Old < V, V =< ?MACHINE_VERSION ->
     {State, ok};
 apply(Meta, {append, Event}, State) when is_map(Event) ->
     append_with_owner(Meta, unowned, Event, State);
 apply(#{machine_version := V} = Meta, {append_if_owner, Epoch, Event}, State)
     when V >= 1, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
     append_with_owner(Meta, {active, Epoch}, Event, State);
-apply(#{machine_version := V} = Meta,
-      {append_if_owner_and_lease, Epoch, Proof, Event}, State)
-    when V >= 2, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
-         is_map(Proof), is_map(Event) ->
-    append_if_owner_and_lease(Meta, Epoch, Proof, Event, State);
-apply(#{machine_version := V}, {append_if_owner_and_lease, _, _, _}, State)
-    when V >= 2 ->
-    {State, {error, invalid_owner_lease_append}};
 apply(#{machine_version := V}, {append_if_owner, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_append}};
 apply(#{machine_version := V}, {transition_partition_owner, Partition, From, To}, State)
@@ -74,6 +67,8 @@ apply(#{machine_version := V}, {transition_partition_owner, Partition, From, To}
     transition_owner(Partition, From, To, State);
 apply(#{machine_version := V}, {transition_partition_owner, _, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_transition}};
+apply(#{machine_version := V} = Meta, {partition_owner, Partition}, State) when V >= 4 ->
+    control_result(Meta, {State, query_partition_owner(Partition, State)});
 apply(#{machine_version := V} = Meta, {set_lease_fence, Key, Version, Status}, State) when V >= 2 ->
     control_result(Meta, imboy_journal_lease:publish(Key, Version, Status, State));
 apply(#{machine_version := V} = Meta, {protect_partition, P, Tenant}, State) when V >= 2 ->
@@ -97,43 +92,6 @@ control_result(#{index := Index}, {State, Reply}) ->
     case Index rem maps:get(snapshot_interval, State, 1000) of
         0 -> {State, Reply, [{release_cursor, Index, State}]};
         _ -> {State, Reply}
-    end.
-
-append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
-    Partition = maps:get(partition_key, Event, undefined),
-    Owners = maps:get(partition_owners, State, #{}),
-    Bindings = maps:get(lease_partitions, State, #{}),
-    Tenant = maps:get(tenant, Proof, undefined),
-    Actor = maps:get(actor, Proof, undefined),
-    Subject = maps:get(subject, Proof, undefined),
-    ExpectedPartition = case is_integer(Actor) andalso is_integer(Subject) of
-        true -> iolist_to_binary([
-            <<"c2c:">>, integer_to_binary(min(Actor, Subject)), <<":">>,
-            integer_to_binary(max(Actor, Subject))
-        ]);
-        false -> undefined
-    end,
-    IdentityMatches = imboy_journal_lease:valid_proof(c2c_send, Proof)
-        andalso is_integer(Actor) andalso Actor > 0
-        andalso is_integer(Subject) andalso Subject > 0
-        andalso maps:get(producer_id, Event, undefined) =:= integer_to_binary(Actor)
-        andalso Partition =:= ExpectedPartition,
-    case IdentityMatches of
-        false -> {State, {error, lease_event_identity_mismatch}};
-        true ->
-            case maps:get(Partition, Owners, {undefined, unowned}) of
-                {_From, {active, Epoch}} ->
-                    case maps:get(Partition, Bindings, undefined) of
-                        Tenant when is_binary(Tenant), byte_size(Tenant) > 0 ->
-                            case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
-                                ok -> append_event(Meta, Event, State);
-                                {error, _} = Error -> {State, Error}
-                            end;
-                        _ -> {State, {error, lease_partition_binding_mismatch}}
-                    end;
-                _ ->
-                    {State, {error, partition_owner_mismatch}}
-            end
     end.
 
 append_with_owner(Meta, Expected, Event, State) ->
@@ -394,6 +352,12 @@ decode_append_commands(
     Acc
 ) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_if_owner_and_lease, Epoch, Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Proof) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(_Commands, _Positions, _Acc) ->
     {error, wal_log_entry_identity_mismatch}.
 
@@ -528,7 +492,8 @@ live_indexes(State) ->
 %% Ownership is part of committed Ra state, not a PostgreSQL lookup.
 -spec query_partition_owner(binary(), map()) ->
     {ok, unowned | {active | retired, pos_integer()}} | {error, term()}.
-query_partition_owner(Partition, State) when is_binary(Partition), byte_size(Partition) > 0 ->
+query_partition_owner(Partition, State)
+    when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
     case maps:find(Partition, maps:get(partition_owners, State, #{})) of
         {ok, {_From, Owner}} -> {ok, Owner};
         error -> {ok, unowned}

@@ -150,6 +150,16 @@ The base identity has tenant, actor, device and session. Session proofs cover ac
 
 The Backend verifies signatures, the actual connection identity, authoritative permissions, bounded clock error and freshness before acting. Ra checks the time recorded on command admission. Quorum commit or delivery of the reply may occur after expiry. A real minority test admitted an experimental write inside its lease and committed it after expiry when the majority returned. These released checks alone cannot authorize a public send or prove a timely message commit. The trusted control plane must order every relevant account, device, session and relation change. Checking an old lease or presenting client-supplied versions never registers a missing scope. At most 1,000,000 scope records and 100,000 protected partitions are retained. Capacity blocks new keys while existing records remain revocable. Checkpoints and payload reclamation preserve these watermarks. During an all-member rolling upgrade, the new operations submitted via an upgraded API return unsupported_command until effective machine version 2.
 
+### WAL 分区路由与租约截止时间 / WAL partition routing and lease deadlines
+
+`partition_owner(Partition, Timeout)` 通过 Ra 多数派命令读取该时点的分区所有权，接受 1 至 256 字节的分区键。成功返回 `{ok, {ok, Owner}, LeaderId}`，其中 `Owner` 为 `unowned`、`{active, Epoch}` 或 `{retired, Epoch}`。调用方收到超时、故障或 `unsupported_command` 时应中止路由。机器有效版本达到 4 后可使用此查询。一次成功读取后仍可能发生所有权变更，实际写入必须另行核对 epoch；旧 PG 写入也需要事务内的所有权保护。
+
+`append_if_owner_and_lease/4` 对格式正确的 WAL 请求返回 `{error, lease_commit_deadline_unavailable}`，在本地拒绝提交。状态机也拒绝直接提交的实验性写命令。已在旧版 #8 草稿环境中获得 ACK 的事件需使用该环境的原始构建和原数据副本核对；仅当已有快照索引引用保留的 WAL 条目时，新版解码器才能读取这类正文。从更早快照重放旧草稿写命令不能重建其业务序号。上述滚动升级从兼容分支 `integration/backend-compat-mvp03` 开始。
+
+`partition_owner(Partition, Timeout)` reads ownership at one point in the quorum log for partition keys of 1–256 bytes. Success returns `{ok, {ok, Owner}, LeaderId}`, where `Owner` is `unowned`, `{active, Epoch}`, or `{retired, Epoch}`. Stop routing on a timeout, failure, or `unsupported_command`. The query becomes available at effective machine version 4. Ownership can change after the read. Fence the actual write by epoch and fence the legacy PostgreSQL writer inside its transaction.
+
+`append_if_owner_and_lease/4` returns `{error, lease_commit_deadline_unavailable}` locally for a well-formed WAL request. The machine also rejects the experimental wire command. If an earlier #8 draft acknowledged writes on a test cluster, reconcile them using the original build and a copy of its data. The decoder can read retained draft entries referenced by an existing snapshot index. Replaying draft commands from an earlier snapshot cannot reconstruct their business sequences. The rolling upgrade described here starts from `integration/backend-compat-mvp03`.
+
 ### 默认超时 API / Default-timeout API
 
 - `append(Event)`：使用 `default_timeout`。

@@ -52,6 +52,7 @@ wal_engine_is_available_through_public_api() ->
         {ok, {_Meta1, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
+        lease_deadline_fails_closed(),
         owner_before_restart(),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
@@ -79,12 +80,39 @@ wal_engine_is_available_through_public_api() ->
         restore_env(OldEnv)
     end.
 
+lease_deadline_fails_closed() ->
+    P = <<"c2c:101:202">>, T = <<"tenant-A">>, D = <<"D1">>, Session = <<"S1">>,
+    Scopes = [{user,T,101}, {user,T,202}, {device,T,101,D}, {session,T,101,Session},
+              {relation,T,101,202}, {relation,T,202,101}],
+    lists:foreach(fun(Key) ->
+        {ok, ok, _} = imboy_journal:set_lease_fence(Key, 1, active, 5000)
+    end, Scopes),
+    {ok, {ok, {active, 1}}, _} = imboy_journal:transition_partition_owner(P, unowned, {active, 1}, 5000),
+    {ok, ok, _} = imboy_journal:protect_partition(P, T, 5000),
+    Identity = #{tenant => T, actor => 101, subject => 202, device => D, session => Session},
+    {ok, {ok, Versions}, _} = imboy_journal:current_lease_versions(c2c_send, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Proof = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000},
+    Event = (event(<<"leased">>, <<"leased">>))#{partition_key => P, producer_id => <<"101">>,
+                                                 event_type => <<"message.c2c.accepted">>},
+    {ok, ok, _} = imboy_journal:check_c2c_lease(Proof, 5000),
+    {error, lease_commit_deadline_unavailable} = imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
+    {ok, Server} = imboy_journal:server_id(),
+    {ok, {error, unsupported_command}, _} =
+        ra:process_command(Server, {append_if_owner_and_lease, 1, Proof, Event}, 5000),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased">>),
+    {ok, {ok, []}, _} = imboy_journal:read_partition_page(P, 1, 10, 5000).
+
 owner_before_restart() ->
     P = <<"owned">>,
     A = (event(<<"owned-a">>, <<"owned-a">>))#{partition_key => P},
     B = (event(<<"owned-b">>, <<"owned-b">>))#{partition_key => P},
+    {ok, {ok, unowned}, _} = imboy_journal:partition_owner(P, 5000),
+    ?assertEqual({error, invalid_partition_key},
+                 imboy_journal:partition_owner(binary:copy(<<"x">>, 257), 5000)),
     {ok, {ok, committed, _, P, 1}, _} = imboy_journal:append(A),
     {ok, {ok, {active, 7}}, _} = imboy_journal:transition_partition_owner(P, unowned, {active, 7}, 5000),
+    {ok, {ok, {active, 7}}, _} = imboy_journal:partition_owner(P, 5000),
     {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append(B),
     {ok, {ok, committed, _, P, 2}, _} = imboy_journal:append_if_owner(B, 7, 5000),
     ExpectedB = B#{partition_seq => 2},
@@ -100,6 +128,7 @@ owner_after_restart() ->
     B = (event(<<"owned-b">>, <<"owned-b">>))#{partition_key => P},
     C = (event(<<"owned-c">>, <<"owned-c">>))#{partition_key => P},
     {ok, {ok, {retired, 7}}, _} = imboy_journal:transition_partition_owner(P, {active, 7}, {retired, 7}, 5000),
+    {ok, {ok, {retired, 7}}, _} = imboy_journal:partition_owner(P, 5000),
     {ok, {error, partition_owner_mismatch}, _} = imboy_journal:transition_partition_owner(P, unowned, {active, 7}, 5000),
     {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append(C),
     {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append_if_owner(B, 7, 5000),
