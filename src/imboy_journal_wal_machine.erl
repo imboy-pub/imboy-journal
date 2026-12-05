@@ -21,7 +21,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 4).
+-define(MACHINE_VERSION, 5).
 -spec version() -> pos_integer().
 version() -> ?MACHINE_VERSION.
 
@@ -69,6 +69,14 @@ apply(#{machine_version := V}, {transition_partition_owner, _, _, _}, State) whe
     {State, {error, invalid_owner_transition}};
 apply(#{machine_version := V} = Meta, {partition_owner, Partition}, State) when V >= 4 ->
     control_result(Meta, {State, query_partition_owner(Partition, State)});
+apply(#{machine_version := V} = Meta,
+      {append_if_owner_and_lease, Epoch, Proof, Event}, State)
+    when V >= 5, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_map(Proof), is_map(Event) ->
+    append_if_owner_and_lease(Meta, Epoch, Proof, Event, State);
+apply(#{machine_version := V}, {append_if_owner_and_lease, _, _, _}, State)
+    when V >= 5 ->
+    {State, {error, invalid_owner_lease_append}};
 apply(#{machine_version := V} = Meta, {set_lease_fence, Key, Version, Status}, State) when V >= 2 ->
     control_result(Meta, imboy_journal_lease:publish(Key, Version, Status, State));
 apply(#{machine_version := V} = Meta, {protect_partition, P, Tenant}, State) when V >= 2 ->
@@ -92,6 +100,45 @@ control_result(#{index := Index}, {State, Reply}) ->
     case Index rem maps:get(snapshot_interval, State, 1000) of
         0 -> {State, Reply, [{release_cursor, Index, State}]};
         _ -> {State, Reply}
+    end.
+
+append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
+    Partition = maps:get(partition_key, Event, undefined),
+    Tenant = maps:get(tenant, Proof, undefined),
+    Actor = maps:get(actor, Proof, undefined),
+    Subject = maps:get(subject, Proof, undefined),
+    ExpectedPartition = case is_integer(Actor) andalso Actor > 0 andalso
+                             is_integer(Subject) andalso Subject > 0 andalso Actor =/= Subject of
+        true -> iolist_to_binary([
+            <<"c2c:">>, integer_to_binary(min(Actor, Subject)), <<":">>,
+            integer_to_binary(max(Actor, Subject))
+        ]);
+        false -> undefined
+    end,
+    IdentityMatches =
+        maps:get(event_type, Event, undefined) =:= <<"message.c2c.accepted">> andalso
+        maps:get(producer_id, Event, undefined) =:= integer_to_binary(Actor) andalso
+        Partition =:= ExpectedPartition,
+    Owners = maps:get(partition_owners, State, #{}),
+    Bindings = maps:get(lease_partitions, State, #{}),
+    case {IdentityMatches, maps:get(Partition, Owners, {undefined, unowned}),
+          maps:get(Partition, Bindings, undefined)} of
+        {false, _, _} ->
+            {State, {error, lease_event_identity_mismatch}};
+        {true, {_From, {active, Epoch}}, Tenant} when is_binary(Tenant), byte_size(Tenant) > 0 ->
+            case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
+                ok ->
+                    case validate_event(Event, State) of
+                        ok -> append_event(Meta, Event, State);
+                        {error, _} = Error -> {State, Error}
+                    end;
+                {error, _} = Error ->
+                    {State, Error}
+            end;
+        {true, {_From, {active, _OtherEpoch}}, _} ->
+            {State, {error, partition_owner_mismatch}};
+        {true, _, _} ->
+            {State, {error, lease_partition_binding_mismatch}}
     end.
 
 append_with_owner(Meta, Expected, Event, State) ->
