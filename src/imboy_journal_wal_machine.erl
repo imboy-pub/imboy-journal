@@ -126,14 +126,24 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
         {false, _, _} ->
             {State, {error, lease_event_identity_mismatch}};
         {true, {_From, {active, Epoch}}, Tenant} when is_binary(Tenant), byte_size(Tenant) > 0 ->
-            case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
-                ok ->
-                    case validate_event(Event, State) of
-                        ok -> append_event(Meta, Event, State);
-                        {error, _} = Error -> {State, Error}
-                    end;
+            case validate_event(Event, State) of
                 {error, _} = Error ->
-                    {State, Error}
+                    {State, Error};
+                ok ->
+                    %% A retry of an already committed identical event only
+                    %% recovers its original receipt; it does not perform a new
+                    %% authorized send. Keep the owner/identity checks above,
+                    %% then let the idempotency fingerprint decide exact match.
+                    IdemKey = maps:get(idempotency_key, Event),
+                    case maps:is_key(IdemKey, maps:get(idempotency, State)) of
+                        true ->
+                            append_event(Meta, Event, State);
+                        false ->
+                            case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
+                                ok -> append_event(Meta, Event, State);
+                                {error, _} = LeaseError -> {State, LeaseError}
+                            end
+                    end
             end;
         {true, {_From, {active, _OtherEpoch}}, _} ->
             {State, {error, partition_owner_mismatch}};
