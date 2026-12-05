@@ -160,7 +160,12 @@ partition_owner_read_requires_negotiated_version_four_test() ->
         Meta = #{index => 30, machine_version => Version},
         {S1, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, Command, S1)
     end, [0, 1, 2, 3]),
-    ?assertEqual(4, imboy_journal_wal_machine:version()),
+    ?assertEqual(5, imboy_journal_wal_machine:version()),
+    lists:foreach(fun(Version) ->
+        Meta = #{index => 31, machine_version => Version, system_time => 1999},
+        {S1, {error, unsupported_command}} =
+            imboy_journal_wal_machine:apply(Meta, {append_if_owner_and_lease, 99, proof(), ?E}, S1)
+    end, [0, 1, 2, 3, 4]),
     V4 = #{index => 31, machine_version => 4},
     {S1, ok} = imboy_journal_wal_machine:apply(V4, {machine_version, 3, 4}, S1),
     {S0, {ok, unowned}} = imboy_journal_wal_machine:apply(V4, Command, S0),
