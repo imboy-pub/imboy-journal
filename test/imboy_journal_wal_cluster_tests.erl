@@ -102,6 +102,61 @@ three_member_wal_checkpoint_and_follower_restart() ->
         restore_env(OldEnv)
     end.
 
+seed_recovers_original_wal_with_two_live_peers_test_() ->
+    {timeout, 90, fun seed_recovers_original_wal_with_two_live_peers/0}.
+
+seed_recovers_original_wal_with_two_live_peers() ->
+    ok = ensure_distribution(),
+    Suffix = os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive])),
+    System = list_to_atom("seed_recovery_system_" ++ Suffix),
+    Cluster = list_to_atom("seed_recovery_cluster_" ++ Suffix),
+    Dir = filename:join("/tmp", "journal-seed-recovery-" ++ Suffix),
+    Name = list_to_atom("journal_seed_" ++ Suffix),
+    {ok, OriginalPeer, Seed} = start_peer(Name),
+    unlink(OriginalPeer),
+    {ok, PeerB, B} = start_peer(list_to_atom("journal_b_" ++ Suffix)),
+    {ok, PeerC, C} = start_peer(list_to_atom("journal_c_" ++ Suffix)),
+    Members = [Seed,B,C],
+    SeedDir = filename:join(Dir,"seed"),
+    try
+        ok = start_remote_journal(B, System, Cluster, Members, Seed, filename:join(Dir,"b")),
+        ok = start_remote_journal(C, System, Cluster, Members, Seed, filename:join(Dir,"c")),
+        ok = start_remote_journal(Seed, System, Cluster, Members, Seed, SeedDir),
+        Uid = rpc:call(Seed, ra_directory, uid_of, [System, {Cluster,Seed}]),
+        ?assert(is_binary(Uid)),
+        Event = event(<<"before-seed-halt">>, <<"seed-retry-id">>, <<"opaque">>),
+        {ok, {ok, committed, _, _, 1}, _} = rpc:call(Seed, imboy_journal, append, [Event,5000]),
+        Ref = erlang:monitor(process, OriginalPeer),
+        ok = erpc:cast(Seed, erlang, halt, [137, [{flush,false}]]),
+        receive {'DOWN',Ref,process,OriginalPeer,_} -> ok after 10000 -> error(seed_not_down) end,
+        {ok, Restarted, Seed} = start_peer(Name),
+        try
+            %% A missing Ra UID must be detected before opening its WAL.
+            Names = filename:join([SeedDir,"ra","names.dets"]),
+            ok = file:rename(Names, Names ++ ".hold"),
+            ok = rpc:call(Seed, application, load, [imboy_journal]),
+            ok = set_journal_env(Seed, System, Cluster, Members, Seed, SeedDir),
+            ?assertMatch({error, {imboy_journal, {{shutdown, {failed_to_start_child,
+                imboy_journal_cluster, {existing_member_identity_unavailable,_}}},_}}},
+                rpc:call(Seed, application, ensure_all_started, [imboy_journal])),
+            ?assertEqual(undefined, rpc:call(Seed, ra_system, fetch, [System])),
+            ok = file:rename(Names ++ ".hold", Names),
+            ok = start_remote_journal(Seed, System, Cluster, Members, Seed, SeedDir),
+            ?assertEqual(Uid, rpc:call(Seed, ra_directory, uid_of, [System,{Cluster,Seed}])),
+            Expected = Event#{partition_seq => 1},
+            {ok, {ok, [Expected]}, _} = rpc:call(Seed, imboy_journal, read_partition_page,
+                                                 [<<"conversation-1">>,1,10,10000], 15000),
+            {ok, {ok, duplicate,_,_,1}, _} = rpc:call(Seed, imboy_journal, append, [Event,5000])
+        after
+            try peer:stop(Restarted) catch exit:_ -> ok end
+        end
+    after
+        try peer:stop(OriginalPeer) catch exit:_ -> ok end,
+        try peer:stop(PeerB) catch exit:_ -> ok end,
+        try peer:stop(PeerC) catch exit:_ -> ok end,
+        file:del_dir_r(Dir)
+    end.
+
 assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
     Path = filename:join([filename:absname(DataDir), "identity",
                            atom_to_list(ClusterName) ++ ".term"]),
