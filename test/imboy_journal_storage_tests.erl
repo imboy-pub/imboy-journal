@@ -11,8 +11,9 @@ payload_log_snapshot_restart_and_retention_test_() ->
 
 payload_log_snapshot_restart_and_retention() ->
     {ok, _} = application:ensure_all_started(ra),
-    System = imboy_journal_storage_test,
-    Cluster = imboy_journal_storage_test_cluster,
+    Suffix = integer_to_list(erlang:unique_integer([positive])),
+    System = list_to_atom("imboy_journal_storage_test_" ++ Suffix),
+    Cluster = list_to_atom("imboy_journal_storage_test_cluster_" ++ Suffix),
     ServerId = {Cluster, node()},
     DataDir = filename:join("/tmp", "imboy-journal-storage-" ++ integer_to_list(erlang:unique_integer([positive]))),
     RaConfig = #{name => System, names => ra_system:derive_names(System),
