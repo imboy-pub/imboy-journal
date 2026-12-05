@@ -15,6 +15,10 @@ run_v6(Index, AdmissionTime, C, S) ->
     imboy_journal_wal_machine:apply(
         #{machine_version=>6,index=>Index,system_time=>AdmissionTime}, C, S
     ).
+run_v7(Index, AdmissionTime, C, S) ->
+    imboy_journal_wal_machine:apply(
+        #{machine_version=>7,index=>Index,system_time=>AdmissionTime}, C, S
+    ).
 initial() -> imboy_journal_wal_machine:init(#{name=>lease}).
 identity() -> #{tenant=>?T, actor=>101, device=><<"D1">>, session=><<"S1">>, subject=>202}.
 versions() -> #{actor=>1,subject=>2,device=>3,session=>4,forward=>5,reverse=>6}.
@@ -155,6 +159,23 @@ retained_draft_entry_can_be_read_after_lease_revocation_test() ->
                                      {error, wal_log_entry_identity_mismatch}}}],
                  ReadPage([Other])).
 
+
+
+trusted_db_snapshot_can_seed_only_missing_lease_fences_test() ->
+    S0 = initial(),
+    SessionIdentity = maps:remove(subject, identity()),
+    {S1, {ok, SessionVersions}} =
+        run_v7(50, 1000, {ensure_lease_versions, session, SessionIdentity}, S0),
+    ?assertEqual(#{actor => 1, device => 1, session => 1}, SessionVersions),
+    {S1, {ok, SessionVersions}} =
+        run_v7(51, 1001, {ensure_lease_versions, session, SessionIdentity}, S1),
+    Relation = {relation, ?T, 101, 202},
+    {S2, ok} = run({set_lease_fence, Relation, 2, revoked}, S1),
+    {S2, {error, lease_fence_mismatch}} =
+        run_v7(52, 1002, {ensure_lease_versions, c2c_send, identity()}, S2),
+    %% A missing reverse fence must not be seeded if another scope is revoked.
+    ?assertEqual({ok, #{actor => 1, device => 1, session => 1}},
+                 imboy_journal_lease:current_versions(session, SessionIdentity, S1)).
 
 partition_cutover_mapping_is_replicated_with_owner_test() ->
     S0 = initial(),
