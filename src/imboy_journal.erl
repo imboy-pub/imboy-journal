@@ -52,7 +52,11 @@ append(Event, Timeout) ->
 append(ServerId, Event, Timeout) ->
     case validate(Event) of
         ok ->
-            append_command(ServerId, {append_v2, Event}, Event, Timeout);
+            Command = case storage_engine() of
+                legacy -> {append_v2, Event};
+                wal -> {append, Event}
+            end,
+            append_command(ServerId, Command, Event, Timeout);
         Error ->
             Error
     end.
