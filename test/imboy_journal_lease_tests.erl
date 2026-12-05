@@ -79,8 +79,10 @@ leased_append_uses_replicated_ra_admission_time_test() ->
     {S1, {ok, committed, <<"e1">>, ?P, 1}} = run_v5(20, 1999, Command, S0),
     %% Same idempotency key after a lost response returns the original sequence.
     {S1, {ok, duplicate, <<"e1">>, ?P, 1}} = run_v5(21, 1999, Command, S1),
-    %% Admission at expiry is not valid, and must not allocate a sequence.
-    {S1, {error, lease_expired}} = run_v5(22, 2000, Command, S1),
+    %% A different new message admitted at expiry is not valid and allocates no sequence.
+    ExpiredEvent = ?E#{event_id => <<"e2">>, idempotency_key => <<"m2">>},
+    {S1, {error, lease_expired}} =
+        run_v5(22, 2000, {append_if_owner_and_lease, 99, Proof, ExpiredEvent}, S1),
     ?assertEqual([{?P, 1}], imboy_journal_wal_machine:query_partitions(S1)),
     ?assertEqual([20], imboy_journal_wal_machine:live_indexes(S1)),
     %% A malformed event cannot claim another producer or another C2C pair.
