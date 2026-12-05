@@ -637,8 +637,8 @@ activate_new_cutover(#{partition_key := Partition, tenant := Tenant,
                             Next = maps:get(partition_cutovers, State2, #{}),
                             {State2#{partition_cutovers => Next#{Partition => Mapping}},
                              {ok, Mapping}};
-                        {State2, {error, _} = Error} ->
-                            {State2, Error}
+                        {_State2, {error, _} = Error} ->
+                            {State, Error}
                     end;
                 {State1, {error, _} = Error} ->
                     {State1, Error}
@@ -650,8 +650,9 @@ query_partition_cutover(Partition, State)
     when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
     case maps:find(Partition, maps:get(partition_cutovers, State, #{})) of
         {ok, Mapping} ->
+            ExpectedEpoch = maps:get(cutover_epoch, Mapping),
             case maps:get(Partition, maps:get(partition_owners, State, #{}), undefined) of
-                {_From, {active, Epoch}} when Epoch =:= maps:get(cutover_epoch, Mapping) ->
+                {_From, {active, ExpectedEpoch}} ->
                     {ok, Mapping};
                 _ ->
                     {error, partition_owner_mismatch}
