@@ -1,3 +1,11 @@
+## Journal storage architecture
+
+IMBoy Journal uses a single WAL-only storage machine. Event payloads are persisted in the replicated Ra WAL; the state machine stores metadata, partition indexes, idempotency tombstones, ownership/lease state, and per-consumer partition checkpoints. There is no Legacy/WAL runtime selector.
+
+New data directories are format-marked as `wal-v1`. Legacy-marked or unmarked non-empty Ra data directories are rejected. Historical data migration is not implicit.
+
+See [WAL-only API contract](docs/api/API.md), [ADR-0004](docs/architecture/ADR-0004-ra-wal-payload-storage.md), and [MVP 0.3 progress](docs/engineering/MVP-0.3-PROGRESS.md).
+
 # IMBoy Journal
 
 **中文：** IMBoy Journal 是独立的 Erlang/OTP 应用，为 IMBoy 提供可靠事件接收、复制日志、顺序消费、回放与恢复。它既可嵌入 IMBoy Backend，也可独立运行成 Journal 集群。

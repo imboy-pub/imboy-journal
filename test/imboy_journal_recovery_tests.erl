@@ -16,7 +16,6 @@ three_vms_recover_with_seed_absent() ->
     Paths = [filename:join(Dir, N) || N <- ["a", "b", "c"]],
     System = list_to_atom("journal_recovery_system_" ++ Suffix),
     Cluster = list_to_atom("journal_recovery_cluster_" ++ Suffix),
-    ok = application:set_env(imboy_journal, storage_engine, legacy),
     with_peers(Names, fun(Initial) ->
         Nodes = [N || {_, N} <- Initial],
         Seed = lists:nth(3, Nodes),

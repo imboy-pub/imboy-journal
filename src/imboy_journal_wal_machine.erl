@@ -3,6 +3,8 @@
 
 -export([
     init/1,
+    init_aux/1,
+    handle_aux/5,
     version/0,
     apply/3,
     query_event_metadata/2,
@@ -39,6 +41,8 @@ init(Conf) ->
         max_pending_payload_bytes => maps:get(
             max_pending_payload_bytes, Conf, ?DEFAULT_MAX_PENDING_PAYLOAD_BYTES
         ),
+        max_dedup_entries => maps:get(max_dedup_entries, Conf, 1000000),
+        max_partitions => maps:get(max_partitions, Conf, 100000),
         snapshot_interval => maps:get(snapshot_interval, Conf, 1000),
         pending_count => 0,
         pending_payload_bytes => 0,
@@ -51,6 +55,26 @@ init(Conf) ->
         reclaimed_through => #{},
         partition_cutovers => #{}
     }.
+
+-spec init_aux(atom()) -> map().
+init_aux(_Name) -> #{}.
+
+-spec handle_aux(atom(), term(), term(), map(), ra_aux:internal_state()) -> tuple().
+handle_aux(leader, {call, _From}, {admit, Bytes}, Aux, Internal)
+    when is_integer(Bytes), Bytes >= 0 ->
+    Overhead = application:get_env(imboy_journal, disk_append_overhead_bytes, 4096),
+    ClusterName = maps:get(name, ra_aux:machine_state(Internal)),
+    Result = case {imboy_journal_cluster:admission_ready(ClusterName),
+                   is_integer(Overhead) andalso Overhead >= 0} of
+        {false, _} -> {error, member_not_ready};
+        {true, true} -> imboy_journal_disk_guard:admit(Bytes + Overhead);
+        {true, false} -> {error, invalid_disk_guard_configuration}
+    end,
+    {reply, Result, Aux, Internal};
+handle_aux(_Role, {call, _From}, _Command, Aux, Internal) ->
+    {reply, {error, unavailable}, Aux, Internal};
+handle_aux(_Role, cast, _Command, Aux, Internal) ->
+    {no_reply, Aux, Internal}.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
@@ -103,6 +127,8 @@ apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
     read_event(Meta, EventId, ReplyTo, Ref, State);
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
+apply(#{index := Index}, snapshot, State) ->
+    {State, ok, [{release_cursor, Index, State}]};
 apply(_Meta, _Command, State) ->
     {State, {error, unsupported_command}}.
 
@@ -300,12 +326,23 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
     Payload = maps:get(payload, Event),
     PayloadBytes = byte_size(Payload),
     MaxPendingBytes = maps:get(max_pending_payload_bytes, State),
-    case {PendingCount >= MaxEvents, PendingBytes + PayloadBytes =< MaxPendingBytes} of
-        {true, _} ->
+    Idempotency = maps:get(idempotency, State),
+    PartitionSeqs = maps:get(partition_seq, State),
+    DedupFull = map_size(Idempotency) >= maps:get(max_dedup_entries, State),
+    NewPartition = not maps:is_key(Partition, PartitionSeqs),
+    PartitionFull = NewPartition andalso map_size(PartitionSeqs) >= maps:get(max_partitions, State),
+    case {PendingCount >= MaxEvents,
+          PendingBytes + PayloadBytes =< MaxPendingBytes,
+          DedupFull, PartitionFull} of
+        {true, _, _, _} ->
             {State, {error, {capacity_exceeded, event_count}}};
-        {false, false} ->
+        {false, false, _, _} ->
             {State, {error, {capacity_exceeded, payload_bytes}}};
-        {false, true} ->
+        {false, true, true, _} ->
+            {State, {error, dedup_capacity_exceeded}};
+        {false, true, false, true} ->
+            {State, {error, partition_capacity_exceeded}};
+        {false, true, false, false} ->
             Seqs = maps:get(partition_seq, State),
             Partition = maps:get(partition_key, Event),
             Seq = maps:get(Partition, Seqs, 0) + 1,

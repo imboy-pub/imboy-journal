@@ -71,5 +71,4 @@ open_store(Dir) ->
     ok = file:set_cwd(Dir),
     ok = application:load(imboy_journal),
     ok = application:set_env(imboy_journal, data_dir, Dir),
-    ok = application:set_env(imboy_journal, storage_engine, wal),
     application:ensure_all_started(imboy_journal).

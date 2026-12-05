@@ -20,15 +20,18 @@ three_member_cluster_commits_with_one_follower_down() ->
         ok = ensure_ra_system_local(SystemName, filename:join(BaseDir, "local")),
         ok = ensure_ra_system_remote(Node1, SystemName, filename:join(BaseDir, "peer-a")),
         ok = ensure_ra_system_remote(Node2, SystemName, filename:join(BaseDir, "peer-b")),
-        Machine = {module, imboy_journal_machine,
+        Machine = {module, imboy_journal_wal_machine,
                    #{name => ClusterName, max_events => 1000,
-                     max_payload_bytes => 4096, max_read_page_size => 100}},
+                     max_payload_bytes => 4096, max_read_page_size => 100,
+                     required_consumers => [<<"pg">>],
+                     max_pending_payload_bytes => 1048576,
+                     snapshot_interval => 1000}},
         {ok, Started, []} = ra:start_cluster(SystemName, ClusterName, Machine, Members),
         ?assertEqual(3, length(Started)),
         LocalServer = {ClusterName, LocalNode},
         Event1 = event(<<"quorum-event-1">>, <<"quorum-key-1">>),
         {ok, {ok, committed, <<"quorum-event-1">>, <<"conversation-1">>, 1}, _Leader1} =
-            ra:process_command(LocalServer, {append_v2, Event1}, 15000),
+            ra:process_command(LocalServer, {append, Event1}, 15000),
         {ok, _RaMembers, Leader} = ra:members(LocalServer),
         FollowerPeer =
             case Leader of
@@ -39,7 +42,7 @@ three_member_cluster_commits_with_one_follower_down() ->
         timer:sleep(1000),
         Event2 = event(<<"quorum-event-2">>, <<"quorum-key-2">>),
         {ok, {ok, committed, <<"quorum-event-2">>, <<"conversation-1">>, 2}, _Leader2} =
-            ra:process_command(LocalServer, {append_v2, Event2}, 15000)
+            ra:process_command(LocalServer, {append, Event2}, 15000)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = try peer:stop(Peer1) catch _:_ -> ok end,
