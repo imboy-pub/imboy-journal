@@ -7,6 +7,7 @@
     append_if_owner/3,
     append_if_owner_and_lease/4,
     transition_partition_owner/4,
+    partition_owner/2,
     current_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     get_event/1,
     get_event/2,
@@ -125,6 +126,23 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
     end;
 append_if_owner_and_lease(_, _, _, _) ->
     {error, invalid_owner_lease_append}.
+
+%% Read the committed owner epoch from Ra so Backend can route a conversation
+%% during a PostgreSQL outage, including after a Backend BEAM restart.
+-spec partition_owner(binary(), timeout_ms()) -> term().
+partition_owner(Partition, Timeout) when is_binary(Partition), byte_size(Partition) > 0 ->
+    case storage_engine() of
+        legacy -> {error, unsupported_storage_engine};
+        wal -> with_server(fun(ServerId) ->
+            ra:leader_query(
+                ServerId,
+                {imboy_journal_wal_machine, query_partition_owner, [Partition]},
+                Timeout
+            )
+        end)
+    end;
+partition_owner(_, _) ->
+    {error, invalid_partition_key}.
 
 -spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
 transition_partition_owner(Partition, From, To, Timeout) ->
