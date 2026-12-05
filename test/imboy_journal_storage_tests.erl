@@ -29,6 +29,7 @@ payload_log_snapshot_restart_and_retention() ->
                      machine => {module, imboy_journal_machine, MachineConfig}},
     OriginalPayloadLimit = application:get_env(imboy_journal, max_payload_bytes),
     ok = application:set_env(imboy_journal, max_payload_bytes, 65536),
+    ok = application:set_env(imboy_journal, storage_engine, legacy),
     try
         {ok, _} = ra_system:start(RaConfig),
         {ok, [ServerId], []} = ra:start_cluster(System, [ServerConfig]),
