@@ -1,10 +1,10 @@
 # WAL-only 架构决策更新（2026-12-06）
 
-Journal 已决定只保留 `imboy_journal_wal_machine` 作为唯一生产状态机。Legacy/WAL 双引擎选择、全局 `read_page/register_consumer/ack_consumer/compact` 接口和旧状态机实现进入删除范围。消费者统一使用固定 `required_consumers` 配置和分区 checkpoint。
+Journal 已决定只保留 `imboy_journal_wal_machine` 作为唯一生产状态机。消费者统一使用固定 `required_consumers` 配置和分区 checkpoint。
 
-本次代码收口仍需通过 exact-head OTP 28/29 CI。以下事项不因删除 Legacy 自动完成：Backend Projector 从全局游标迁移到分区读取；多节点 Snapshot 安装与恢复；Leader 切换期间 WAL Read；物理 segment 回收；磁盘满背压；PG 停机 30 分钟及恢复追平演练。
+本次代码收口仍需通过 exact-head OTP 28/29 CI。仍需验证以下事项：Backend Projector 从全局游标迁移到分区读取；多节点 Snapshot 安装与恢复；Leader 切换期间 WAL Read；物理 segment 回收；磁盘满背压；PG 停机 30 分钟及恢复追平演练。
 
-旧格式目录不会被 WAL 自动打开：Legacy 标记明确拒绝；无标记但非空的 Ra 目录拒绝；历史数据迁移需要独立离线工具。
+旧格式目录不会被 WAL 自动打开：不兼容的格式标记明确拒绝；无标记但非空的 Ra 目录拒绝；历史数据迁移需要独立离线工具。
 
 ---
 

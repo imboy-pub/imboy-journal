@@ -1,8 +1,8 @@
 ## Journal storage architecture
 
-IMBoy Journal uses a single WAL-only storage machine. Event payloads are persisted in the replicated Ra WAL; the state machine stores metadata, partition indexes, idempotency tombstones, ownership/lease state, and per-consumer partition checkpoints. There is no Legacy/WAL runtime selector.
+IMBoy Journal uses a single WAL-only storage machine. Event payloads are persisted in the replicated Ra WAL; the state machine stores metadata, partition indexes, idempotency tombstones, ownership/lease state, and per-consumer partition checkpoints.
 
-New data directories are format-marked as `wal-v1`. Legacy-marked or unmarked non-empty Ra data directories are rejected. Historical data migration is not implicit.
+New data directories are format-marked as `wal-v1`. Incompatible or unmarked non-empty Ra data directories are rejected. Historical data migration is not implicit.
 
 See [WAL-only API contract](docs/api/API.md), [ADR-0004](docs/architecture/ADR-0004-ra-wal-payload-storage.md), and [MVP 0.3 progress](docs/engineering/MVP-0.3-PROGRESS.md).
 

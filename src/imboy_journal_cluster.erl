@@ -408,7 +408,6 @@ ensure_storage_format_marker(DataDir, RaDataDir) ->
         {error, enoent} ->
             case file:read_file(OldMarker) of
                 {ok, <<"wal">>} -> write_storage_format_marker(Marker, Expected);
-                {ok, <<"legacy">>} -> {error, legacy_storage_engine_not_supported};
                 {ok, OtherEngine} -> {error, {unsupported_previous_storage_engine, OtherEngine}};
                 {error, enoent} ->
                     case file:list_dir(RaDataDir) of

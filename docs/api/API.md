@@ -1,8 +1,8 @@
 # Journal API 参考 / Journal API reference
 
-**架构决策：WAL-only。** Journal 只有一个生产存储状态机：`imboy_journal_wal_machine`。消息正文只保存在 Ra 复制 WAL；状态机保存有界元数据、幂等墓碑、分区序号、Owner/Lease、Checkpoint 和 WAL 索引。不提供 Legacy/WAL 引擎选择，不支持在线切换。
+**架构决策：WAL-only。** Journal 只有一个生产存储状态机：`imboy_journal_wal_machine`。消息正文只保存在 Ra 复制 WAL；状态机保存有界元数据、幂等墓碑、分区序号、Owner/Lease、Checkpoint 和 WAL 索引。
 
-**Architecture decision: WAL-only.** Journal has one production storage machine, `imboy_journal_wal_machine`. Event payloads live only in the replicated Ra WAL. The state machine stores bounded metadata, idempotency tombstones, partition sequences, ownership/lease state, checkpoints, and WAL indexes. There is no Legacy/WAL engine selector or online engine switch.
+**Architecture decision: WAL-only.** Journal has one production storage machine, `imboy_journal_wal_machine`. Event payloads live only in the replicated Ra WAL. The state machine stores bounded metadata, idempotency tombstones, partition sequences, ownership/lease state, checkpoints, and WAL indexes.
 
 ## 生命周期与配置 / Lifecycle and configuration
 
@@ -43,13 +43,13 @@ The event, pending-byte, deduplication-tombstone, and partition limits are hard 
 
 ### 存储格式与迁移 / Storage format and migration
 
-新数据目录启动时写入固定格式标记 `.imboy_journal_storage_format=wal-v1`。已有 `.imboy_journal_storage_engine=wal` 的目录可在验证后建立新格式标记；标记为 `legacy` 的目录明确拒绝启动。没有标记但 Ra 数据目录非空的目录也拒绝启动。
+新数据目录启动时写入固定格式标记 `.imboy_journal_storage_format=wal-v1`。已有 `.imboy_journal_storage_engine=wal` 的目录可在验证后建立新格式标记；其他旧标记值均拒绝启动。没有标记但 Ra 数据目录非空的目录也拒绝启动。
 
-A new data directory receives the fixed `.imboy_journal_storage_format=wal-v1` marker. A directory marked by the previous `.imboy_journal_storage_engine=wal` marker may be adopted after validation. A directory marked `legacy` is rejected. An unmarked, non-empty Ra data directory is also rejected.
+A new data directory receives the fixed `.imboy_journal_storage_format=wal-v1` marker. A directory marked by the previous `.imboy_journal_storage_engine=wal` marker may be adopted after validation. Other previous marker values are rejected. An unmarked, non-empty Ra data directory is also rejected.
 
-不支持将旧状态机 Snapshot 直接交给 WAL 状态机恢复，不支持在线格式转换。当前 PR 不提供 Legacy 数据离线迁移工具。需要保留历史数据时，必须先备份并单独设计、验证离线导出/导入流程。
+不支持将旧状态机 Snapshot 直接交给 WAL 状态机恢复，不支持在线格式转换。需要保留历史数据时，必须先备份并单独设计、验证离线导出/导入流程。
 
-Legacy state-machine snapshots must not be opened by the WAL machine. Online format conversion is not supported. This change does not provide an offline Legacy data migration utility. If historical data must be retained, back it up and design/validate a separate offline export/import process first.
+Incompatible snapshots must not be opened by the WAL machine. Online format conversion is not supported. If historical data must be retained, back it up and design/validate a separate offline export/import process first.
 
 ## 事件、读取与确认 / Events, reads, and checkpoints
 

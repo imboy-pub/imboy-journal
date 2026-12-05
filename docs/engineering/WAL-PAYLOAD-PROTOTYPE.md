@@ -2,7 +2,7 @@
 
 **状态 / Status：** 唯一生产存储架构已确定；物理回收、集群故障与端到端生产验收仍待完成。
 
-**Decision:** Journal uses one WAL-only production machine. The former Legacy/WAL runtime selector is removed.
+**Decision:** Journal uses one WAL-only production machine.
 
 ## 1. 架构 / Architecture
 
@@ -38,9 +38,9 @@ There is currently no automatic tombstone expiry. Rejecting new writes at `max_d
 
 ## 4. 数据格式 / Data format
 
-新数据目录固定写入 `.imboy_journal_storage_format=wal-v1`。旧的 Legacy 标记目录拒绝启动；未标记但非空的 Ra 目录也拒绝启动。当前不提供自动在线格式迁移或 Legacy 数据导入。
+新数据目录固定写入 `.imboy_journal_storage_format=wal-v1`。不兼容的格式标记目录拒绝启动；未标记但非空的 Ra 目录也拒绝启动。当前不提供自动在线格式迁移。
 
-New directories receive the fixed `.imboy_journal_storage_format=wal-v1` marker. Legacy-marked stores and unmarked non-empty Ra directories are rejected. No online format migration or Legacy data import is provided.
+New directories receive the fixed `.imboy_journal_storage_format=wal-v1` marker. Incompatible stores and unmarked non-empty Ra directories are rejected. No online format migration is provided.
 
 ## 5. 当前验证边界 / Current verification boundary
 

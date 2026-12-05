@@ -2,14 +2,13 @@
 
 - **状态 / Status：** 已采纳；生产验收仍进行中 / Accepted; production acceptance in progress
 - **日期 / Date：** 2026-12-06
-- **替代决策 / Supersedes：** Legacy/WAL 双引擎选择及 WAL opt-in 过渡方案
 - **关联 / Related：** ADR-0001, ADR-0002, ADR-0003
 
 ## 1. 决策 / Decision
 
-IMBoy Journal 只保留一个生产存储架构：Ra WAL 保存事件正文，Ra 状态机只保存元数据、索引、幂等墓碑、分区序号、Owner/Lease 和消费者 checkpoint。删除 Legacy/WAL 双引擎选择，不提供运行时 engine selector，不再增加只服务于 Legacy 的业务功能。
+IMBoy Journal 只保留一个生产存储架构：Ra WAL 保存事件正文，Ra 状态机只保存元数据、索引、幂等墓碑、分区序号、Owner/Lease 和消费者 checkpoint。
 
-IMBoy Journal has one production storage architecture: Ra WAL stores event payloads; the replicated state machine stores metadata, indexes, idempotency tombstones, partition sequences, Owner/Lease state, and consumer checkpoints. The Legacy/WAL selector is removed. There is no runtime engine selector and no new Legacy-only functionality.
+IMBoy Journal has one production storage architecture: Ra WAL stores event payloads; the replicated state machine stores metadata, indexes, idempotency tombstones, partition sequences, Owner/Lease state, and consumer checkpoints.
 
 ## 2. 原因 / Rationale
 
@@ -24,12 +23,11 @@ Two similar state machines multiply API branches, test combinations, recovery pa
 
 - 新数据目录固定写入 `.imboy_journal_storage_format=wal-v1`。
 - 旧 `.imboy_journal_storage_engine=wal` 标记可在验证后升级为固定格式标记。
-- 标记为 `legacy` 的目录拒绝启动。
 - 没有标记但 Ra 数据目录非空的目录拒绝启动。
-- 不允许 WAL 状态机读取 Legacy Snapshot 或以空状态覆盖历史数据。
+- 不允许 WAL 状态机读取 不兼容的 Snapshot 或以空状态覆盖历史数据。
 - 本决策不自动迁移历史数据；需要保留的历史数据必须通过独立离线迁移工具处理。
 
-New directories receive a fixed WAL format marker. Previous WAL-marked directories may be adopted after validation. Legacy-marked and unmarked non-empty stores are rejected. WAL must never reinterpret a Legacy snapshot or overwrite historical data with an empty state. Historical data migration is a separate offline process and is not implicit in this decision.
+New directories receive a fixed WAL format marker. Previous WAL-marked directories may be adopted after validation. Incompatible and unmarked non-empty stores are rejected. WAL must never reinterpret an incompatible snapshot or overwrite historical data with an empty state. Historical data migration is a separate offline process and is not implicit in this decision.
 
 ## 4. 运行合同 / Runtime contract
 

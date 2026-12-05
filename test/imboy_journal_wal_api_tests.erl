@@ -63,8 +63,8 @@ wal_machine_is_available_through_public_api() ->
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
         ok = file:delete(filename:join(DataDir, ".imboy_journal_storage_format")),
-        ok = file:write_file(filename:join(DataDir, ".imboy_journal_storage_engine"), <<"legacy">>),
-        ?assertEqual({stop, legacy_storage_engine_not_supported}, imboy_journal_cluster:init([]))
+        ok = file:write_file(filename:join(DataDir, ".imboy_journal_storage_engine"), <<"unknown">>),
+        ?assertEqual({stop, {unsupported_previous_storage_engine, <<"unknown">>}}, imboy_journal_cluster:init([]))
     after
         _ = try whereis(imboy_journal_sup) of
                 Pid when is_pid(Pid) -> stop_supervisor(Pid);
