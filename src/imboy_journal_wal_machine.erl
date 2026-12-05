@@ -327,6 +327,7 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
     PayloadBytes = byte_size(Payload),
     MaxPendingBytes = maps:get(max_pending_payload_bytes, State),
     Idempotency = maps:get(idempotency, State),
+    Partition = maps:get(partition_key, Event),
     PartitionSeqs = maps:get(partition_seq, State),
     DedupFull = map_size(Idempotency) >= maps:get(max_dedup_entries, State),
     NewPartition = not maps:is_key(Partition, PartitionSeqs),
@@ -344,7 +345,6 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
             {State, {error, partition_capacity_exceeded}};
         {false, true, false, false} ->
             Seqs = maps:get(partition_seq, State),
-            Partition = maps:get(partition_key, Event),
             Seq = maps:get(Partition, Seqs, 0) + 1,
             EventId = maps:get(event_id, Event),
             IdemKey = maps:get(idempotency_key, Event),
