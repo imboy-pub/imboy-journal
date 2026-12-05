@@ -10,29 +10,26 @@ wal_engine_is_available_through_public_api() ->
     SystemName = list_to_atom("imboy_journal_wal_api_system_" ++ Suffix),
     ClusterName = list_to_atom("imboy_journal_wal_api_cluster_" ++ Suffix),
     DataDir = filename:join("/tmp", "imboy-journal-wal-api-" ++ Suffix),
-    EnvKeys = [mode, ra_system, cluster_name, data_dir, storage_engine,
-               required_consumers, max_events, max_payload_bytes,
-               max_read_page_size, max_pending_payload_bytes, default_timeout],
+    EnvKeys = [mode, ra_system, cluster_name, data_dir, required_consumers,
+               max_events, max_payload_bytes, max_read_page_size,
+               max_pending_payload_bytes, max_dedup_entries, max_partitions, default_timeout],
     OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
     ok = application:set_env(imboy_journal, mode, single),
     ok = application:set_env(imboy_journal, ra_system, SystemName),
     ok = application:set_env(imboy_journal, cluster_name, ClusterName),
     ok = application:set_env(imboy_journal, data_dir, DataDir),
-    ok = application:set_env(imboy_journal, storage_engine, wal),
     ok = application:set_env(imboy_journal, required_consumers, [<<"pg_projector">>]),
     ok = application:set_env(imboy_journal, max_events, 100),
     ok = application:set_env(imboy_journal, max_payload_bytes, 4096),
     ok = application:set_env(imboy_journal, max_read_page_size, 10),
     ok = application:set_env(imboy_journal, max_pending_payload_bytes, 65536),
+    ok = application:set_env(imboy_journal, max_dedup_entries, 100),
+    ok = application:set_env(imboy_journal, max_partitions, 100),
     ok = application:set_env(imboy_journal, default_timeout, 5000),
     Event = event(<<"api-event-1">>, <<"api-key-1">>),
     try
         {ok, Sup1} = imboy_journal_sup:start_link(),
         unlink(Sup1),
-        ?assertEqual(wal, imboy_journal:storage_engine()),
-        ok = application:set_env(imboy_journal, storage_engine, legacy),
-        ?assertEqual(wal, imboy_journal:storage_engine()),
-        ok = application:set_env(imboy_journal, storage_engine, wal),
         {ok, {ok, committed, <<"api-event-1">>, <<"conversation-1">>, 1}, _} =
             imboy_journal:append(Event),
         {ok, {_PartitionMeta, [{<<"conversation-1">>, 1}]}, _} =
@@ -65,11 +62,9 @@ wal_engine_is_available_through_public_api() ->
         owner_after_restart(),
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
-        ok = application:set_env(imboy_journal, storage_engine, legacy),
-        ?assertEqual(
-            {stop, {storage_engine_mismatch, <<"wal">>, <<"legacy">>}},
-            imboy_journal_cluster:init([])
-        )
+        ok = file:delete(filename:join(DataDir, ".imboy_journal_storage_format")),
+        ok = file:write_file(filename:join(DataDir, ".imboy_journal_storage_engine"), <<"legacy">>),
+        ?assertEqual({stop, legacy_storage_engine_not_supported}, imboy_journal_cluster:init([]))
     after
         _ = try whereis(imboy_journal_sup) of
                 Pid when is_pid(Pid) -> stop_supervisor(Pid);

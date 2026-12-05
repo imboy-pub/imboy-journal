@@ -18,8 +18,9 @@
       %% 仅首次创建三成员集群时显式设为 true；正常重启保持 false。
       %% Explicitly enable only for initial three-member bootstrap, not recovery.
       {cluster_allow_bootstrap, false},
-      {storage_engine, legacy},
       {max_pending_payload_bytes, 1073741824},
+      {max_dedup_entries, 1000000},
+      {max_partitions, 100000},
       {snapshot_interval, 1000},
 
       %% Journal 数据根目录。
@@ -43,14 +44,9 @@
       {max_read_page_size, 1000},
       %% 状态与单批读取的硬预算；配置只在新 Ra machine 初始化时生效。
       %% Hard state/read budgets; immutable for an already initialized machine.
-      {max_total_payload_bytes, 268435456},
-      {max_read_bytes, 4194304},
-      {max_dedup_entries, 1000000},
-      {max_partitions, 100000},
-      {max_compact_batch, 1000},
       %% 没有必要消费者时禁止回收；checkpoint 不等于客户端已收到消息。
       %% No reclamation without required consumers; a checkpoint is not delivery.
-      {required_consumers, []},
+      {required_consumers, [<<"pg_projector">>]},
 
       %% 预期的默认 Ra 操作等待超时，单位：毫秒（ms）。
       %% append/1、get_event/1 和 read_partition/2 使用此默认值；

@@ -7,12 +7,11 @@ three_member_wal_checkpoint_and_follower_restart_test_() ->
 three_member_wal_checkpoint_and_follower_restart() ->
     ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
-    EnvKeys = [storage_engine, mode, ra_system, cluster_name, cluster_members,
+    EnvKeys = [mode, ra_system, cluster_name, cluster_members,
                cluster_seed_node, cluster_bootstrap_timeout, data_dir,
                required_consumers, max_pending_payload_bytes, snapshot_interval,
                max_events, max_payload_bytes, max_read_page_size, default_timeout],
     OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
-    ok = application:set_env(imboy_journal, storage_engine, wal),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_wal_cluster_system_" ++ Suffix),
     ClusterName = list_to_atom("journal_wal_cluster_" ++ Suffix),
@@ -219,7 +218,6 @@ configure_local_journal(SystemName, ClusterName, Members, SeedNode, DataDir) ->
 set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     Env = [
         {mode, cluster},
-        {storage_engine, wal},
         {required_consumers, [<<"pg_projector">>]},
         {max_pending_payload_bytes, 1048576},
         {snapshot_interval, 1},

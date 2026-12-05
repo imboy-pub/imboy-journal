@@ -1,144 +1,105 @@
 # Journal API 参考 / Journal API reference
 
-模块 / Module: `imboy_journal`。实测结果 / Measured results: [MVP 0.3 acceptance matrix](../testing/MVP-0.3-acceptance-matrix.md).
+**架构决策：WAL-only。** Journal 只有一个生产存储状态机：`imboy_journal_wal_machine`。消息正文只保存在 Ra 复制 WAL；状态机保存有界元数据、幂等墓碑、分区序号、Owner/Lease、Checkpoint 和 WAL 索引。不提供 Legacy/WAL 引擎选择，不支持在线切换。
 
-## 中文
+**Architecture decision: WAL-only.** Journal has one production storage machine, `imboy_journal_wal_machine`. Event payloads live only in the replicated Ra WAL. The state machine stores bounded metadata, idempotency tombstones, partition sequences, ownership/lease state, checkpoints, and WAL indexes. There is no Legacy/WAL engine selector or online engine switch.
 
-### 生命周期与配置
+## 生命周期与配置 / Lifecycle and configuration
 
 单成员和三成员使用同一公开 API。`mode=disabled` 不启动 Journal 子进程；`single` 启动本机一成员；`cluster` 要求恰好三个不同的完整 Erlang 节点名、相同的成员列表和 seed。每个成员使用独立持久化目录。
 
-三成员首次引导显式设置 `cluster_allow_bootstrap=true`，先启动两个非 seed 再启动 seed。seed 验证全部成员为空的新存储；成员身份登记同步到磁盘后才开放 append。正常重启保持 bootstrap 为 false，每个成员从原目录独立恢复；两个原成员可以在 seed 缺席时恢复多数派。存在数据但丢失身份或其他恢复错误时拒绝启动，不重新创建空集群。`server_id/0` 在准备完成前返回 `member_not_ready`。
+Single-member and three-member modes share the public API. `disabled` starts no Journal children, `single` starts one local member, and `cluster` requires exactly three distinct full Erlang node names with a common member list and seed. Each member uses an independent persistent directory.
 
-非空存储的身份检查在 Ra System 启动前执行；已有 `names.dets` 以只读且禁止自动修复的方式检查，避免 Ra 恢复将未登记 UID 的日志忽略。该准备状态合同由 Journal 应用生命周期管理。绕过应用直接构建 Ra 节点的嵌入方必须自行保证身份持久化与恢复安全；直接调用 `ra:process_command` 也会绕过 Journal 公开 append 的准入检查。
+三成员首次引导必须显式设置 `cluster_allow_bootstrap=true)。正常重启保持 false；每个成员从原目录独立恢复。存在数据但丢失身份或其他恢复错误时拒绝启动，不重新创建空集群。`server_id/0` 在准备完成前返回 `member_not_ready`。
 
-相对 `data_dir` 按 BEAM 进程 CWD 解析，不是配置文件目录；Ra 文件位于 `<data_dir>/ra`，WAL 位于其 `wal` 子目录。生产应使用绝对路径和持久化卷。应用依赖包括 Ra 3.3.0 和 OTP `os_mon`，无需 RabbitMQ Server。
+Three-member bootstrap requires explicit `cluster_allow_bootstrap=true`. Keep it false during normal restarts. Each member recovers independently from its original directory. If data exists but identity is missing or recovery fails, startup is refused rather than creating an empty cluster. `server_id/0` returns `member_not_ready` until admission is ready.
 
-| 配置 | 默认 | 单位/约束 |
-|---|---|---|
+Ra 文件位于 `<data_dir>/ra`，Ra WAL 位于其 `wal` 子目录。生产应使用绝对路径和持久化卷。
+
+Ra files live under `<data_dir>/ra`; the Ra WAL is in its `wal` subdirectory. Use absolute paths and persistent volumes in production.
+
+| 配置 / Config | 默认 / Default | 说明 / Meaning |
+|---|---:|---|
 | `mode` | `single` | `disabled` / `single` / `cluster` |
-| `ra_system` / `cluster_name` | `imboy_journal` | 固定 atom，不从客户端输入创建 |
-| `data_dir` | `data/imboy_journal` | 每成员独立目录 |
-| `cluster_members` / `cluster_seed_node` | `[]` / `undefined` | 三成员模式必填 |
-| `cluster_allow_bootstrap` | `false` | 仅首次创建三成员集群开启 |
-| `cluster_bootstrap_timeout` / `default_timeout` | `60000` / `5000` | 毫秒，正整数 |
-| `max_events` | `100000` | 保留事件数量硬上限 |
-| `max_payload_bytes` / `max_total_payload_bytes` | `1048576` / `268435456` | 单条/保留正文总字节 |
-| `max_read_page_size` / `max_read_bytes` | `1000` / `4194304` | 每页事件数/正文总字节 |
-| `max_dedup_entries` / `max_partitions` | `1000000` / `100000` | 去重条目/分片数量 |
-| `max_compact_batch` | `1000` | 每次最多释放事件数 |
-| `required_consumers` | `[]` | 最多 32 个唯一的 1–256 字节 binary；空列表禁止回收 |
-| `disk_guard_enabled` | `false` | 启用时必须明确设置以下两项容量 |
-| `disk_max_bytes` / `disk_min_free_bytes` | `undefined` / `undefined` | 正的目录预算/非负可用空间余量，Byte |
-| `disk_probe_interval_ms` / `disk_probe_timeout_ms` | `1000` / `500` | 探测间隔/工作进程 deadline |
-| `disk_snapshot_max_age_ms` / `disk_probe_max_files` | `3000` / `10000` | 测量有效期/最多检查文件数 |
-| `disk_append_overhead_bytes` | `4096` | 每次预留的额外空间 |
+| `ra_system` / `cluster_name` | `imboy_journal` | 固定 atom / fixed atoms |
+| `data_dir` | `data/imboy_journal` | 每成员独立目录 / per-member directory |
+| `cluster_members` / `cluster_seed_node` | `[]` / `undefined` | 三成员模式必填 / required for cluster mode |
+| `cluster_allow_bootstrap` | `false` | 仅首次创建三成员集群开启 / only for initial cluster creation |
+| `cluster_bootstrap_timeout` / `default_timeout` | `60000` / `5000` | 毫秒 / milliseconds |
+| `max_events` | `100000` | 未完成必要消费者 checkpoint 的事件数上限 / pending event cap |
+| `max_payload_bytes` | `1048576` | 单条正文最大字节 / max bytes per payload |
+| `max_pending_payload_bytes` | `1073741824` | 待消费正文逻辑字节上限 / pending logical payload bytes |
+| `max_read_page_size` | `1000` | 单次分区读取条数上限 / max partition page size |
+| `max_dedup_entries` | `1000000` | 幂等墓碑上限；达到后拒绝新写入 / tombstone cap; reject writes at cap |
+| `max_partitions` | `100000` | 分区数量上限 / partition cap |
+| `required_consumers` | `[<<"pg_projector">>]` | 回收前必须完成 checkpoint 的消费者 / consumers required before reclamation |
+| `snapshot_interval` | `1000` | 触发 release-cursor 的命令间隔 / release-cursor interval |
+| `disk_guard_enabled` | `false` | 启用 Leader 磁盘水位准入 / enable Leader disk admission |
+| `disk_max_bytes` / `disk_min_free_bytes` | `undefined` / `undefined` | 目录预算/最小可用空间，Byte / directory budget and free-space floor |
 
-状态机容量在创建时持久化，修改环境不会改变既有 machine 的预算。`max_read_bytes` 不得小于单条正文上限。磁盘水位是有界测量和 Leader 准入，不是 OS 硬配额；测量缺失、过期或空间不足时拒绝新写入。初始探测可能尚未完成，调用方必须处理暂时不可用。
+`max_events`、`max_pending_payload_bytes`、`max_dedup_entries` 和 `max_partitions` 是硬上限。达到上限时拒绝新 durable append；不得回收尚未被所有必要消费者 checkpoint 的正文。幂等墓碑在正文回收后继续保留，当前没有自动过期策略，因此 `max_dedup_entries` 耗尽后需要人工容量治理或后续安全墓碑压缩方案。
 
-### 事件、读取与确认
+The event, pending-byte, deduplication-tombstone, and partition limits are hard caps. New durable appends are rejected at a cap; payloads not checkpointed by every required consumer must never be reclaimed. Idempotency tombstones remain after payload reclamation and currently have no automatic expiry policy. Exhausting `max_dedup_entries` therefore requires capacity intervention or a separately validated tombstone compaction policy.
+
+### 存储格式与迁移 / Storage format and migration
+
+新数据目录启动时写入固定格式标记 `.imboy_journal_storage_format=wal-v1`。已有 `.imboy_journal_storage_engine=wal` 的目录可在验证后建立新格式标记；标记为 `legacy` 的目录明确拒绝启动。没有标记但 Ra 数据目录非空的目录也拒绝启动。
+
+A new data directory receives the fixed `.imboy_journal_storage_format=wal-v1` marker. A directory marked by the previous `.imboy_journal_storage_engine=wal` marker may be adopted after validation. A directory marked `legacy` is rejected. An unmarked, non-empty Ra data directory is also rejected.
+
+不支持将旧状态机 Snapshot 直接交给 WAL 状态机恢复，不支持在线格式转换。当前 PR 不提供 Legacy 数据离线迁移工具。需要保留历史数据时，必须先备份并单独设计、验证离线导出/导入流程。
+
+Legacy state-machine snapshots must not be opened by the WAL machine. Online format conversion is not supported. This change does not provide an offline Legacy data migration utility. If historical data must be retained, back it up and design/validate a separate offline export/import process first.
+
+## 事件、读取与确认 / Events, reads, and checkpoints
 
 ```erlang
 Event = #{event_id => <<"message-1">>,
           idempotency_key => <<"producer-1/message-1">>,
-          partition_key => <<"conversation-1">>, schema_version => 1,
-          event_type => <<"message.created">>, payload => <<"opaque bytes">>}.
+          partition_key => <<"conversation-1">>,
+          schema_version => 1,
+          event_type => <<"message.created">>,
+          payload => <<"opaque bytes">>}.
 imboy_journal:append(Event, 2000).
 ```
 
-只接受这六个顶层字段；业务/授权元数据放在不透明 binary payload 中。`schema_version` 当前仅支持 1，所有序号只能由服务器分配。
+只接受六个必需顶层字段；业务/授权元数据放在不透明 binary payload 中。所有序号只能由 Journal 分配。
 
-| API | 合同 |
+Only the six required top-level fields are accepted. Business and authorization metadata belong inside the opaque binary payload. All sequence numbers are assigned by Journal.
+
+| API | 合同 / Contract |
 |---|---|
-| `append(Event[, Timeout])` | 省略超时时使用 `default_timeout` |
-| `get_event(EventId[, Timeout])` | 多数派确认后读取保留正文 |
-| `read_partition_page(Partition, FromSeq, Limit, Timeout)` | 从包含 `FromSeq` 的分片位置开始，受条数和字节预算限制 |
-| `read_page(AfterSeq, Limit, Timeout)` | 从不包含 `AfterSeq` 的 Journal 消费位置开始；适合投影器 |
-| `read_partition(Partition, FromSeq[, Timeout])` | 兼容完整读取；超出一页明确返回 `use_bounded_read_api`，不静默截断 |
-| `health()` | Ra 成员及 Leader 信息，不代表业务、磁盘或 PG 健康 |
+| `append(Event[, Timeout])` | WAL durable append；同一幂等键和相同内容重试返回原收据 / durable append; exact retries return the original receipt |
+| `get_event(EventId[, Timeout])` | 从保留的 Ra WAL 正文读取 / read retained payload from Ra WAL |
+| `read_partition_page(Partition, FromSeq, Limit, Timeout)` | 有界分区读取；FromSeq 包含在结果中 / bounded partition read; FromSeq is inclusive |
+| `read_partition(Partition, FromSeq[, Timeout])` | 使用配置的最大页大小读取；超出一页应使用分页 API / one bounded page using configured limit |
+| `checkpoint(Consumer, Partition, ThroughSeq[, Timeout])` | 单调推进消费者分区游标；所有必要消费者越过后允许回收 / monotonic per-consumer partition cursor |
+| `checkpoint_position(Consumer, Partition)` | 查询已提交分区 checkpoint / read committed partition checkpoint |
+| `list_partitions()` | 查询分区与最新分区序号 / list partition heads |
+| `overview()` | 查询待消费事件、正文字节和消费者配置 / pending count, payload bytes, and consumers |
+| `snapshot(Timeout)` | 请求 Ra Snapshot/release cursor；成功响应不等于物理回收完成 / request snapshot and release cursor; success is not proof of physical reclamation |
+| `health()` | Ra 成员和 Leader 信息，不代表 PG、磁盘或业务健康 / Ra membership and leader, not PG/disk/business health |
 
-上述接口均有显式 `ServerId` 作为首参数的版本，`ServerId={ClusterName,Node}`。远程 append 仍由实际 Leader 检查准备状态/磁盘水位。`append` 保留 Ra 封套，例如：
+事件正文读取通过 Ra log effect 完成。读取结果包含服务器分配的 `partition_seq`。若请求位置已经回收，返回 `{error,{sequence_reclaimed,ThroughSeq}}`，不得伪装成正常空页。
 
-```erlang
-{ok, {ok, committed, EventId, Partition, PartitionSeq}, Leader}
-{ok, {ok, duplicate, ExistingEventId}, Leader}
-{ok, {error, idempotency_conflict}, Leader}
-{ok, {error, capacity_exceeded}, Leader}
-{timeout, ServerId}
-{error, disk_capacity_exceeded}
-```
+Payload reads use a Ra log effect. Returned events include the server-assigned `partition_seq`. A request for reclaimed data returns `{error,{sequence_reclaimed,ThroughSeq}}`, never a normal empty page.
 
-还可能返回格式、参数、测量或 Ra 不可用错误；只有成功白名单才可确认 durable。超时代表结果未知，必须使用同一事件和幂等键查询/重试。不同内容复用幂等键会拒绝；不同幂等键复用事件 ID 也会拒绝。
+`checkpoint` 只能在对应消费者的外部副作用已经 durable 后推进。PostgreSQL Projector 应先在一个 PostgreSQL 事务中提交业务投影和事件收据，再推进 Journal checkpoint；如果 checkpoint 调用超时，使用相同事件 ID/幂等键重试投影，不得重复业务副作用。客户端 ACK 不等于 Projector checkpoint。
 
-`get_event` 和分片读返回 `{ok,{RaPosition,Result},Leader}`；返回事件包含 `journal_seq` 与 `partition_seq`。全局消费页返回 `{ok,#{events=>Events,next_seq=>Next,first_available_seq=>First,last_seq=>Head}}`，下一页传入 `Next`。字节预算可能产生少于 `Limit` 条的页；应比较 Next 与 Head 判断是否追平。消费序号属于一个 Journal 实例，不是 PG `conv_seq`，也不是跨集群顺序。
+Advance `checkpoint` only after the consumer's external side effect is durable. The PostgreSQL Projector should commit the business projection and event receipt in one PostgreSQL transaction, then advance the Journal checkpoint. If checkpoint acknowledgement times out, retry using the same event ID/idempotency key and make the projection idempotent. A client delivery ACK is not a Projector checkpoint.
 
-消费页的 `AfterSeq` 不包含在结果中。若已释放到 `Released`，`AfterSeq < Released` 返回 `{error,{cursor_expired,Released+1}}`，`AfterSeq = Released` 从第一个保留事件开始；`AfterSeq > Head` 返回 `{error,cursor_ahead}`，等于 Head 时返回空页且 Next 保持 Head。分片页的 `FromSeq` 则包含在结果中：不大于该分片已释放位置时返回 `cursor_expired`，超过分片 head 时返回空列表。不要把过期 cursor 错误转换为正常空结果。
+**接口迁移提示：** WAL-only 移除旧的全局 `read_page`、`register_consumer`、`ack_consumer` 和 `compact` 接口，统一使用固定 `required_consumers` 配置和分区 checkpoint。Backend Projector 必须迁移到 `list_partitions` + `read_partition_page` + `checkpoint`，不能继续依赖旧的全局游标接口。
 
-### 消费者和回收
+**API migration note:** WAL-only removes the old global `read_page`, `register_consumer`, `ack_consumer`, and `compact` APIs. Use the fixed `required_consumers` configuration and partition checkpoints. The Backend Projector must migrate to `list_partitions` + `read_partition_page` + `checkpoint`; it must not continue relying on the old global cursor API.
 
-这些 API 均有额外首参数 `ServerId` 的重载，结果归一化，不沿用 append 的完整封套。
+## Owner / Lease / C2C Cutover
 
-| API | 合同 |
-|---|---|
-| `register_consumer(Name, Timeout)` | 注册有界必要消费者；遵守已释放历史边界 |
-| `consumer_checkpoint(Name, Timeout)` | 返回 `{ok,Seq}` |
-| `ack_consumer(Name, Seq, Timeout)` | 单调确认已持久化外部副作用，不能超过 Journal head |
-| `compact(ThroughSeq, Timeout)` | 不越过全部必要消费者最小 checkpoint，分批释放连续前缀 |
-| `snapshot(Timeout)` | 请求 Ra Snapshot/release cursor；响应成功本身不证明文件已写完 |
+Owner and Lease state is replicated in the same Ra group as Journal events. Public internal APIs include `transition_partition_owner/4`, `partition_owner/2`, `append_if_owner/3`, `append_if_owner_and_lease/4`, `set_lease_fence/4`, `protect_partition/3`, `current_lease_versions/3`, `check_session_lease/2`, `check_c2c_lease/2`, `activate_partition_cutover/7`, and `partition_cutover/2`.
 
-PG 业务写入、事件收据、checkpoint 应在同一事务中提交，提交后才能确认 Journal checkpoint。Snapshot 保存元数据，通过 `live_indexes` 保留所需正文日志。当前没有自动压缩；幂等墓碑在压缩后继续保留，预算耗尽时拒绝新写入。不要在未验证离线补拉、客户端重试和所有消费者合同前启用回收。
+Owner/Lease checks are linearized in the replicated Ra command path. Authentication, signature verification, tenant permissions, and PostgreSQL ownership coordination remain the responsibility of the trusted Backend control plane. The Journal does not make PostgreSQL and Ra one distributed transaction.
 
-`register_consumer` 成功返回 `{ok,Seq}`；重复注册已有名称返回其当前 checkpoint。只要释放过任何历史，新名称就返回 `{error,history_already_released}`。`ack_consumer` 对较旧位置保持原 checkpoint，对超过 head 的位置返回 `checkpoint_ahead`。`compact` 返回 `{ok,ActualThroughSeq}`，受 `max_compact_batch` 限制，调用方需按实际释放位置继续。回收后的 `get_event` 返回封套中的 `{error,event_released}`；同一事件重试 append 仍可返回 duplicate，但不代表正文还可以重放。
+## 生产验收边界 / Production acceptance boundary
 
-旧原型命令/快照明确拒绝并保留原文件；不支持未经验证的在线格式迁移。Journal 不访问 PG，不负责业务授权或任意业务查询。单成员不防主机/磁盘永久损失；同宿主机三 VM 测试不证明三个独立故障域。完整故障验收边界见矩阵。
+WAL-only code selection is not proof of production reliability. Before production claims, validate three-member snapshot installation/recovery, leader change during reads, multi-consumer retention, physical WAL segment reclamation, disk-full/backpressure, host-level durability, Backend projector integration, and the 30-minute PostgreSQL outage/catch-up drill.
 
-## English
-
-### Lifecycle and configuration
-
-Single-member and three-member modes share the public API. `disabled` starts no Journal children, `single` starts one local member, and `cluster` requires exactly three distinct full Erlang node names with a common member list and seed. Each member needs an independent persistent directory.
-
-Initial three-member creation explicitly requires `cluster_allow_bootstrap=true`: start the two non-seeds, then the seed. The seed verifies empty new storage on every member. Public append opens only after member identity registration is synchronized to disk. Keep bootstrap false for restart. Each member recovers independently from its original directory; two existing members can regain quorum without the seed. Missing identity in an existing store or other recovery errors fail closed, never recreate an empty cluster. `server_id/0` returns `member_not_ready` until ready.
-
-Identity validation of a nonempty store runs before the Ra System starts. Existing `names.dets` is inspected read-only with automatic repair disabled, avoiding recovery that ignores logs for unregistered UIDs. The Journal application lifecycle owns this readiness contract. Embedders constructing Ra nodes directly must provide their own durable identity and safe recovery; direct `ra:process_command` calls also bypass admission checks in Journal's public append API.
-
-Relative data directories resolve against BEAM CWD, not the config file location. Ra files are under `<data_dir>/ra` and WAL in `wal`. Use absolute paths and persistent volumes. Dependencies include Ra 3.3.0 and OTP `os_mon`, with no RabbitMQ Server requirement.
-
-The table above lists every configuration key and exact default. Time values are milliseconds; byte budgets are bytes; other capacities are entry counts. Machine limits persist at creation, so environment edits cannot resize an existing machine. Read-byte capacity must cover the largest allowed payload. Required consumers are limited to 32 unique 1–256-byte binaries; no consumers means no compaction. Disk admission defaults off and requires explicit positive directory-byte and nonnegative free-space budgets when enabled. Sampling/Leader admission is not an OS hard quota. Missing/stale measurements or insufficient space reject new writes; the first measurement may not yet be available at startup.
-
-### Events, reads, and acknowledgements
-
-The event example above is the complete six-field top-level schema. Business/authorization metadata goes in opaque binary payloads. Only schema version 1 is supported. The server assigns every sequence.
-
-| API | Contract |
-|---|---|
-| `append(Event[, Timeout])` | Uses `default_timeout` when omitted |
-| `get_event(EventId[, Timeout])` | Quorum-confirmed retained-payload lookup |
-| `read_partition_page(Partition, FromSeq, Limit, Timeout)` | Inclusive partition position; count/byte bounded |
-| `read_page(AfterSeq, Limit, Timeout)` | Exclusive Journal consumer position; preferred for projectors |
-| `read_partition(Partition, FromSeq[, Timeout])` | Complete-result compatibility API; explicitly returns `use_bounded_read_api` rather than silently truncating |
-| `health()` | Ra membership/Leader information, not business/disk/PG health |
-
-Each API has an explicit first `ServerId={ClusterName,Node}` overload. Remote append still checks readiness/disk admission on the actual Leader. Append preserves the Ra envelopes shown above. Format, argument, measurement, and Ra-unavailability failures are also possible. Only allowlisted successful results justify a durable ACK. Timeout means an unknown outcome; query/retry the same event and idempotency key. Conflicting content for a key or reuse of an event ID under a different key is rejected.
-
-ID and partition reads return `{ok,{RaPosition,Result},Leader}`; returned events include `journal_seq` and `partition_seq`. Consumer pages return `{ok,#{events=>Events,next_seq=>Next,first_available_seq=>First,last_seq=>Head}}`. Pass Next for the next page. Byte limits may return fewer than Limit events; compare Next with Head to establish catch-up. Consumer positions belong to one Journal instance, not PostgreSQL `conv_seq` or a cross-cluster total order.
-
-Consumer `AfterSeq` is exclusive. If history is released through `Released`, `AfterSeq < Released` returns `{error,{cursor_expired,Released+1}}`, while equality starts at the first retained event. `AfterSeq > Head` returns `{error,cursor_ahead}`; equality returns an empty page with Next still Head. Partition `FromSeq` is inclusive: at or below that partition's released position it returns `cursor_expired`; beyond the partition head it returns an empty list. Never convert an expired-cursor error into a normal empty result.
-
-### Consumers and reclamation
-
-These APIs also accept an additional first ServerId and normalize results instead of retaining append's full envelope.
-
-| API | Contract |
-|---|---|
-| `register_consumer(Name, Timeout)` | Register a bounded required consumer while respecting released history |
-| `consumer_checkpoint(Name, Timeout)` | Return `{ok,Seq}` |
-| `ack_consumer(Name, Seq, Timeout)` | Monotonically acknowledge durable external side effects, never beyond the Journal head |
-| `compact(ThroughSeq, Timeout)` | Release a bounded contiguous prefix no further than every required consumer's minimum checkpoint |
-| `snapshot(Timeout)` | Request a Ra snapshot/release cursor; response alone does not prove the file has finished writing |
-
-Commit PG business writes, event receipts, and checkpoints in one transaction before acknowledging the Journal checkpoint. Snapshots contain metadata; live indexes retain referenced payload logs. There is no automatic compaction. Deduplication tombstones survive compaction, and exhausting their budget rejects new writes. Establish offline-backfill, client-retry, and all consumer contracts before enabling reclamation.
-
-Successful `register_consumer` returns `{ok,Seq}`; registering an existing name returns its current checkpoint. Once any history is released, a new name returns `{error,history_already_released}`. Acknowledging an older position preserves the existing checkpoint; acknowledging beyond the head returns `checkpoint_ahead`. Compaction returns `{ok,ActualThroughSeq}`, bounded by `max_compact_batch`; callers must continue from the actual released position. After reclamation, `get_event` returns `{error,event_released}` inside its envelope. Retrying the same append can still return duplicate, which does not imply the payload remains replayable.
-
-Old prototype commands/snapshots are explicitly rejected with files preserved; unverified online format migration is unsupported. Journal neither accesses PG nor owns business authorization/general queries. One member cannot survive permanent host/disk loss. Three VMs on one host do not prove three independent failure domains. See the acceptance matrix for the complete tested boundary.
+WAL-only is an architecture decision, not a production reliability claim. The gates above remain required.
