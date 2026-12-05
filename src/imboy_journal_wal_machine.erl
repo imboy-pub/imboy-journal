@@ -21,7 +21,7 @@
 
 %% Ra negotiates the effective version in its log before owner commands can run.
 -spec version() -> pos_integer().
-version() -> 1.
+version() -> 2.
 
 -define(MAX_EPOCH, 16#7fffffffffffffff).
 
@@ -50,20 +50,29 @@ init(Conf) ->
     }.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
-apply(#{machine_version := 1}, {machine_version, 0, 1}, State) ->
+apply(#{machine_version := V}, {machine_version, Old, V}, State)
+    when is_integer(Old), Old >= 0, Old < V, V =< 2 ->
     {State, ok};
 apply(Meta, {append, Event}, State) when is_map(Event) ->
     append_with_owner(Meta, unowned, Event, State);
-apply(#{machine_version := 1} = Meta, {append_if_owner, Epoch, Event}, State)
-    when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
+apply(#{machine_version := V} = Meta, {append_if_owner, Epoch, Event}, State)
+    when V >= 1, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
     append_with_owner(Meta, {active, Epoch}, Event, State);
-apply(#{machine_version := 1}, {append_if_owner, _, _}, State) ->
+apply(#{machine_version := V}, {append_if_owner, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_append}};
-apply(#{machine_version := 1}, {transition_partition_owner, Partition, From, To}, State)
-    when is_binary(Partition), byte_size(Partition) > 0 ->
+apply(#{machine_version := V}, {transition_partition_owner, Partition, From, To}, State)
+    when V >= 1, is_binary(Partition), byte_size(Partition) > 0 ->
     transition_owner(Partition, From, To, State);
-apply(#{machine_version := 1}, {transition_partition_owner, _, _, _}, State) ->
+apply(#{machine_version := V}, {transition_partition_owner, _, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_transition}};
+apply(#{machine_version := 2} = Meta, {set_lease_fence, Key, Version, Status}, State) ->
+    control_result(Meta, imboy_journal_lease:publish(Key, Version, Status, State));
+apply(#{machine_version := 2} = Meta, {protect_partition, P, Tenant}, State) ->
+    control_result(Meta, imboy_journal_lease:protect(P, Tenant, State));
+apply(#{machine_version := 2} = Meta, {current_lease_versions, Aud, Identity}, State) ->
+    control_result(Meta, {State, imboy_journal_lease:current_versions(Aud, Identity, State)});
+apply(#{machine_version := 2} = Meta, {check_lease, Aud, Proof}, State) ->
+    control_result(Meta, {State, imboy_journal_lease:check(Aud, Proof, Meta, State)});
 apply(_Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
     read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
 apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
@@ -73,7 +82,21 @@ apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
 apply(_Meta, _Command, State) ->
     {State, {error, unsupported_command}}.
 
+%% Heartbeats and control-only workloads also need release-cursor opportunities.
+%% The business sequence and machine state remain unchanged by read checks.
+control_result(#{index := Index}, {State, Reply}) ->
+    case Index rem maps:get(snapshot_interval, State, 1000) of
+        0 -> {State, Reply, [{release_cursor, Index, State}]};
+        _ -> {State, Reply}
+    end.
+
 append_with_owner(Meta, Expected, Event, State) ->
+    case imboy_journal_lease:protected(maps:get(partition_key, Event, undefined), State) of
+        true -> {State, {error, authorization_required}};
+        false -> append_owned(Meta, Expected, Event, State)
+    end.
+
+append_owned(Meta, Expected, Event, State) ->
     case validate_event(Event, State) of
         ok ->
             Partition = maps:get(partition_key, Event),

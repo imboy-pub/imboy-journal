@@ -6,6 +6,7 @@
     append/3,
     append_if_owner/3,
     transition_partition_owner/4,
+    current_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     get_event/1,
     get_event/2,
     get_event/3,
@@ -64,6 +65,40 @@ append_if_owner(Event, Epoch, Timeout) ->
 -spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
 transition_partition_owner(Partition, From, To, Timeout) ->
     wal_owner_command({transition_partition_owner, Partition, From, To}, Timeout).
+
+%% Trusted internal callers only. Validate proofs before putting anything in the Ra log.
+-spec set_lease_fence(tuple(), pos_integer(), active | revoked, timeout_ms()) -> term().
+set_lease_fence(Key, Version, Status, Timeout) ->
+    case imboy_journal_lease:valid_control(Key, Version, Status) of
+        true -> wal_owner_command({set_lease_fence, Key, Version, Status}, Timeout);
+        false -> {error, invalid_lease_fence}
+    end.
+
+-spec protect_partition(binary(), binary(), timeout_ms()) -> term().
+protect_partition(Partition, Tenant, Timeout) ->
+    case imboy_journal_lease:valid_binding(Partition, Tenant) of
+        true -> wal_owner_command({protect_partition, Partition, Tenant}, Timeout);
+        false -> {error, invalid_lease_binding}
+    end.
+
+-spec current_lease_versions(session | c2c_send, map(), timeout_ms()) -> term().
+current_lease_versions(Audience, Identity, Timeout) ->
+    case imboy_journal_lease:valid_identity(Audience, Identity) of
+        true -> wal_owner_command({current_lease_versions, Audience, Identity}, Timeout);
+        false -> {error, invalid_lease_identity}
+    end.
+
+-spec check_session_lease(map(), timeout_ms()) -> term().
+check_session_lease(Proof, Timeout) -> check_lease(session, Proof, Timeout).
+
+-spec check_c2c_lease(map(), timeout_ms()) -> term().
+check_c2c_lease(Proof, Timeout) -> check_lease(c2c_send, Proof, Timeout).
+
+check_lease(Aud, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(Aud, Proof) of
+        true -> wal_owner_command({check_lease, Aud, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
 
 wal_owner_command(Command, Timeout) ->
     case storage_engine() of
