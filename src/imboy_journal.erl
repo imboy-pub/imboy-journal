@@ -102,16 +102,27 @@ deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 remaining(infinity) -> infinity;
 remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
-%% Ra stamps a command before replication. Until the commit deadline can be
-%% enforced, never put a leased append in the log, even with a valid proof.
--spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> {error, atom()}.
-append_if_owner_and_lease(Event, Epoch, Proof, _Timeout)
+%% Lease validity is linearized at the replicated Ra command admission
+%% timestamp (Meta.system_time), not at local enqueue or delayed apply time.
+%% A command admitted before expiry may commit after expiry when quorum returns.
+%% Revocation is ordered by the same Ra log: a revocation before this command
+%% rejects it; a revocation after it cannot retroactively revoke the append.
+-spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> term().
+append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
     when is_integer(Epoch), Epoch > 0, is_map(Proof) ->
     case {validate(Event), imboy_journal_lease:valid_proof(c2c_send, Proof)} of
         {ok, true} ->
             case storage_engine() of
                 legacy -> {error, unsupported_storage_engine};
-                wal -> {error, lease_commit_deadline_unavailable}
+                wal ->
+                    with_server(fun(ServerId) ->
+                        append_command(
+                            ServerId,
+                            {append_if_owner_and_lease, Epoch, Proof, Event},
+                            Event,
+                            Timeout
+                        )
+                    end)
             end;
         {{error, _} = Error, _} -> Error;
         {_, false} -> {error, invalid_lease_proof}
