@@ -406,6 +406,7 @@ wait_for_member_systems_until(SystemName, Members, Deadline) ->
     end.
 
 ensure_storage_engine_marker(DataDir, RaDataDir) ->
+    ok = filelib:ensure_dir(filename:join(DataDir, ".keep")),
     Marker = filename:join(DataDir, ".imboy_journal_storage_engine"),
     Engine = application:get_env(imboy_journal, storage_engine, legacy),
     Expected = atom_to_binary(Engine, utf8),
