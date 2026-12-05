@@ -80,7 +80,7 @@ leased_append_uses_replicated_ra_admission_time_test() ->
     %% Same idempotency key after a lost response returns the original sequence.
     {S1, {ok, duplicate, <<"e1">>, ?P, 1}} = run_v5(21, 1999, Command, S1),
     %% A different new message admitted at expiry is not valid and allocates no sequence.
-    ExpiredEvent = ?E#{event_id => <<"e2">>, idempotency_key => <<"m2">>},
+    ExpiredEvent = (?E)#{event_id => <<"e2">>, idempotency_key => <<"m2">>},
     {S1, {error, lease_expired}} =
         run_v5(22, 2000, {append_if_owner_and_lease, 99, Proof, ExpiredEvent}, S1),
     ?assertEqual([{?P, 1}], imboy_journal_wal_machine:query_partitions(S1)),
@@ -88,10 +88,10 @@ leased_append_uses_replicated_ra_admission_time_test() ->
     %% A malformed event cannot claim another producer or another C2C pair.
     {S1, {error, lease_event_identity_mismatch}} =
         run_v5(23, 1999, {append_if_owner_and_lease, 99, Proof,
-                          ?E#{producer_id => <<"999">>}}, S1),
+                          (?E)#{producer_id => <<"999">>}}, S1),
     {S1, {error, lease_event_identity_mismatch}} =
         run_v5(24, 1999, {append_if_owner_and_lease, 99, Proof,
-                          ?E#{partition_key => <<"c2c:101:303">>}}, S1),
+                          (?E)#{partition_key => <<"c2c:101:303">>}}, S1),
     %% The command is unavailable to old negotiated machine versions.
     {S1, {error, unsupported_command}} =
         imboy_journal_wal_machine:apply(
