@@ -7,6 +7,7 @@ three_vms_recover_with_seed_absent_test_() ->
     {timeout, 150, fun three_vms_recover_with_seed_absent/0}.
 
 three_vms_recover_with_seed_absent() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = distribution(),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     Names = [list_to_atom("journal_recovery_" ++ N ++ "_" ++ Suffix)
