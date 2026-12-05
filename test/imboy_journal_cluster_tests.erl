@@ -8,7 +8,6 @@ single_node_cluster_persists_across_system_restart() ->
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     DataDir = filename:join("/tmp", "imboy-journal-eunit-" ++ Suffix),
-    Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("imboy_journal_eunit_system_" ++ Suffix),
     ClusterName = list_to_atom("imboy_journal_eunit_cluster_" ++ Suffix),
     ok = application:set_env(imboy_journal, mode, single),
