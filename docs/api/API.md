@@ -105,6 +105,28 @@ Typical Ra result shape:
 
 **重要：** 超时代表结果未知。必须使用相同幂等键重试；同一逻辑事件不得重新生成幂等键。当前 API 透传 Ra 原始结果，尚未统一归一化所有返回类型。`append/1` 使用配置项 `default_timeout`；`append/2` 使用显式毫秒超时。
 
+### WAL 分区所有权 / WAL partition ownership
+
+可信控制面可通过 `transition_partition_owner(Partition, Expected, Target, Timeout)` 显式接管某个非空 binary 分区键。状态初始为 `unowned`。每个 epoch 为 1 到 9223372036854775807 的整数。一次有效变更返回 `{ok, {ok, Target}, LeaderId}`。有效的三种变更如下。
+
+| 原状态 / Expected | 目标 / Target | 约束 / Rule |
+|---|---|---|
+| `unowned` | `{active, E}` | 首次接管 / First claim |
+| `{active, E}` | `{retired, E}` | 退役当前 epoch / Retire the active epoch |
+| `{retired, E}` | `{active, F}` | `F > E` |
+
+精确重试最近一次成功变更可返回相同结果。其后发生另一变更时，过期请求返回 `partition_owner_mismatch`。退役分区只能采用更大的 epoch 重新接管。控制命令占用 Ra 日志位置，业务序号只随新业务事件增加。每个显式接管的分区永久保存最近一次转换的前后状态，空间随接管过的唯一分区键及其字节数增长。消息 checkpoint、回收和重启保留该记录，普通写入不会创建它。部署方应按所需分区及持久化容量规划接管范围。
+
+`append_if_owner(Event, Epoch, Timeout)` 在 Ra 应用写命令时核对该分区的活动 epoch，随后执行原有幂等及容量检查。成功结果和 `append/2` 相同。已接管分区的普通 append、错误 epoch 的条件 append 及退役期间的全部 append 均返回 `{ok, {error, partition_owner_mismatch}, LeaderId}`，包括重发的旧事件。未接管的分区继续接受普通 append。读取、checkpoint、正文回收及既有去重语义保持有效。超时意味着结果未知，调用方应使用相同事件、幂等键和 epoch 或精确相同的控制变更重试。固定 epoch 的写在所有权已变更后不能作为查收凭据，调用方需要另行核对已提交事件身份。
+
+升级时保持 Ra 3.3.0 默认的全成员机器版本协商。使用原数据目录逐一升级全部成员。有效版本仍为 0 时，现有 append 和旧快照继续工作，这两个新命令返回 `unsupported_command`。Ra 提交版本 1 后，可从原快照和日志恢复并启用接管。此后所有恢复和回滚部署均须使用支持该机器版本的构建，旧版二进制无法安全恢复服务。传统存储引擎返回 `{error, unsupported_storage_engine}`。该接口仅供可信内部 Erlang 调用。Backend 仍须决定租户、用户或设备权限，协调 PostgreSQL 所有权和未决写入，并处理失效授权。两个存储之间没有共同事务。
+
+A trusted control plane can explicitly claim any nonempty binary partition key using `transition_partition_owner(Partition, Expected, Target, Timeout)`. Its initial state is `unowned`. Epochs are integers from 1 through 9223372036854775807. The three valid transitions appear above. A successful transition returns `{ok, {ok, Target}, LeaderId}`. Retrying the exact most recent transition returns the same reply. After another transition, a stale request returns `partition_owner_mismatch`. A retired partition can be claimed only with a higher epoch. Control commands consume a Ra log index. Only new events advance the partition's business sequence. Each explicitly claimed partition permanently retains the previous and current states of its last transition. Storage grows with the number and size of distinct claimed keys. Checkpoints, reclamation and restarts preserve the record. Ordinary appends do not create these records. Size the set of managed partitions for available persistent storage.
+
+`append_if_owner(Event, Epoch, Timeout)` checks the active epoch when Ra applies the write, then runs the existing idempotency and capacity checks. Successful replies match `append/2`. Plain appends to managed partitions, conditional appends with the wrong epoch and all appends during retirement return `{ok, {error, partition_owner_mismatch}, LeaderId}`, including retries of old events. Unmanaged partitions still accept plain appends. Reads, checkpoints, payload reclamation and existing deduplication rules continue to apply. After a timeout the outcome is unknown. Retry the same event, idempotency key and epoch, or exactly the same control transition. If ownership changed, reconcile the committed event's identity separately.
+
+During a rolling upgrade, retain Ra 3.3.0's default all-member machine-version negotiation. Upgrade every member using its original data directory. At effective version 0 existing appends and snapshots work and both new commands return `unsupported_command`. Once Ra commits version 1, the cluster can recover from old snapshots and logs and accept ownership commands. All subsequent recovery and rollback deployments must support the committed machine version. Downgrading to the old binaries cannot safely restore service. The legacy storage engine returns `{error, unsupported_storage_engine}`. Both interfaces are trusted internal Erlang APIs. Backend remains responsible for tenant, user and device permissions, PostgreSQL ownership coordination, outstanding writes and revocation. The two stores have independent commit boundaries.
+
 ### 默认超时 API / Default-timeout API
 
 - `append(Event)`：使用 `default_timeout`。

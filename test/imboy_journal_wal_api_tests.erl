@@ -52,6 +52,7 @@ wal_engine_is_available_through_public_api() ->
         {ok, {_Meta1, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
+        owner_before_restart(),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
 
@@ -60,6 +61,7 @@ wal_engine_is_available_through_public_api() ->
         {ok, {_Meta2, 1}, _} =
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
+        owner_after_restart(),
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
         ok = application:set_env(imboy_journal, storage_engine, legacy),
@@ -76,6 +78,35 @@ wal_engine_is_available_through_public_api() ->
         _ = file:del_dir_r(DataDir),
         restore_env(OldEnv)
     end.
+
+owner_before_restart() ->
+    P = <<"owned">>,
+    A = (event(<<"owned-a">>, <<"owned-a">>))#{partition_key => P},
+    B = (event(<<"owned-b">>, <<"owned-b">>))#{partition_key => P},
+    {ok, {ok, committed, _, P, 1}, _} = imboy_journal:append(A),
+    {ok, {ok, {active, 7}}, _} = imboy_journal:transition_partition_owner(P, unowned, {active, 7}, 5000),
+    {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append(B),
+    {ok, {ok, committed, _, P, 2}, _} = imboy_journal:append_if_owner(B, 7, 5000),
+    ExpectedB = B#{partition_seq => 2},
+    Expected = [A#{partition_seq => 1}, ExpectedB],
+    {ok, {ok, Expected}, _} = imboy_journal:read_partition_page(P, 1, 10, 5000),
+    {ok, {ok, ExpectedB}, _} = imboy_journal:get_event(<<"owned-b">>),
+    {ok, {ok, {retired, 7}}, _} = imboy_journal:transition_partition_owner(P, {active, 7}, {retired, 7}, 5000),
+    {ok, {ok, checkpointed, 2}, _} = imboy_journal:checkpoint(<<"pg_projector">>, P, 2),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(<<"owned-b">>).
+
+owner_after_restart() ->
+    P = <<"owned">>,
+    B = (event(<<"owned-b">>, <<"owned-b">>))#{partition_key => P},
+    C = (event(<<"owned-c">>, <<"owned-c">>))#{partition_key => P},
+    {ok, {ok, {retired, 7}}, _} = imboy_journal:transition_partition_owner(P, {active, 7}, {retired, 7}, 5000),
+    {ok, {error, partition_owner_mismatch}, _} = imboy_journal:transition_partition_owner(P, unowned, {active, 7}, 5000),
+    {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append(C),
+    {ok, {error, partition_owner_mismatch}, _} = imboy_journal:append_if_owner(B, 7, 5000),
+    {ok, {error, {sequence_reclaimed, 2}}, _} = imboy_journal:read_partition_page(P, 1, 10, 5000),
+    {ok, {ok, {active, 9}}, _} = imboy_journal:transition_partition_owner(P, {retired, 7}, {active, 9}, 5000),
+    {ok, {ok, duplicate, _, P, 2}, _} = imboy_journal:append_if_owner(B, 9, 5000),
+    {ok, {ok, committed, _, P, 3}, _} = imboy_journal:append_if_owner(C, 9, 5000).
 
 stop_supervisor(Sup) ->
     Ref = erlang:monitor(process, Sup),

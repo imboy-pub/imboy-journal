@@ -4,6 +4,8 @@
     append/1,
     append/2,
     append/3,
+    append_if_owner/3,
+    transition_partition_owner/4,
     get_event/1,
     get_event/2,
     get_event/3,
@@ -48,6 +50,25 @@ append(ServerId, Event, Timeout) ->
             ra:process_command(ServerId, {append, Event}, Timeout);
         Error ->
             Error
+    end.
+
+-type partition_owner() :: unowned | {active | retired, pos_integer()}.
+
+-spec append_if_owner(event(), pos_integer(), timeout_ms()) -> term().
+append_if_owner(Event, Epoch, Timeout) ->
+    case validate(Event) of
+        ok -> wal_owner_command({append_if_owner, Epoch, Event}, Timeout);
+        Error -> Error
+    end.
+
+-spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
+transition_partition_owner(Partition, From, To, Timeout) ->
+    wal_owner_command({transition_partition_owner, Partition, From, To}, Timeout).
+
+wal_owner_command(Command, Timeout) ->
+    case storage_engine() of
+        legacy -> {error, unsupported_storage_engine};
+        wal -> with_server(fun(ServerId) -> ra:process_command(ServerId, Command, Timeout) end)
     end.
 
 -spec get_event(binary()) -> term().
