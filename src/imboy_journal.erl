@@ -5,6 +5,7 @@
     append/2,
     append/3,
     append_if_owner/3,
+    append_if_owner_and_lease/4,
     transition_partition_owner/4,
     current_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     get_event/1,
@@ -99,6 +100,31 @@ deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 
 remaining(infinity) -> infinity;
 remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
+
+%% Atomically validate the active owner epoch and the C2C authorization lease
+%% in the same committed Ra command that appends the event. A preceding lease
+%% check followed by append is unsafe: revocation may commit between the two.
+-spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> term().
+append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
+    when is_integer(Epoch), Epoch > 0, is_map(Proof) ->
+    case {validate(Event), imboy_journal_lease:valid_proof(c2c_send, Proof)} of
+        {ok, true} ->
+            case storage_engine() of
+                legacy -> {error, unsupported_storage_engine};
+                wal -> with_server(fun(ServerId) ->
+                    append_command(
+                        ServerId,
+                        {append_if_owner_and_lease, Epoch, Proof, Event},
+                        Event,
+                        Timeout
+                    )
+                end)
+            end;
+        {{error, _} = Error, _} -> Error;
+        {_, false} -> {error, invalid_lease_proof}
+    end;
+append_if_owner_and_lease(_, _, _, _) ->
+    {error, invalid_owner_lease_append}.
 
 -spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
 transition_partition_owner(Partition, From, To, Timeout) ->
