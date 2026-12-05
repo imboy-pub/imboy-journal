@@ -1,7 +1,7 @@
 %% Replicated control versions for a single WAL Ra group. Authentication,
 %% signatures and permission evaluation are owned by the trusted caller.
 -module(imboy_journal_lease).
--export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3, ensure_versions/3,
+-export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3, ensure_versions/3, advance_fence/3,
          protect/3, publish/4, check/4, protected/2]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
@@ -107,6 +107,23 @@ valid_identity(Aud, #{tenant := T, actor := U, device := D, session := S} = Iden
             _ -> false
         end;
 valid_identity(_, _) -> false.
+
+-spec advance_fence(tuple(), active | revoked, map()) ->
+    {map(), {ok, pos_integer()} | {error, atom()}}.
+advance_fence(Key, Status, State) ->
+    case valid_control(Key, 1, Status) of
+        false ->
+            {State, {error, invalid_lease_fence}};
+        true ->
+            Fences = maps:get(lease_fences, State, #{}),
+            case maps:get(Key, Fences, {0, active}) of
+                {Version, _Previous} when Version < ?MAX_EPOCH ->
+                    Next = Version + 1,
+                    {State#{lease_fences => Fences#{Key => {Next, Status}}}, {ok, Next}};
+                _ ->
+                    {State, {error, lease_fence_version_exhausted}}
+            end
+    end.
 
 -spec ensure_versions(session | c2c_send, term(), map()) ->
     {map(), {ok, map()} | {error, atom()}}.
