@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
+    branches: [main, feat/mvp03-ordered-lease-checks]
   workflow_dispatch:
 
 permissions:
