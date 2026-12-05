@@ -434,7 +434,7 @@ write_storage_format_marker(Marker, Expected) ->
         {error, Reason} -> {error, {storage_format_marker_write_failed, Reason}}
     end.
 
-machine_config(ClusterName,machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
+machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
     Consumers = application:get_env(imboy_journal, required_consumers, [<<"pg_projector">>]),
     PendingBytes = application:get_env(imboy_journal, max_pending_payload_bytes, 1073741824),
     SnapshotInterval = application:get_env(imboy_journal, snapshot_interval, 1000),
