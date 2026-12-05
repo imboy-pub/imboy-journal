@@ -40,9 +40,10 @@ missing_identity_never_bootstraps_over_acknowledged_log() ->
         %% neither created a new empty identity nor erased acknowledged payloads.
         ok = edit_identity(NamesFile, fun(Table) -> dets:insert(Table, {Cluster, Uid}) end),
         {ok, Sup2} = start_sup(),
-        {ok, {_, {ok, Stored}}, _} = imboy_journal:get_event(<<"ack-before-identity-loss">>, 5000),
-        ?assertEqual(Event, maps:without([partition_seq, journal_seq], Stored)),
-        ?assertMatch({ok, {ok, duplicate, _}, _}, imboy_journal:append(Event, 5000)),
+        {ok, {ok, Stored}, _} = imboy_journal:get_event(<<"ack-before-identity-loss">>, 5000),
+        ?assertEqual(Event#{partition_seq => 1}, Stored),
+        ?assertMatch({ok, {ok, duplicate, <<"ack-before-identity-loss">>, <<"p">>, 1}, _},
+                     imboy_journal:append(Event, 5000)),
         stop_sup(Sup2)
     after
         case whereis(imboy_journal_sup) of undefined -> ok; Pid -> stop_sup(Pid) end,

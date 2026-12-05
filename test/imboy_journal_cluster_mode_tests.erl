@@ -86,7 +86,8 @@ verify_remote_leader_disk_guard(ServerId, LeaderNode) ->
     {ok, _Pid} = rpc:call(LeaderNode, supervisor, start_child, [imboy_journal_sup, Spec]),
     wait_for_disk_sample(LeaderNode, erlang:monotonic_time(millisecond) + 5000),
     ?assertEqual({error, disk_capacity_exceeded}, imboy_journal:append(ServerId, RejectedEvent, 5000)),
-    ?assertMatch({ok, {_, error}, _}, imboy_journal:get_event(ServerId, <<"must-not-enter-log">>, 5000)),
+    ?assertMatch({ok, {error, not_found}, _},
+                 imboy_journal:get_event(ServerId, <<"must-not-enter-log">>, 5000)),
     ok = rpc:call(LeaderNode, application, set_env, [imboy_journal, disk_guard_enabled, false]).
 
 wait_for_disk_sample(Node, Deadline) ->

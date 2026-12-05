@@ -46,9 +46,13 @@ wal_payload_snapshot_restart_and_partition_retention() ->
         {ok, {ok, ReadEvents}, _} =
             imboy_journal:read_partition_page(<<"conversation">>, 1, 10, 5000),
         ?assertEqual(Events, [maps:without([partition_seq], E) || E <- ReadEvents]),
+        {ok, Wal} = ra_system:lookup_name(System, wal),
+        ok = ra_log_wal:force_roll_over(Wal),
         BeforeSnapshot = maps:get(snapshot_index, ra:key_metrics(ServerId)),
+        Deadline = erlang:monotonic_time(millisecond) + 10000,
+        ok = await_segment(ServerId, Deadline),
         ok = imboy_journal:snapshot(5000),
-        _ = await_snapshot(ServerId, BeforeSnapshot),
+        _ = await_snapshot(ServerId, BeforeSnapshot, Deadline),
         stop_supervisor(Sup1),
         ok = ra_system:stop(System),
 
@@ -97,9 +101,16 @@ checkpoint_position(Consumer, Partition) ->
     {ok, {_Meta, Seq}, _} = imboy_journal:checkpoint_position(Consumer, Partition),
     {ok, Seq}.
 
-await_snapshot(ServerId, Previous) ->
-    Deadline = erlang:monotonic_time(millisecond) + 10000,
-    await_snapshot(ServerId, Previous, Deadline).
+await_segment(ServerId, Deadline) ->
+    {ok, #{log := #{num_segments := Count}}, _} = ra:member_overview(ServerId, 1000),
+    case Count > 0 of
+        true -> ok;
+        false ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(20), await_segment(ServerId, Deadline);
+                false -> error(segment_timeout)
+            end
+    end.
 
 await_snapshot(ServerId, Previous, Deadline) ->
     #{snapshot_index := Current} = ra:key_metrics(ServerId),

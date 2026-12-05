@@ -329,9 +329,10 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
     Idempotency = maps:get(idempotency, State),
     Partition = maps:get(partition_key, Event),
     PartitionSeqs = maps:get(partition_seq, State),
-    DedupFull = map_size(Idempotency) >= maps:get(max_dedup_entries, State),
+    DedupFull = map_size(Idempotency) >= maps:get(max_dedup_entries, State, 1000000),
     NewPartition = not maps:is_key(Partition, PartitionSeqs),
-    PartitionFull = NewPartition andalso map_size(PartitionSeqs) >= maps:get(max_partitions, State),
+    PartitionFull = NewPartition andalso
+        map_size(PartitionSeqs) >= maps:get(max_partitions, State, 100000),
     case {PendingCount >= MaxEvents,
           PendingBytes + PayloadBytes =< MaxPendingBytes,
           DedupFull, PartitionFull} of
@@ -357,8 +358,8 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
             },
             Events = maps:put(EventId, Metadata, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
-            Idempotency = maps:put(
-                IdemKey, {EventId, Fingerprint, Partition, Seq}, maps:get(idempotency, State)
+            UpdatedIdempotency = maps:put(
+                IdemKey, {EventId, Fingerprint, Partition, Seq}, Idempotency
             ),
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
@@ -368,7 +369,7 @@ append_new_event(#{index := RaftIndex}, Event, Version, State) ->
                 pending_payload_bytes => PendingBytes + PayloadBytes,
                 events => Events,
                 event_ids => EventIds,
-                idempotency => Idempotency,
+                idempotency => UpdatedIdempotency,
                 partition_seq => maps:put(Partition, Seq, Seqs),
                 partition_index => maps:put(Partition, UpdatedEntries, PartitionIndex)
             },

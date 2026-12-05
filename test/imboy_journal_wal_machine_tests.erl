@@ -22,6 +22,15 @@ duplicate_and_conflict_use_payload_hash_test() ->
     {S1, {error, idempotency_conflict}} =
         imboy_journal_wal_machine:apply(#{index => 3}, {append, E2}, S1).
 
+append_from_snapshot_without_capacity_limits_test() ->
+    Snapshot = maps:without([max_dedup_entries, max_partitions],
+        imboy_journal_wal_machine:init(#{name => test})),
+    Event = event(<<"snapshot-event">>, <<"snapshot-key">>, <<"snapshot-partition">>, <<"body">>),
+    {State, {ok, committed, <<"snapshot-event">>, <<"snapshot-partition">>, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 1}, {append, Event}, Snapshot),
+    ?assertMatch({State, {ok, duplicate, <<"snapshot-event">>, <<"snapshot-partition">>, 1}},
+        imboy_journal_wal_machine:apply(#{index => 2}, {append, Event}, State)).
+
 canonical_retry_survives_upgrade_and_reclaim_test() ->
     Partition = <<"conversation">>,
     Consumer = <<"pg_projector">>,
