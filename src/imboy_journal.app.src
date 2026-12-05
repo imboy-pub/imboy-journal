@@ -50,7 +50,7 @@
       {max_compact_batch, 1000},
       %% 没有必要消费者时禁止回收；checkpoint 不等于客户端已收到消息。
       %% No reclamation without required consumers; a checkpoint is not delivery.
-      {required_consumers, [<<"pg_projector">>]},
+      {required_consumers, []},
 
       %% 预期的默认 Ra 操作等待超时，单位：毫秒（ms）。
       %% append/1、get_event/1 和 read_partition/2 使用此默认值；
