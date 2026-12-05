@@ -65,7 +65,17 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
 
         {FollowerPeer, FollowerName, FollowerNode, FollowerDir} =
-            choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
+            wait_for_identity_file(MemberNode, Path, Deadline) ->
+    case rpc:call(MemberNode, file, read_file_info, [Path], 3000) of
+        {ok, _} -> ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(50), wait_for_identity_file(MemberNode, Path, Deadline);
+                false -> error({member_identity_file_timeout, MemberNode, Path})
+            end
+    end.
+
+choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
                             Peer2, Peer2Name, Node2, Peer2Dir),
         ok = peer:stop(FollowerPeer),
         Event3 = event(<<"wal-cluster-event-3">>, <<"wal-cluster-key-3">>, <<"payload-three">>),
@@ -139,7 +149,7 @@ seed_recovers_original_wal_with_two_live_peers() ->
             ok = rpc:call(Seed, application, load, [imboy_journal]),
             ok = set_journal_env(Seed, System, Cluster, Members, Seed, SeedDir),
             ?assertMatch({error, {imboy_journal, {{shutdown, {failed_to_start_child,
-                imboy_journal_cluster, {existing_member_identity_unavailable,_}}},_}}},
+                imboy_journal_cluster, existing_store_missing_identity}},_}}},
                 rpc:call(Seed, application, ensure_all_started, [imboy_journal])),
             ?assertEqual(undefined, rpc:call(Seed, ra_system, fetch, [System])),
             ok = file:rename(Names ++ ".hold", Names),
@@ -162,6 +172,7 @@ seed_recovers_original_wal_with_two_live_peers() ->
 assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
     Path = filename:join([filename:absname(DataDir), "identity",
                            atom_to_list(ClusterName) ++ ".term"]),
+    ok = wait_for_identity_file(MemberNode, Path, erlang:monotonic_time(millisecond) + 10000),
     {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
     Identity = binary_to_term(Bin, [safe]),
     ?assertEqual(SystemName, maps:get(system, Identity)),
