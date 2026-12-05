@@ -127,6 +127,29 @@ A trusted control plane can explicitly claim any nonempty binary partition key u
 
 During a rolling upgrade, retain Ra 3.3.0's default all-member machine-version negotiation. Upgrade every member using its original data directory. At effective version 0 existing appends and snapshots work and both new commands return `unsupported_command`. Once Ra commits version 1, the cluster can recover from old snapshots and logs and accept ownership commands. All subsequent recovery and rollback deployments must support the committed machine version. Downgrading to the old binaries cannot safely restore service. The legacy storage engine returns `{error, unsupported_storage_engine}`. Both interfaces are trusted internal Erlang APIs. Backend remains responsible for tenant, user and device permissions, PostgreSQL ownership coordination, outstanding writes and revocation. The two stores have independent commit boundaries.
 
+### 有序授权撤销控制与检查 / Ordered authorization control and checks
+
+机器版本 2 为同一个 WAL Ra 组增加受信任的内部控制接口。由已认证、可验证变更来源的 Backend 发布版本。Journal 保存不可回退的版本及 active 或 revoked 状态，不保存权限规则、签名密钥或客户端凭据。未登记、已撤销、版本不符、无多数派或结果未知时，不得授予操作。分区、租户及其全部作用域须位于同一 Ra 组。跨集群切流和多分片撤销需要单独的协议。
+
+| API | 返回和作用 |
+|---|---|
+| `set_lease_fence(Key, V, Status, Timeout)` | 精确重复幂等。新版本须大于旧版本，相同版本换状态、回退版本均失败。Key 为 `{user,T,U}`、`{device,T,U,D}`、`{session,T,U,S}` 或 `{relation,T,U,Peer}`。Status 为 `active` 或 `revoked`。 |
+| `protect_partition(P,T,Timeout)` | 永久绑定租户。此后普通 append 和仅带 owner epoch 的 append 均拒绝。在本版本中，已保护分区没有可授予消息序号的发送接口。不要用此操作开启在线业务切流。 |
+| `current_lease_versions(Aud, Identity, Timeout)` | 在同一个已提交 Ra 命令中读取全部当前的 active 版本，不创建记录。成功返回 `{ok,{ok,Versions},Leader}`。 |
+| `check_session_lease(Proof, Timeout)`、`check_c2c_lease(Proof, Timeout)` | 成功均为 `{ok,ok,Leader}`。只验证单次观察，不创建记录或分配聊天序号。 |
+
+基本 Identity 为 `#{tenant=>T, actor=>U, device=>D, session=>S}`。Aud 为 `session` 时返回版本 `#{actor=>V1, device=>V2, session=>V3}`。Aud 为 `c2c_send` 时 Identity 必须再有 `subject=>Peer`（不同于 actor），Versions 再有 subject、forward、reverse，分别对应对端用户、actor 至对端和逆向关系。基于 Identity 添加 aud、issued_at_ms、expires_at_ms 及 versions 构成 Proof。租户为 1–128 字节，设备和非凭据的不透明会话标识为 1–256 字节，用户 ID、版本和 Unix 毫秒均在 1..2^63−1。Proof 只接受规定的键，两种用途不可互换，租约最长 1,800,000 毫秒。
+
+Backend 验证签名、实际连接身份、授权来源、时钟误差及输出前的有效期。Ra 的日志时间是命令受理时间，`issued_at_ms ≤ system_time < expires_at_ms`。多数提交和接收回复可以发生在到期之后。实测中，租约有效时提交给 leader 的实验消息在失去多数派后超时，到期后恢复多数派才获得业务序号。因此发布接口仅提供控制和检查；通过检查不等同于公开发送授权或准时的消息提交。可信控制面必须同步所有影响账号、会话、设备和关系的变更，并负责版本的单调性。Journal 不从客户提供的版本或旧租约初始化。最多持久保留 1,000,000 个授权作用域及 100,000 个受保护分区，容量耗尽时拒绝新增，已登记项仍能撤销。checkpoint 和消息清理保留版本水位。滚动升级沿用全投票节点协商；在有效版本 0 或 1 时经升级节点发送这些新命令返回 unsupported_command。
+
+Machine version 2 adds trusted control operations in one WAL Ra group. The Backend authenticates the issuer and every control update. The Journal retains monotonic scope versions and active/revoked status. Unknown, revoked or mismatching versions, unavailable quorum and unknown outcomes must fail closed. A partition, its tenant and the required scopes must share one Ra group. Cross-group migrations and revocations require a separate protocol.
+
+The four API families above publish monotonic facts, permanently protect a partition, obtain its active version vector, or check one proof. Exact control retries are idempotent. A repeated version with different status or a lower version is rejected. Protecting a partition rejects both ordinary and owner-only writes. This release provides no message-write path for protected partitions. Do not enable a live traffic cutover with this operation. The version query returns `{ok,{ok,Versions},Leader}` and either proof check returns `{ok,ok,Leader}`. They create no grants and allocate no conversation sequences.
+
+The base identity has tenant, actor, device and session. Session proofs cover actor user, device and session. Send proofs also name a different recipient and cover the recipient account and both directed relation records. Proofs add aud, issued_at_ms, expires_at_ms and versions to the identity. Only the prescribed keys are allowed. Tenant identifiers are 1–128 bytes, device and opaque noncredential session identifiers are 1–256 bytes, and positive user IDs, versions and Unix millisecond timestamps fit signed 64 bits. Session and send audiences are distinct. Maximum TTL is 1,800,000 milliseconds.
+
+The Backend verifies signatures, the actual connection identity, authoritative permissions, bounded clock error and freshness before acting. Ra checks the time recorded on command admission. Quorum commit or delivery of the reply may occur after expiry. A real minority test admitted an experimental write inside its lease and committed it after expiry when the majority returned. These released checks alone cannot authorize a public send or prove a timely message commit. The trusted control plane must order every relevant account, device, session and relation change. Checking an old lease or presenting client-supplied versions never registers a missing scope. At most 1,000,000 scope records and 100,000 protected partitions are retained. Capacity blocks new keys while existing records remain revocable. Checkpoints and payload reclamation preserve these watermarks. During an all-member rolling upgrade, the new operations submitted via an upgraded API return unsupported_command until effective machine version 2.
+
 ### 默认超时 API / Default-timeout API
 
 - `append(Event)`：使用 `default_timeout`。
