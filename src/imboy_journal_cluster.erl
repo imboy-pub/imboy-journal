@@ -119,14 +119,7 @@ start_single_node() ->
                             Machine = machine_config(
                                 ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize
                             ),
-                            case ensure_ra_system(
-                                SystemName, ra_system_config(SystemName, RaDataDir)
-                            ) of
-                                ok ->
-                                    start_single_cluster(SystemName, ClusterName, Machine, DataDir);
-                                {error, _} = Error ->
-                                    Error
-                            end;
+                            start_single_cluster(SystemName, ClusterName, Machine, DataDir);
                         {error, _} = Error ->
                             Error
                     end;
@@ -137,15 +130,83 @@ start_single_node() ->
             Error
     end.
 
-start_single_cluster(SystemName, ClusterName, Machine, DataDir) ->
-    ServerId = {ClusterName, node()},
-    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, [ServerId]) of
-        {ok, [ServerId], []} ->
-            {ok, ServerId, SystemName, DataDir, single, [node()], node()};
-        {ok, Started, NotStarted} ->
-            {error, {single_node_cluster_incomplete, Started, NotStarted}};
-        {error, Reason} ->
-            {error, {ra_cluster_start_failed, Reason}}
+%% Check recovery identity before Ra opens the WAL. Ra may discard entries
+%% whose UID is absent from its directory. Never bootstrap on restart errors.
+start_single_cluster(System, Cluster, Machine, Dir) ->
+    RaDir = filename:join(Dir, "ra"),
+    Server = {Cluster, node()},
+    case single_store(System, Cluster, Dir, RaDir, Server) of
+        {error, _} = Error -> Error;
+        Store ->
+            case ensure_ra_system(System, ra_system_config(System, RaDir)) of
+                ok -> open_single_member(Store, System, Cluster, Machine, Dir, Server);
+                {error, _} = Error -> Error
+            end
+    end.
+
+single_store(System, Cluster, Dir, RaDir, Server) ->
+    case file:list_dir(RaDir) of
+        {ok, []} ->
+            case {file:read_file_info(member_identity_path(Dir, Cluster)), ra_system:fetch(System)} of
+                {{error, enoent}, undefined} -> new;
+                _ -> {error, single_store_missing}
+            end;
+        {ok, Entries} ->
+            %% Releases predating the sidecar have a config under the original
+            %% UID directory. Require exactly one single-voter configuration
+            %% and the same UID in names.dets before admitting that upgrade.
+            MemberDirs = [E || E <- Entries, E =/= "wal", filelib:is_dir(filename:join(RaDir, E))],
+            case MemberDirs of
+                [Name] ->
+                    Uid = list_to_binary(Name),
+                    case ra_log:read_config(filename:join(RaDir, Name)) of
+                        {ok, #{id := Server, cluster_name := Cluster, uid := Uid, initial_members := [Server]}} ->
+                            case verify_member_uid(System, Cluster, RaDir, Uid) of
+                                ok -> check_single_sidecar(Dir, Cluster, System, Server, Uid);
+                                {error, _} = Error -> Error
+                            end;
+                        _ -> {error, single_member_config_mismatch}
+                    end;
+                _ -> {error, ambiguous_single_member_store}
+            end;
+        {error, Reason} -> {error, {data_dir_unavailable, Reason}}
+    end.
+
+check_single_sidecar(Dir, Cluster, System, Server, Uid) ->
+    case file:read_file(member_identity_path(Dir, Cluster)) of
+        {error, enoent} -> existing;
+        {ok, Data} ->
+            try binary_to_term(Data, [safe]) of
+                #{system := System, cluster := Cluster, server_id := Server, uid := Uid,
+                  members := [Member], schema_version := 1} when Member =:= node() -> existing;
+                _ -> {error, single_member_identity_mismatch}
+            catch error:badarg -> {error, single_member_identity_invalid} end;
+        {error, Reason} -> {error, {member_identity_read_failed, Reason}}
+    end.
+
+open_single_member(new, System, Cluster, Machine, Dir, Server) ->
+    case ra:start_cluster(System, Cluster, Machine, [Server]) of
+        {ok, [Server], []} -> activate_single_member(System, Cluster, Dir, Server);
+        Other -> {error, {single_cluster_bootstrap_failed, Other}}
+    end;
+open_single_member(existing, System, Cluster, _Machine, Dir, Server) ->
+    case ra:restart_server(System, Server) of
+        ok -> activate_single_member(System, Cluster, Dir, Server);
+        {error, {already_started, Pid}} when is_pid(Pid) ->
+            activate_single_member(System, Cluster, Dir, Server);
+        {error, Reason} -> {error, {single_member_restart_failed, Reason}}
+    end.
+
+activate_single_member(System, Cluster, Dir, Server) ->
+    case ra_directory:uid_of(System, Cluster) of
+        Uid when is_binary(Uid), byte_size(Uid) > 0 ->
+            Identity = #{system => System, cluster => Cluster, server_id => Server, uid => Uid,
+                         members => [node()], schema_version => 1},
+            case write_member_identity(Identity) of
+                ok -> {ok, Server, System, Dir, single, [node()], node()};
+                {error, _} = Error -> Error
+            end;
+        _ -> {error, single_member_uid_unavailable}
     end.
 
 start_cluster_node() ->
@@ -172,9 +233,7 @@ start_cluster_node() ->
                             Machine = machine_config(
                                 ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize
                             ),
-                            case ensure_ra_system(
-                                SystemName, ra_system_config(SystemName, RaDataDir)
-                            ) of
+                            case prepare_cluster_system(SystemName, ClusterName, DataDir, Members, SeedNode) of
                                 ok ->
                                     start_cluster_member(
                                         SystemName, ClusterName, Machine, DataDir,
@@ -191,6 +250,79 @@ start_cluster_node() ->
             end;
         {error, _} = Error ->
             Error
+    end.
+
+%% Ra's WAL recovery skips unregistered UIDs. Check the seed's persisted
+%% identity before opening Ra; never bootstrap a replacement on ambiguous data.
+prepare_cluster_system(System, Cluster, Dir, Members, Seed) ->
+    RaDir = filename:join(Dir, "ra"),
+    case node() =:= Seed of
+        false -> ensure_ra_system(System, ra_system_config(System, RaDir));
+        true ->
+            case verify_seed_store(System, Cluster, Dir, RaDir, Members) of
+                ok -> ensure_ra_system(System, ra_system_config(System, RaDir));
+                {error, _} = Error -> Error
+            end
+    end.
+
+verify_seed_store(System, Cluster, Dir, RaDir, Members) ->
+    ServerId = {Cluster, node()},
+    case file:read_file(member_identity_path(Dir, Cluster)) of
+        {ok, Bin} ->
+            try binary_to_term(Bin, [safe]) of
+                #{system := System, cluster := Cluster, server_id := ServerId,
+                  uid := Uid, members := Members, schema_version := 1} when is_binary(Uid) ->
+                    %% Require one durable member directory and confirm it binds
+                    %% the same node, UID and boot membership as the sidecar.
+                    case file:list_dir(RaDir) of
+                        {ok, Entries} ->
+                            Dirs = [list_to_binary(E) || E <- Entries, E =/= "wal",
+                                                        filelib:is_dir(filename:join(RaDir, E))],
+                            ConfigDir = filename:join(RaDir, Uid),
+                            case Dirs =:= [Uid] andalso ra_log:read_config(ConfigDir) of
+                                {ok, #{id := ServerId, uid := Uid, cluster_name := Cluster,
+                                       initial_members := Ids}} ->
+                                    case lists:sort(Ids) =:= lists:sort([{Cluster,N} || N <- Members]) of
+                                        true -> verify_member_uid(System, Cluster, RaDir, Uid);
+                                        false -> {error, {ra_member_config_mismatch, ServerId}}
+                                    end;
+                                _ -> {error, {ra_member_config_mismatch, ServerId}}
+                            end;
+                        {error, Reason} -> {error, {data_dir_unavailable, Reason}}
+                    end;
+                _ -> {error, {ra_member_identity_mismatch, ServerId}}
+            catch error:badarg -> {error, {ra_member_identity_corrupt, ServerId}}
+            end;
+        {error, enoent} ->
+            case file:list_dir(RaDir) of
+                {ok, []} -> ok;
+                {ok, _} -> {error, {ra_member_identity_missing_with_existing_data, ServerId}};
+                {error, Reason} -> {error, {data_dir_unavailable, Reason}}
+            end;
+        {error, Reason} -> {error, {ra_member_identity_read_failed, ServerId, Reason}}
+    end.
+
+verify_member_uid(System, Cluster, RaDir, Uid) ->
+    case ra_system:fetch(System) of
+        #{data_dir := RaDir} ->
+            case ra_directory:uid_of(System, Cluster) of
+                Uid -> ok;
+                _ -> {error, existing_member_uid_mismatch}
+            end;
+        undefined ->
+            %% The registered Journal server serializes this read-only probe.
+            Table = imboy_journal_identity_probe,
+            File = filename:join(RaDir, "names.dets"),
+            case dets:open_file(Table, [{file, File}, {access, read}, {repair, false}]) of
+                {ok, Table} ->
+                    try dets:lookup(Table, Cluster) of
+                        [{Cluster, Uid}] -> ok;
+                        _ -> {error, existing_member_uid_mismatch}
+                    after dets:close(Table)
+                    end;
+                {error, Reason} -> {error, {existing_member_identity_unavailable, Reason}}
+            end;
+        _ -> {error, existing_member_directory_mismatch}
     end.
 
 start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNode,
@@ -218,34 +350,40 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                     {error, {ra_member_restart_failed, ServerId, Reason}}
             end;
         true ->
-            case ra:members(ServerId) of
-                {ok, _ExistingMembers, _Leader} ->
-                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                _ ->
-                    case wait_for_member_systems(SystemName, Members, BootstrapTimeout) of
-                        ok ->
-                            case ensure_cluster_mesh(Members, BootstrapTimeout) of
-                                ok ->
-                                    case ra:start_or_restart_cluster(SystemName, ClusterName, Machine, ServerIds) of
-                                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
-                                            case persist_member_identities(SystemName, ClusterName, ServerIds, Members) of
-                                                ok ->
-                                                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                                                {error, _} = IdentityError ->
-                                                    IdentityError
-                                            end;
-                                        {ok, Started, NotStarted} ->
-                                            {error, {cluster_quorum_not_started, Started, NotStarted}};
-                                        {error, Reason} ->
-                                            {error, {ra_cluster_start_failed, Reason}}
-                                    end;
-                                {error, _} = Error ->
-                                    Error
-                            end;
-                        {error, _} = Error ->
-                            Error
-                    end
+            Result = case ra_directory:uid_of(SystemName, ServerId) of
+                Uid when is_binary(Uid) ->
+                    %% The seed is an ordinary voter after bootstrap. Restart
+                    %% only its own server even when both peers remain up.
+                    case ra:restart_server(SystemName, ServerId) of
+                        ok -> ok;
+                        {error, {already_started, Pid}} when is_pid(Pid) -> ok;
+                        {error, Reason} -> {error, {ra_member_restart_failed, ServerId, Reason}}
+                    end;
+                undefined ->
+                    bootstrap_seed(SystemName, ClusterName, Machine, Members, ServerIds, BootstrapTimeout)
+            end,
+            case Result of
+                ok -> {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                {error, _} = Error -> Error
             end
+    end.
+
+bootstrap_seed(System, Cluster, Machine, Members, ServerIds, Timeout) ->
+    %% An empty seed is insufficient proof if a configured peer still owns a member.
+    maybe
+        ok ?= wait_for_member_systems(System, Members, Timeout),
+        ok ?= ensure_cluster_mesh(Members, Timeout),
+        true ?= lists:all(fun(N) ->
+            rpc:call(N, ra_directory, uid_of, [System, Cluster], 1000) =:= undefined
+        end, Members),
+        case ra:start_cluster(System, Cluster, Machine, ServerIds) of
+            {ok, Started, _} when length(Started) >= 2 ->
+                persist_member_identities(System, Cluster, ServerIds, Members);
+            Other -> {error, {ra_cluster_bootstrap_failed, Other}}
+        end
+    else
+        false -> {error, existing_cluster_requires_member_recovery};
+        {error, _} = Error -> Error
     end.
 
 restore_member_from_identity(SystemName, ClusterName, ServerId, Machine,
@@ -320,7 +458,20 @@ persist_member_identities(SystemName, ClusterName, ServerIds, Members) ->
         ServerIds
     ).
 
-write_member_identity(Identity) ->
+write_member_identity(#{system := System, cluster := Cluster, uid := Uid} = Identity) ->
+    %% Sync Ra's name-to-UID mapping before publishing the matching sidecar.
+    %% A SIGKILL immediately after bootstrap must leave both readable.
+    case ra_directory:uid_of(System, Cluster) of
+        Uid ->
+            {ok, Table} = ra_system:lookup_name(System, directory_rev),
+            case dets:sync(Table) of
+                ok -> persist_member_identity(Identity);
+                {error, Reason} -> {error, {ra_member_uid_sync_failed, Reason}}
+            end;
+        _ -> {error, ra_member_uid_mismatch}
+    end.
+
+persist_member_identity(Identity) ->
     DataDir = application:get_env(imboy_journal, data_dir, "data/imboy_journal"),
     ClusterName = application:get_env(imboy_journal, cluster_name, imboy_journal),
     Path = member_identity_path(filename:absname(DataDir), ClusterName),
