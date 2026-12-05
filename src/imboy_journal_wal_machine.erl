@@ -112,7 +112,10 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
         ]);
         false -> undefined
     end,
-    IdentityMatches = maps:get(producer_id, Event, undefined) =:= integer_to_binary(Actor)
+    IdentityMatches = imboy_journal_lease:valid_proof(c2c_send, Proof)
+        andalso is_integer(Actor) andalso Actor > 0
+        andalso is_integer(Subject) andalso Subject > 0
+        andalso maps:get(producer_id, Event, undefined) =:= integer_to_binary(Actor)
         andalso Partition =:= ExpectedPartition,
     case IdentityMatches of
         false -> {State, {error, lease_event_identity_mismatch}};
