@@ -5,6 +5,7 @@ three_member_wal_checkpoint_and_follower_restart_test_() ->
     {timeout, 180, fun three_member_wal_checkpoint_and_follower_restart/0}.
 
 three_member_wal_checkpoint_and_follower_restart() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
     EnvKeys = [storage_engine, mode, ra_system, cluster_name, cluster_members,
                cluster_seed_node, cluster_bootstrap_timeout, data_dir,
@@ -106,6 +107,7 @@ seed_recovers_original_wal_with_two_live_peers_test_() ->
     {timeout, 90, fun seed_recovers_original_wal_with_two_live_peers/0}.
 
 seed_recovers_original_wal_with_two_live_peers() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
     Suffix = os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive])),
     System = list_to_atom("seed_recovery_system_" ++ Suffix),
