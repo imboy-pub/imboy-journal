@@ -230,6 +230,7 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
         {cluster_members, Members},
         {cluster_seed_node, SeedNode},
         {cluster_bootstrap_timeout, 30000},
+        {cluster_allow_bootstrap, Node =:= SeedNode},
         {data_dir, DataDir},
         {max_events, 1000},
         {max_payload_bytes, 4096},
