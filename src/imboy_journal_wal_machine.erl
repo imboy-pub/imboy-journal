@@ -58,6 +58,14 @@ apply(Meta, {append, Event}, State) when is_map(Event) ->
 apply(#{machine_version := V} = Meta, {append_if_owner, Epoch, Event}, State)
     when V >= 1, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
     append_with_owner(Meta, {active, Epoch}, Event, State);
+apply(#{machine_version := V} = Meta,
+      {append_if_owner_and_lease, Epoch, Proof, Event}, State)
+    when V >= 2, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_map(Proof), is_map(Event) ->
+    append_if_owner_and_lease(Meta, Epoch, Proof, Event, State);
+apply(#{machine_version := V}, {append_if_owner_and_lease, _, _, _}, State)
+    when V >= 2 ->
+    {State, {error, invalid_owner_lease_append}};
 apply(#{machine_version := V}, {append_if_owner, _, _}, State) when V >= 1 ->
     {State, {error, invalid_owner_append}};
 apply(#{machine_version := V}, {transition_partition_owner, Partition, From, To}, State)
@@ -88,6 +96,25 @@ control_result(#{index := Index}, {State, Reply}) ->
     case Index rem maps:get(snapshot_interval, State, 1000) of
         0 -> {State, Reply, [{release_cursor, Index, State}]};
         _ -> {State, Reply}
+    end.
+
+append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
+    Partition = maps:get(partition_key, Event, undefined),
+    Owners = maps:get(partition_owners, State, #{}),
+    Bindings = maps:get(lease_partitions, State, #{}),
+    Tenant = maps:get(tenant, Proof, undefined),
+    case maps:get(Partition, Owners, {undefined, unowned}) of
+        {_From, {active, Epoch}} ->
+            case maps:get(Partition, Bindings, undefined) of
+                Tenant when is_binary(Tenant), byte_size(Tenant) > 0 ->
+                    case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
+                        ok -> append_event(Meta, Event, State);
+                        {error, _} = Error -> {State, Error}
+                    end;
+                _ -> {State, {error, lease_partition_binding_mismatch}}
+            end;
+        _ ->
+            {State, {error, partition_owner_mismatch}}
     end.
 
 append_with_owner(Meta, Expected, Event, State) ->
