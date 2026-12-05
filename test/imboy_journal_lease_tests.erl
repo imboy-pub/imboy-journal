@@ -11,6 +11,10 @@ run_v5(Index, AdmissionTime, C, S) ->
     imboy_journal_wal_machine:apply(
         #{machine_version=>5,index=>Index,system_time=>AdmissionTime}, C, S
     ).
+run_v6(Index, AdmissionTime, C, S) ->
+    imboy_journal_wal_machine:apply(
+        #{machine_version=>6,index=>Index,system_time=>AdmissionTime}, C, S
+    ).
 initial() -> imboy_journal_wal_machine:init(#{name=>lease}).
 identity() -> #{tenant=>?T, actor=>101, device=><<"D1">>, session=><<"S1">>, subject=>202}.
 versions() -> #{actor=>1,subject=>2,device=>3,session=>4,forward=>5,reverse=>6}.
@@ -150,6 +154,32 @@ retained_draft_entry_can_be_read_after_lease_revocation_test() ->
     ?assertEqual([{send_msg, self(), {imboy_journal_wal_reply, Ref,
                                      {error, wal_log_entry_identity_mismatch}}}],
                  ReadPage([Other])).
+
+
+partition_cutover_mapping_is_replicated_with_owner_test() ->
+    S0 = initial(),
+    Command = {activate_partition_cutover, ?P, ?T, 99, 1, 44, 43},
+    {S1, {ok, Mapping}} = run_v6(40, 1000, Command, S0),
+    ?assertEqual(#{partition_key => ?P, tenant => ?T, cutover_epoch => 99,
+                   journal_start_seq => 1, conv_start_seq => 44,
+                   legacy_high_water_seq => 43}, Mapping),
+    {S1, {ok, Mapping}} = run_v6(41, 1001, Command, S1),
+    {S1, {ok, Mapping}} =
+        run_v6(42, 1002, {partition_cutover, ?P}, S1),
+    {S1, {ok, {active, 99}}} =
+        run_v6(43, 1003, {partition_owner, ?P}, S1),
+    {S1, {error, cutover_mapping_conflict}} =
+        run_v6(44, 1004,
+               {activate_partition_cutover, ?P, ?T, 99, 1, 45, 44}, S1),
+    {S1, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(
+            #{machine_version=>5,index=>45,system_time=>1005}, Command, S1),
+    {S1, {error, invalid_cutover_sequence_origin}} =
+        run_v6(46, 1006,
+               {activate_partition_cutover, <<"c2c:101:303">>, ?T, 100, 1, 44, 43}, S1),
+    {S1, {error, invalid_cutover_mapping}} =
+        run_v6(47, 1007,
+               {activate_partition_cutover, ?P, ?T, 100, 2, 44, 43}, S1).
 
 partition_owner_read_requires_negotiated_version_four_test() ->
     S0 = initial(),
