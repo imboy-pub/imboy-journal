@@ -50,7 +50,7 @@ append(Event, Timeout) ->
     with_server(fun(ServerId) -> append(ServerId, Event, Timeout) end).
 
 -spec append(server_id(), event(), timeout_ms()) -> term().
-append(ServerId, Event, Timeout) when is_integer(Timeout), Timeout > 0 ->
+append(ServerId, Event, Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     case validate(Event) of
         ok -> append_command(ServerId, {append, Event}, Event, Timeout);
         Error -> Error
@@ -73,7 +73,7 @@ append_if_owner(Event, Epoch, Timeout) ->
     end.
 
 append_command_for_server(Command, Event, Timeout)
-    when is_integer(Timeout), Timeout > 0 ->
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     with_server(fun(ServerId) -> append_command(ServerId, Command, Event, Timeout) end);
 append_command_for_server(_Command, _Event, _Timeout) ->
     {error, invalid_timeout}.
@@ -138,7 +138,7 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
 append_if_owner_and_lease(_, _, _, _) ->
     {error, invalid_owner_lease_append}.
 
-%% Ownership is a routing fence%% Ownership is a routing fence. A minority or an older machine must never
+%% Ownership is a routing fence. A minority or an older machine must never
 %% answer "unowned" and send the caller to a second writer.
 -spec partition_owner(binary(), timeout_ms()) -> term().
 partition_owner(Partition, Timeout)
@@ -206,10 +206,11 @@ check_lease(Aud, Proof, Timeout) ->
         false -> {error, invalid_lease_proof}
     end.
 
-wal_owner_command(Command, Timeout) ->
+wal_owner_command(Command, Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     with_server(fun(ServerId) ->
         safe_call(fun() -> ra:process_command(ServerId, Command, Timeout) end)
-    end).
+    end);
+wal_owner_command(_, _) -> {error, invalid_timeout}.
 
 -spec get_event(binary()) -> term().
 get_event(EventId) ->
@@ -251,7 +252,7 @@ snapshot(Timeout) -> with_server(fun(ServerId) -> snapshot(ServerId, Timeout) en
 -spec snapshot(server_id(), timeout_ms()) -> term().
 snapshot(ServerId, Timeout) -> command(ServerId, snapshot, Timeout).
 
-command(ServerId, Command, Timeout) when is_integer(Timeout), Timeout > 0 ->
+command(ServerId, Command, Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     normalize_command(safe_call(fun() -> ra:process_command(ServerId, Command, Timeout) end));
 command(_ServerId, _Command, _Timeout) -> {error, invalid_timeout}.
 
@@ -267,7 +268,7 @@ checkpoint(ConsumerId, Partition, ThroughSeq) ->
 
 -spec checkpoint(binary(), binary(), non_neg_integer(), timeout_ms()) -> term().
 checkpoint(ConsumerId, Partition, ThroughSeq, Timeout)
-    when is_integer(Timeout), Timeout > 0 ->
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     with_server(fun(ServerId) ->
         safe_call(fun() ->
             ra:process_command(ServerId, {checkpoint, ConsumerId, Partition, ThroughSeq}, Timeout)
@@ -307,11 +308,11 @@ overview() ->
     end).
 
 wal_read_command(ServerId, CommandFun, Timeout)
-    when is_integer(Timeout), Timeout > 0 ->
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     Deadline = deadline(Timeout),
     Ref = make_ref(),
     Command = CommandFun(Ref),
-    case ra:process_command(ServerId, Command, Timeout) of
+    case safe_call(fun() -> ra:process_command(ServerId, Command, Timeout) end) of
         {ok, {ok, read_accepted}, _Leader} ->
             receive
                 {imboy_journal_wal_reply, Ref, Result} ->
@@ -334,7 +335,7 @@ health() ->
 
 -spec health(server_id()) -> term().
 health(ServerId) ->
-    ra:members(ServerId).
+    safe_call(fun() -> ra:members(ServerId) end).
 
 -spec default_timeout() -> timeout_ms().
 default_timeout() ->

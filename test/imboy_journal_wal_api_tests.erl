@@ -32,7 +32,8 @@ wal_machine_is_available_through_public_api() ->
         {ok, Sup1} = imboy_journal_sup:start_link(),
         unlink(Sup1),
         {ok, {ok, committed, <<"api-event-1">>, <<"conversation-1">>, 1}, _} =
-            imboy_journal:append(Event),
+            imboy_journal:append(Event, infinity),
+        ?assertEqual({error, invalid_timeout}, imboy_journal:partition_owner(<<"conversation-1">>, bad)),
         {ok, {_PartitionMeta, [{<<"conversation-1">>, 1}]}, _} =
             imboy_journal:list_partitions(),
         {ok, {_OverviewMeta, Overview}, _OverviewLeader} = imboy_journal:overview(),
