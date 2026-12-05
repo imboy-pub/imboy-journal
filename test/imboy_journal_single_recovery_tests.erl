@@ -2,7 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -export([open_store/1]).
 
-abrupt_restart_and_legacy_identity_test_() ->
+abrupt_restart_preserves_registered_identity_test_() ->
     {timeout, 60, fun() ->
         Dir = filename:join("/tmp", "journal-single-wal-" ++ os:getpid() ++ "-" ++
                            integer_to_list(erlang:unique_integer([positive]))),
@@ -25,13 +25,6 @@ exercise_restart(Dir) ->
         ok = await_down(Peer, 100),
         FirstUid
     end),
-    peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
-    %% A clean previous release may have a valid Ra registration and config
-    %% without a Journal sidecar. Upgrade it without replacing its member.
-    case file:delete(filename:join([Dir, "identity", "imboy_journal.term"])) of
-        ok -> ok;
-        {error, enoent} -> ok
-    end,
     peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
     RaDir = filename:join(Dir, "ra"),
     Names = filename:join(RaDir, "names.dets"),

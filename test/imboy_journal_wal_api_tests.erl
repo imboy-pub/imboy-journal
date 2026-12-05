@@ -1,10 +1,10 @@
 -module(imboy_journal_wal_api_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-wal_engine_is_available_through_public_api_test_() ->
-    {timeout, 90, fun wal_engine_is_available_through_public_api/0}.
+wal_machine_is_available_through_public_api_test_() ->
+    {timeout, 90, fun wal_machine_is_available_through_public_api/0}.
 
-wal_engine_is_available_through_public_api() ->
+wal_machine_is_available_through_public_api() ->
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("imboy_journal_wal_api_system_" ++ Suffix),

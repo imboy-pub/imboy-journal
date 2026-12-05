@@ -345,11 +345,11 @@ validate_existing_uid(_) -> {error, existing_store_missing_identity}.
 
 prepare_ra_system(SystemName, ClusterName, RaDataDir) ->
     case ensure_storage_format_marker(filename:dirname(RaDataDir), RaDataDir) of
-        ok -> prepare_ra_system_after_engine_check(SystemName, ClusterName, RaDataDir);
+        ok -> prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir);
         Error -> Error
     end.
 
-prepare_ra_system_after_engine_check(SystemName, ClusterName, RaDataDir) ->
+prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir) ->
     case record_store_state(SystemName, ClusterName, RaDataDir) of
         ok ->
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of

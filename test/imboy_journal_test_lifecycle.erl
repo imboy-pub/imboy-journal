@@ -2,7 +2,7 @@
 -export([stop_journal/0]).
 
 %% EUnit modules share one VM. Never let a previous fixture's Journal
-%% singleton select a different storage engine for the next fixture.
+%% singleton leak stale Ra state into the next fixture.
 -spec stop_journal() -> ok.
 stop_journal() ->
     case lists:keymember(imboy_journal, 1, application:which_applications()) of
