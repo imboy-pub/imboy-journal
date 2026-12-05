@@ -1,7 +1,7 @@
 %% Replicated control versions for a single WAL Ra group. Authentication,
 %% signatures and permission evaluation are owned by the trusted caller.
 -module(imboy_journal_lease).
--export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3,
+-export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3, ensure_versions/3,
          protect/3, publish/4, check/4, protected/2]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
@@ -107,6 +107,35 @@ valid_identity(Aud, #{tenant := T, actor := U, device := D, session := S} = Iden
             _ -> false
         end;
 valid_identity(_, _) -> false.
+
+-spec ensure_versions(session | c2c_send, term(), map()) ->
+    {map(), {ok, map()} | {error, atom()}}.
+ensure_versions(Aud, Identity, State) ->
+    case valid_identity(Aud, Identity) of
+        false -> {State, {error, invalid_lease_identity}};
+        true ->
+            Keys = keys(Aud, Identity),
+            case ensure_keys(Keys, maps:get(lease_fences, State, #{}), #{}) of
+                {ok, Fences, Versions} ->
+                    {State#{lease_fences => Fences}, {ok, Versions}};
+                {error, Reason} ->
+                    {State, {error, Reason}}
+            end
+    end.
+
+ensure_keys([], Fences, Versions) ->
+    {ok, Fences, Versions};
+ensure_keys([{Name, Key} | Rest], Fences, Versions) ->
+    case maps:find(Key, Fences) of
+        {ok, {V, active}} ->
+            ensure_keys(Rest, Fences, Versions#{Name => V});
+        {ok, {_V, revoked}} ->
+            {error, lease_fence_mismatch};
+        error when map_size(Fences) >= ?MAX_SCOPES ->
+            {error, lease_capacity_exceeded};
+        error ->
+            ensure_keys(Rest, Fences#{Key => {1, active}}, Versions#{Name => 1})
+    end.
 
 -spec current_versions(session | c2c_send, term(), map()) -> {ok, map()} | {error, atom()}.
 current_versions(Aud, Identity, State) ->
