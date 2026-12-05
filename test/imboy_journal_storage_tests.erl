@@ -10,6 +10,7 @@ payload_log_snapshot_restart_and_retention_test_() ->
     {timeout, 60, fun payload_log_snapshot_restart_and_retention/0}.
 
 payload_log_snapshot_restart_and_retention() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     System = list_to_atom("imboy_journal_storage_test_" ++ Suffix),
@@ -28,6 +29,7 @@ payload_log_snapshot_restart_and_retention() ->
                      log_init_args => #{uid => Uid, min_snapshot_interval => 0},
                      machine => {module, imboy_journal_machine, MachineConfig}},
     OriginalPayloadLimit = application:get_env(imboy_journal, max_payload_bytes),
+    OriginalStorageEngine = application:get_env(imboy_journal, storage_engine),
     ok = application:set_env(imboy_journal, max_payload_bytes, 65536),
     ok = application:set_env(imboy_journal, storage_engine, legacy),
     try
@@ -93,6 +95,10 @@ payload_log_snapshot_restart_and_retention() ->
         {ok, #{events := [#{journal_seq := 4}]}} = imboy_journal:read_page(ServerId, 3, 10, 5000),
         ?assertEqual({error, cursor_ahead}, imboy_journal:read_page(ServerId, 5, 10, 5000))
     after
+        case OriginalStorageEngine of
+            undefined -> application:unset_env(imboy_journal, storage_engine);
+            {ok, Engine} -> application:set_env(imboy_journal, storage_engine, Engine)
+        end,
         case OriginalPayloadLimit of
             undefined -> application:unset_env(imboy_journal, max_payload_bytes);
             {ok, Limit} -> application:set_env(imboy_journal, max_payload_bytes, Limit)
