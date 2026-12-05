@@ -7,6 +7,10 @@
              event_id=><<"e1">>, idempotency_key=><<"m1">>, producer_id=><<"101">>, payload=><<"opaque">>}).
 
 run(C,S) -> imboy_journal_wal_machine:apply(#{machine_version=>2,index=>10,system_time=>1000},C,S).
+run_v5(Index, AdmissionTime, C, S) ->
+    imboy_journal_wal_machine:apply(
+        #{machine_version=>5,index=>Index,system_time=>AdmissionTime}, C, S
+    ).
 initial() -> imboy_journal_wal_machine:init(#{name=>lease}).
 identity() -> #{tenant=>?T, actor=>101, device=><<"D1">>, session=><<"S1">>, subject=>202}.
 versions() -> #{actor=>1,subject=>2,device=>3,session=>4,forward=>5,reverse=>6}.
@@ -65,24 +69,56 @@ mixed_machine_test() ->
     {S,ok}=run({machine_version,1,2},S),
     {S,{error,lease_fence_mismatch}}=run({check_lease,c2c_send,proof()},S).
 
-queued_lease_append_cannot_allocate_a_business_sequence_test() ->
-    S = new_state(),
+leased_append_uses_replicated_ra_admission_time_test() ->
+    S0 = new_state(),
     Proof = proof(),
     Command = {append_if_owner_and_lease, 99, Proof, ?E},
-    lists:foreach(fun(Version) ->
-        lists:foreach(fun(RecordedTime) ->
-            Meta = #{machine_version => Version, index => 20, system_time => RecordedTime},
-            %% The leader can stamp a request at 1000, then recover quorum after
-            %% expiry at 2000. Replay has only the original admission timestamp.
-            {S, {error, unsupported_command}} =
-                imboy_journal_wal_machine:apply(Meta, Command, S),
-            {S, {error, unsupported_command}} = imboy_journal_wal_machine:apply(
-                Meta, {append_if_owner_and_lease, 99, Proof, maps:remove(payload, ?E)}, S
-            )
-        end, [1000, 2000])
-    end, [0, 1, 2, 3, 4]),
-    ?assertEqual([], imboy_journal_wal_machine:query_partitions(S)),
-    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S)).
+    %% Ra records Meta.system_time when the command is admitted to its log.
+    %% The command may only be applied after quorum recovers and wall time has
+    %% passed expiry; replay still sees the immutable admission timestamp 1999.
+    {S1, {ok, committed, <<"e1">>, ?P, 1}} = run_v5(20, 1999, Command, S0),
+    %% Same idempotency key after a lost response returns the original sequence.
+    {S1, {ok, duplicate, <<"e1">>, ?P, 1}} = run_v5(21, 1999, Command, S1),
+    %% Admission at expiry is not valid, and must not allocate a sequence.
+    {S1, {error, lease_expired}} = run_v5(22, 2000, Command, S1),
+    ?assertEqual([{?P, 1}], imboy_journal_wal_machine:query_partitions(S1)),
+    ?assertEqual([20], imboy_journal_wal_machine:live_indexes(S1)),
+    %% A malformed event cannot claim another producer or another C2C pair.
+    {S1, {error, lease_event_identity_mismatch}} =
+        run_v5(23, 1999, {append_if_owner_and_lease, 99, Proof,
+                          ?E#{producer_id => <<"999">>}}, S1),
+    {S1, {error, lease_event_identity_mismatch}} =
+        run_v5(24, 1999, {append_if_owner_and_lease, 99, Proof,
+                          ?E#{partition_key => <<"c2c:101:303">>}}, S1),
+    %% The command is unavailable to old negotiated machine versions.
+    {S1, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(
+            #{machine_version=>4,index=>25,system_time=>1999}, Command, S1
+        ).
+
+revocation_order_is_defined_by_the_same_ra_log_test() ->
+    S0 = new_state(),
+    Proof = proof(),
+    Command = {append_if_owner_and_lease, 99, Proof, ?E},
+    %% Append at index 20 precedes revocation at index 21: it remains committed.
+    {S1, {ok, committed, <<"e1">>, ?P, 1}} = run_v5(20, 1999, Command, S0),
+    Forward = {relation, ?T, 101, 202},
+    {S2, ok} = run({set_lease_fence, Forward, 6, revoked}, S1),
+    {S2, {ok, duplicate, <<"e1">>, ?P, 1}} = run_v5(22, 1999, Command, S2),
+    %% If revocation is earlier in the Ra log, the same admitted-time proof is rejected.
+    {R1, ok} = run({set_lease_fence, Forward, 6, revoked}, S0),
+    {R1, {error, lease_fence_mismatch}} = run_v5(21, 1999, Command, R1),
+    ?assertEqual([], imboy_journal_wal_machine:query_partitions(R1)).
+
+lease_append_fails_closed_on_owner_or_tenant_mismatch_test() ->
+    S0 = new_state(),
+    Proof = proof(),
+    Command = {append_if_owner_and_lease, 98, Proof, ?E},
+    {S0, {error, partition_owner_mismatch}} = run_v5(20, 1999, Command, S0),
+    {S0, {error, lease_partition_binding_mismatch}} =
+        run_v5(21, 1999,
+               {append_if_owner_and_lease, 99, Proof#{tenant => <<"other">>, versions => versions()}, ?E},
+               S0).
 
 retained_draft_entry_can_be_read_after_lease_revocation_test() ->
     E = ?E,
