@@ -58,7 +58,7 @@ append(ServerId, Event, Timeout) when is_integer(Timeout), Timeout > 0 ->
 append(_ServerId, _Event, _Timeout) ->
     {error, invalid_timeout}.
 
-safe_call(Fun) ->safe_call(Fun) ->
+safe_call(Fun) ->
     try Fun()
     catch exit:Reason -> {error, {journal_unavailable, Reason}}
     end.
@@ -99,11 +99,6 @@ append_command(ServerId, Command, Event, Timeout) ->
             end;
         {ok, {error, _} = Error, _Leader} -> Error;
         Other -> Other
-    end.
-
-verify_historical_retry(ServerId,verify_historical_retry(ServerId, Event, Deadline, Result)
-            end;
-        Result -> Result
     end.
 
 verify_historical_retry(ServerId, #{event_id := Id, partition_key := P} = Event, Deadline, Fallback) ->
