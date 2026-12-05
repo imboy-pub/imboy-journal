@@ -3,6 +3,7 @@
 
 -export([
     init/1,
+    version/0,
     apply/3,
     query_event_metadata/2,
     query_partition_metadata/4,
@@ -17,6 +18,12 @@
 -define(DEFAULT_MAX_PAYLOAD_BYTES, 1048576).
 -define(DEFAULT_MAX_READ_PAGE_SIZE, 1000).
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
+
+%% Ra negotiates the effective version in its log before owner commands can run.
+-spec version() -> pos_integer().
+version() -> 1.
+
+-define(MAX_EPOCH, 16#7fffffffffffffff).
 
 %% Prototype state deliberately excludes event payload binaries.
 -spec init(map()) -> map().
@@ -43,11 +50,20 @@ init(Conf) ->
     }.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
+apply(#{machine_version := 1}, {machine_version, 0, 1}, State) ->
+    {State, ok};
 apply(Meta, {append, Event}, State) when is_map(Event) ->
-    case validate_event(Event, State) of
-        ok -> append_event(maps:get(index, Meta), Event, State);
-        {error, _} = Error -> {State, Error}
-    end;
+    append_with_owner(Meta, unowned, Event, State);
+apply(#{machine_version := 1} = Meta, {append_if_owner, Epoch, Event}, State)
+    when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
+    append_with_owner(Meta, {active, Epoch}, Event, State);
+apply(#{machine_version := 1}, {append_if_owner, _, _}, State) ->
+    {State, {error, invalid_owner_append}};
+apply(#{machine_version := 1}, {transition_partition_owner, Partition, From, To}, State)
+    when is_binary(Partition), byte_size(Partition) > 0 ->
+    transition_owner(Partition, From, To, State);
+apply(#{machine_version := 1}, {transition_partition_owner, _, _, _}, State) ->
+    {State, {error, invalid_owner_transition}};
 apply(_Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
     read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
 apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
@@ -56,6 +72,49 @@ apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
 apply(_Meta, _Command, State) ->
     {State, {error, unsupported_command}}.
+
+append_with_owner(Meta, Expected, Event, State) ->
+    case validate_event(Event, State) of
+        ok ->
+            Partition = maps:get(partition_key, Event),
+            Owners = maps:get(partition_owners, State, #{}),
+            case maps:get(Partition, Owners, {undefined, unowned}) of
+                {_From, Expected} ->
+                    append_event(maps:get(index, Meta), Event, State);
+                _ ->
+                    {State, {error, partition_owner_mismatch}}
+            end;
+        {error, _} = Error ->
+            {State, Error}
+    end.
+
+transition_owner(Partition, From, To, State) ->
+    Owners = maps:get(partition_owners, State, #{}),
+    case valid_transition(From, To) of
+        false ->
+            {State, {error, invalid_owner_transition}};
+        true ->
+            case maps:get(Partition, Owners, {undefined, unowned}) of
+                {From, To} ->
+                    {State, {ok, To}};
+                {_, From} ->
+                    NextOwners = Owners#{Partition => {From, To}},
+                    {State#{partition_owners => NextOwners}, {ok, To}};
+                _ ->
+                    {State, {error, partition_owner_mismatch}}
+            end
+    end.
+
+valid_transition(unowned, {active, Epoch}) ->
+    valid_epoch(Epoch);
+valid_transition({active, Epoch}, {retired, Epoch}) ->
+    valid_epoch(Epoch);
+valid_transition({retired, Old}, {active, New}) ->
+    valid_epoch(Old) andalso valid_epoch(New) andalso New > Old;
+valid_transition(_, _) ->
+    false.
+
+valid_epoch(Epoch) -> is_integer(Epoch) andalso Epoch > 0 andalso Epoch =< ?MAX_EPOCH.
 
 read_event(_Meta, EventId, ReplyTo, Ref, State)
     when is_binary(EventId), is_pid(ReplyTo), is_reference(Ref) ->
@@ -239,6 +298,12 @@ decode_append_commands(
     [{Seq, EventId} | Positions],
     Acc
 ) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_if_owner, Epoch, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(_Commands, _Positions, _Acc) ->
     {error, wal_log_entry_identity_mismatch}.
