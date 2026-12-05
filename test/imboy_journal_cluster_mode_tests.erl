@@ -5,6 +5,7 @@ cluster_mode_bootstraps_and_keeps_quorum_test_() ->
     {timeout, 120, fun cluster_mode_bootstraps_and_keeps_quorum/0}.
 
 cluster_mode_bootstraps_and_keeps_quorum() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     SystemName = list_to_atom("journal_app_system_" ++ Suffix),
