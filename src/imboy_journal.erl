@@ -48,7 +48,7 @@ append(Event, Timeout) ->
 append(ServerId, Event, Timeout) ->
     case validate(Event) of
         ok ->
-            ra:process_command(ServerId, {append, Event}, Timeout);
+            append_command(ServerId, {append, Event}, Event, Timeout);
         Error ->
             Error
     end.
@@ -58,9 +58,47 @@ append(ServerId, Event, Timeout) ->
 -spec append_if_owner(event(), pos_integer(), timeout_ms()) -> term().
 append_if_owner(Event, Epoch, Timeout) ->
     case validate(Event) of
-        ok -> wal_owner_command({append_if_owner, Epoch, Event}, Timeout);
+        ok ->
+            case storage_engine() of
+                legacy -> {error, unsupported_storage_engine};
+                wal -> with_server(fun(ServerId) ->
+                    append_command(ServerId, {append_if_owner, Epoch, Event}, Event, Timeout)
+                end)
+            end;
         Error -> Error
     end.
+
+%% A legacy hash mismatch can result from the atom order in the VM that wrote
+%% the snapshot. The append has already checked the partition owner/protection.
+%% Only a complete retained WAL event equal to the request proves a duplicate.
+append_command(ServerId, Command, Event, Timeout) ->
+    Deadline = deadline(Timeout),
+    case ra:process_command(ServerId, Command, Timeout) of
+        {ok, {error, legacy_idempotency_unverified}, _Leader} = Result ->
+            case storage_engine() of
+                legacy -> Result;
+                wal -> verify_historical_retry(ServerId, Event, Deadline, Result)
+            end;
+        Result -> Result
+    end.
+
+verify_historical_retry(ServerId, #{event_id := Id, partition_key := P} = Event, Deadline, Fallback) ->
+    case wal_read_command(ServerId, fun(Ref) -> {read_event, Id, self(), Ref} end,
+                          remaining(Deadline)) of
+        {ok, {ok, #{partition_seq := Seq} = Stored}, ReadServer} ->
+            case maps:remove(partition_seq, Stored) =:= Event of
+                true -> {ok, {ok, duplicate, Id, P, Seq}, ReadServer};
+                false -> {ok, {error, idempotency_conflict}, ReadServer}
+            end;
+        {ok, {error, not_found}, _} -> Fallback;
+        Error -> Error
+    end.
+
+deadline(infinity) -> infinity;
+deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
+
+remaining(infinity) -> infinity;
+remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 -spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
 transition_partition_owner(Partition, From, To, Timeout) ->
@@ -237,6 +275,7 @@ storage_engine() ->
     end.
 
 wal_read_command(ServerId, CommandFun, Timeout) ->
+    Deadline = deadline(Timeout),
     Ref = make_ref(),
     Command = CommandFun(Ref),
     case ra:process_command(ServerId, Command, Timeout) of
@@ -244,7 +283,7 @@ wal_read_command(ServerId, CommandFun, Timeout) ->
             receive
                 {imboy_journal_wal_reply, Ref, Result} ->
                     {ok, Result, ServerId}
-            after Timeout ->
+            after remaining(Deadline) ->
                 {timeout, ServerId}
             end;
         Other ->
