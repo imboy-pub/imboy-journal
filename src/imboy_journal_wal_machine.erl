@@ -116,6 +116,7 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
         false -> undefined
     end,
     IdentityMatches =
+        imboy_journal_lease:valid_proof(c2c_send, Proof) andalso
         maps:get(event_type, Event, undefined) =:= <<"message.c2c.accepted">> andalso
         maps:get(producer_id, Event, undefined) =:= integer_to_binary(Actor) andalso
         Partition =:= ExpectedPartition,
