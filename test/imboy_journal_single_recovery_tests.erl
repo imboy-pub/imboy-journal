@@ -28,7 +28,10 @@ exercise_restart(Dir) ->
     peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
     %% A clean previous release may have a valid Ra registration and config
     %% without a Journal sidecar. Upgrade it without replacing its member.
-    ok = file:delete(filename:join([Dir, "identity", "imboy_journal.term"])),
+    case file:delete(filename:join([Dir, "identity", "imboy_journal.term"])) of
+        ok -> ok;
+        {error, enoent} -> ok
+    end,
     peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
     RaDir = filename:join(Dir, "ra"),
     Names = filename:join(RaDir, "names.dets"),
