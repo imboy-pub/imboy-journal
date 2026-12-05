@@ -21,7 +21,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 6).
+-define(MACHINE_VERSION, 7).
 -spec version() -> pos_integer().
 version() -> ?MACHINE_VERSION.
 
@@ -95,6 +95,8 @@ apply(#{machine_version := V} = Meta, {current_lease_versions, Aud, Identity}, S
     control_result(Meta, {State, imboy_journal_lease:current_versions(Aud, Identity, State)});
 apply(#{machine_version := V} = Meta, {check_lease, Aud, Proof}, State) when V >= 2 ->
     control_result(Meta, {State, imboy_journal_lease:check(Aud, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta, {ensure_lease_versions, Aud, Identity}, State) when V >= 7 ->
+    control_result(Meta, imboy_journal_lease:ensure_versions(Aud, Identity, State));
 apply(_Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
     read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
 apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
