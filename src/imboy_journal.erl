@@ -52,7 +52,7 @@ append(Event, Timeout) ->
 append(ServerId, Event, Timeout) ->
     case validate(Event) of
         ok ->
-            append_command(ServerId, {append, Event}, Event, Timeout);
+            append_command(ServerId, {append_v2, Event}, Event, Timeout);
         Error ->
             Error
     end.
