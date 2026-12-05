@@ -176,10 +176,10 @@ partition_cutover_mapping_is_replicated_with_owner_test() ->
             #{machine_version=>5,index=>45,system_time=>1005}, Command, S1),
     {S1, {error, invalid_cutover_sequence_origin}} =
         run_v6(46, 1006,
-               {activate_partition_cutover, <<"c2c:101:303">>, ?T, 100, 2, 44, 43}, S1),
+               {activate_partition_cutover, <<"c2c:101:303">>, ?T, 100, 1, 45, 43}, S1),
     {S1, {error, invalid_cutover_mapping}} =
         run_v6(47, 1007,
-               {activate_partition_cutover, ?P, ?T, 100, 1, 45, 43}, S1).
+               {activate_partition_cutover, ?P, ?T, 100, 0, 44, 43}, S1).
 
 partition_owner_read_requires_negotiated_version_four_test() ->
     S0 = initial(),
