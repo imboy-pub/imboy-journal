@@ -102,24 +102,16 @@ deadline(Timeout) -> erlang:monotonic_time(millisecond) + Timeout.
 remaining(infinity) -> infinity;
 remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 
-%% Atomically validate the active owner epoch and the C2C authorization lease
-%% in the same committed Ra command that appends the event. A preceding lease
-%% check followed by append is unsafe: revocation may commit between the two.
--spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> term().
-append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
+%% Ra stamps a command before replication. Until the commit deadline can be
+%% enforced, never put a leased append in the log, even with a valid proof.
+-spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> {error, atom()}.
+append_if_owner_and_lease(Event, Epoch, Proof, _Timeout)
     when is_integer(Epoch), Epoch > 0, is_map(Proof) ->
     case {validate(Event), imboy_journal_lease:valid_proof(c2c_send, Proof)} of
         {ok, true} ->
             case storage_engine() of
                 legacy -> {error, unsupported_storage_engine};
-                wal -> with_server(fun(ServerId) ->
-                    append_command(
-                        ServerId,
-                        {append_if_owner_and_lease, Epoch, Proof, Event},
-                        Event,
-                        Timeout
-                    )
-                end)
+                wal -> {error, lease_commit_deadline_unavailable}
             end;
         {{error, _} = Error, _} -> Error;
         {_, false} -> {error, invalid_lease_proof}
@@ -127,20 +119,12 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
 append_if_owner_and_lease(_, _, _, _) ->
     {error, invalid_owner_lease_append}.
 
-%% Read the committed owner epoch from Ra so Backend can route a conversation
-%% during a PostgreSQL outage, including after a Backend BEAM restart.
+%% Ownership is a routing fence. A minority or an older machine must never
+%% answer "unowned" and send the caller to a second writer.
 -spec partition_owner(binary(), timeout_ms()) -> term().
-partition_owner(Partition, Timeout) when is_binary(Partition), byte_size(Partition) > 0 ->
-    case storage_engine() of
-        legacy -> {error, unsupported_storage_engine};
-        wal -> with_server(fun(ServerId) ->
-            ra:leader_query(
-                ServerId,
-                {imboy_journal_wal_machine, query_partition_owner, [Partition]},
-                Timeout
-            )
-        end)
-    end;
+partition_owner(Partition, Timeout)
+    when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
+    wal_owner_command({partition_owner, Partition}, Timeout);
 partition_owner(_, _) ->
     {error, invalid_partition_key}.
 

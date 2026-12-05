@@ -65,43 +65,74 @@ mixed_machine_test() ->
     {S,ok}=run({machine_version,1,2},S),
     {S,{error,lease_fence_mismatch}}=run({check_lease,c2c_send,proof()},S).
 
-append_requires_owner_and_lease_in_one_ra_command_test() ->
-    S0 = new_state(),
-    Event = ?E,
+queued_lease_append_cannot_allocate_a_business_sequence_test() ->
+    S = new_state(),
     Proof = proof(),
-    Command = {append_if_owner_and_lease, 99, Proof, Event},
-    {S1, {ok, committed, <<"e1">>, ?P, 1}} = run(Command, S0),
-    %% An identical retry remains idempotent while the same lease is active.
-    {S1, {ok, duplicate, <<"e1">>, ?P, 1}} = run(Command, S1),
-    %% Revocation is ordered in the same Ra log. Once it commits, even a
-    %% byte-identical retry is rejected before idempotency can report success.
-    {S2, ok} = run({set_lease_fence, {relation, ?T, 101, 202}, 6, revoked}, S1),
-    {S2, {error, lease_fence_mismatch}} = run(Command, S2),
-    %% Expiry is evaluated from the Ra command's replicated system_time.
-    ExpiredMeta = #{machine_version => 2, index => 20, system_time => 2000},
-    {S0, {error, lease_expired}} =
-        imboy_journal_wal_machine:apply(ExpiredMeta, Command, S0),
-    %% Wrong owner epoch and wrong partition tenant cannot append.
-    {S0, {error, partition_owner_mismatch}} =
-        run({append_if_owner_and_lease, 100, Proof, Event}, S0),
-    {S0, {error, lease_partition_binding_mismatch}} =
-        run({append_if_owner_and_lease, 99, Proof#{tenant => <<"other">>}, Event}, S0),
-    {S0, {error, lease_event_identity_mismatch}} =
-        run({append_if_owner_and_lease, 99, Proof, Event#{producer_id => <<"999">>}}, S0),
-    {S0, {error, lease_event_identity_mismatch}} =
-        run({append_if_owner_and_lease, 99, Proof#{actor => 303}, Event}, S0).
+    Command = {append_if_owner_and_lease, 99, Proof, ?E},
+    lists:foreach(fun(Version) ->
+        lists:foreach(fun(RecordedTime) ->
+            Meta = #{machine_version => Version, index => 20, system_time => RecordedTime},
+            %% The leader can stamp a request at 1000, then recover quorum after
+            %% expiry at 2000. Replay has only the original admission timestamp.
+            {S, {error, unsupported_command}} =
+                imboy_journal_wal_machine:apply(Meta, Command, S),
+            {S, {error, unsupported_command}} = imboy_journal_wal_machine:apply(
+                Meta, {append_if_owner_and_lease, 99, Proof, maps:remove(payload, ?E)}, S
+            )
+        end, [1000, 2000])
+    end, [0, 1, 2, 3, 4]),
+    ?assertEqual([], imboy_journal_wal_machine:query_partitions(S)),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S)).
 
+retained_draft_entry_can_be_read_after_lease_revocation_test() ->
+    E = ?E,
+    Meta = #{machine_version => 3, index => 12, system_time => 1000},
+    %% Both draft and ordinary appends used append_event/3 for their metadata.
+    %% Recreate that snapshot state without enabling the withdrawn write form.
+    {Recorded, {ok, committed, <<"e1">>, ?P, 1}} =
+        imboy_journal_wal_machine:apply(Meta, {append, E}, initial()),
+    {Owned, {ok, {active, 99}}} =
+        run({transition_partition_owner, ?P, unowned, {active, 99}}, Recorded),
+    {Bound, ok} = run({protect_partition, ?P, ?T}, Owned),
+    {S, ok} = run({set_lease_fence, {relation, ?T, 101, 202}, 6, revoked}, Bound),
+    Proof = proof(),
+    Command = {append_if_owner_and_lease, 99, Proof, E},
+    Event = E#{partition_seq => 1},
+    Ref = make_ref(),
+    {S, {ok, read_accepted}, [{log, [12], ReadOne}]} =
+        run({read_event, <<"e1">>, self(), Ref}, S),
+    ?assertEqual([{send_msg, self(), {imboy_journal_wal_reply, Ref, {ok, Event}}}],
+                 ReadOne([Command])),
+    {S, {ok, read_accepted}, [{log, [12], ReadPage}]} =
+        run({read_partition_page, ?P, 1, 10, self(), Ref}, S),
+    ?assertEqual([{send_msg, self(), {imboy_journal_wal_reply, Ref, {ok, [Event]}}}],
+                 ReadPage([Command])),
+    Other = {append_if_owner_and_lease, 99, Proof, E#{event_id => <<"other">>}},
+    ?assertEqual([{send_msg, self(), {imboy_journal_wal_reply, Ref,
+                                     {error, wal_log_entry_identity_mismatch}}}],
+                 ReadPage([Other])).
 
-partition_owner_query_reads_committed_raft_state_test() ->
+partition_owner_read_requires_negotiated_version_four_test() ->
     S0 = initial(),
-    ?assertEqual({ok, unowned},
-        imboy_journal_wal_machine:query_partition_owner(?P, S0)),
     S1 = new_state(),
-    ?assertEqual({ok, {active, 99}},
-        imboy_journal_wal_machine:query_partition_owner(?P, S1)),
-    {S2, ok} = run({transition_partition_owner, ?P, {active, 99}, {retired, 99}}, S1),
-    ?assertEqual({ok, {retired, 99}},
-        imboy_journal_wal_machine:query_partition_owner(?P, S2)),
-    ?assertEqual({error, invalid_partition_key},
-        imboy_journal_wal_machine:query_partition_owner(<<>>, S2)).
-
+    {S2, {ok, {retired, 99}}} =
+        run({transition_partition_owner, ?P, {active, 99}, {retired, 99}}, S1),
+    Command = {partition_owner, ?P},
+    lists:foreach(fun(Version) ->
+        Meta = #{index => 30, machine_version => Version},
+        {S1, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, Command, S1)
+    end, [0, 1, 2, 3]),
+    ?assertEqual(4, imboy_journal_wal_machine:version()),
+    V4 = #{index => 31, machine_version => 4},
+    {S1, ok} = imboy_journal_wal_machine:apply(V4, {machine_version, 3, 4}, S1),
+    {S0, {ok, unowned}} = imboy_journal_wal_machine:apply(V4, Command, S0),
+    {S1, {ok, {active, 99}}} = imboy_journal_wal_machine:apply(V4, Command, S1),
+    {S2, {ok, {retired, 99}}} = imboy_journal_wal_machine:apply(V4, Command, S2),
+    lists:foreach(fun(Invalid) ->
+        {S1, {error, invalid_partition_key}} =
+            imboy_journal_wal_machine:apply(V4, {partition_owner, Invalid}, S1)
+    end, [<<>>, binary:copy(<<"x">>, 257), 42]),
+    Limit = binary:copy(<<"x">>, 256),
+    {S0, {ok, unowned}} = imboy_journal_wal_machine:apply(V4, {partition_owner, Limit}, S0),
+    {S2, {ok, {retired, 99}}, [{release_cursor, 1000, S2}]} =
+        imboy_journal_wal_machine:apply(V4#{index => 1000}, Command, S2).
