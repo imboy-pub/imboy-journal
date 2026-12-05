@@ -170,16 +170,6 @@ assert_member_identity(MemberNode, ClusterName, SystemName, Members, _DataDir) -
     ?assertEqual(lists:sort([{ClusterName, N} || N <- Members]), lists:sort(RaMembers)),
     ok.
 
-wait_for_identity_file(MemberNode, Path, Deadline) ->
-    case rpc:call(MemberNode, file, read_file_info, [Path], 3000) of
-        {ok, _} -> ok;
-        _ ->
-            case erlang:monotonic_time(millisecond) < Deadline of
-                true -> timer:sleep(50), wait_for_identity_file(MemberNode, Path, Deadline);
-                false -> error({member_identity_file_timeout, MemberNode, Path})
-            end
-    end.
-
 choose_follower(ClusterName, {ClusterName, Node1},
                 _Peer1, _Peer1Name, Node1, _Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
     {Peer2, Peer2Name, Node2, Peer2Dir};
