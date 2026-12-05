@@ -6,9 +6,9 @@
 
 ## 1. 背景 / Context
 
-**中文：** 当前 MVP 原型将完整事件 payload 保存在 Ra 状态机的 `events` Map 中。Ra 的复制日志已经在磁盘保存命令；再把全部 payload 长期保存在状态机 Map，会导致每个节点同时承担 WAL 和完整内存状态的成本，Snapshot 也会包含大量消息正文。`max_events=100000` 也不足以代表 30 分钟容量。
+**中文：** 最初的 MVP 原型曾将完整事件 payload 保存在 Ra 状态机的 `events` Map 中。Ra 的复制日志已经在磁盘保存命令；再把全部 payload 长期保存在状态机 Map，会导致每个节点同时承担 WAL 和完整内存状态的成本，Snapshot 也会包含大量消息正文。`max_events=100000` 也不足以代表 30 分钟容量。
 
-**English:** The current MVP prototype stores complete event payloads in the state machine `events` map. Ra already persists commands in its replicated log; retaining every payload in the state map as well makes each node pay for both the WAL and a full in-memory copy, while snapshots also contain large message bodies. The current `max_events=100000` is not a meaningful 30-minute capacity guarantee.
+**English:** The original MVP prototype stored complete event payloads in the state machine `events` map. Ra already persists commands in its replicated log; retaining every payload in the state map as well makes each node pay for both the WAL and a full in-memory copy, while snapshots also contain large message bodies. The current `max_events=100000` is not a meaningful 30-minute capacity guarantee.
 
 ## 2. 决策 / Decision
 
@@ -18,8 +18,15 @@
 
 ### 状态机元数据 / State-machine metadata
 
+- 通过事件 ID 查询保留事件的 Ra index。
+- 由幂等键关联事件 ID，调用方可在键中加入生产者命名空间。
+- 保存分片的下一序号，以及分片序号对应的 Ra index。
+- 依消费者和分片保存单调 checkpoint。
+- 记录待消费事件数和正文总字节数。
+- 记录 schema 和格式版本。
+
 - `event_id -> raft_index` lookup for retained events.
-- `(producer_id, idempotency_key) -> event_id` deduplication mapping.
+- Idempotency key to event ID mapping. Callers can namespace keys by producer.
 - `partition_key -> next_sequence` and `(partition_key, sequence) -> raft_index`.
 - Consumer-scoped, partition-scoped monotonic checkpoints.
 - Pending event count and pending payload byte count.
@@ -43,12 +50,12 @@ The state machine does not retain full payloads and performs no filesystem, netw
 
 ## 3. 消费者与保留策略 / Consumers and retention
 
-- PostgreSQL Projector is initially the primary retention-critical consumer.
-- Any additional consumer that must independently replay old events must register as retention-critical before it can read.
-- A consumer checkpoint advances only after its side effect is durably committed; PostgreSQL projection and its checkpoint remain in the same PG transaction.
-- Realtime delivery may be retried independently; it must not be confused with PostgreSQL projection completion or client delivery ACK.
-- Deduplication retention must cover the maximum client retry and recovery horizon. Expiring a dedup key while the corresponding event can still be retried is forbidden.
-- If a required consumer stalls, the Ra WAL grows until the configured capacity threshold; the Journal must apply backpressure and reject new durable writes rather than reclaim unconsumed entries.
+- PostgreSQL 投影器是首个决定日志保留水位的消费者。
+- 其他需要独立回放历史事件的消费者须预先登记为必要消费者。
+- 消费者的副作用持久化后才能推进 checkpoint。PG 投影与其 PG 游标须在同一事务中提交。
+- 实时投递可独立重试。投递、PG 投影完成和客户端 ACK 分别记录。
+- 去重保留期须覆盖客户端最大重试与恢复窗口，事件仍可能重试时保留对应幂等键。
+- 必要消费者停滞时，WAL 可增长至容量上限。达到上限后拒绝新写入并保留未消费日志。
 
 - PostgreSQL Projector is initially the primary retention-critical consumer.
 - Any additional consumer that must independently replay old events must register as retention-critical before it can read.
@@ -65,10 +72,10 @@ The state machine does not retain full payloads and performs no filesystem, netw
 
 ## 5. Snapshot 与恢复 / Snapshot and recovery
 
-- Snapshot contains compact metadata and indexes, not full event payloads.
-- WAL entries referenced by live indexes must remain available after snapshot installation.
-- A restarted member must restore metadata from snapshot and continue reading retained payloads from the Ra log.
-- Tests must cover snapshot creation/install interruption, leader change during consumer read, checkpoint advancement, release cursor, and recovery after compaction.
+- 快照保存紧凑的元数据和索引，事件正文留在日志中。
+- 安装快照后，live indexes 引用的 WAL 条目必须仍可访问。
+- 重启的成员须从快照恢复元数据，并继续从 Ra 日志读取保留正文。
+- 测试覆盖快照创建与安装中断、消费读取期间的 leader 切换、checkpoint 推进、release cursor 及回收后的恢复。
 
 - Snapshot contains compact metadata and indexes, not full event payloads.
 - WAL entries referenced by live indexes must remain available after snapshot installation.
@@ -77,14 +84,14 @@ The state machine does not retain full payloads and performs no filesystem, netw
 
 ## 6. 必须完成的原型门禁 / Required prototype gates
 
-1. Append large payloads and prove the state-machine snapshot does not contain those payload binaries.
-2. Read payloads by Ra index through a log effect while entries are retained.
-3. Prove `live_indexes` prevents premature log truncation.
-4. Advance all required consumer checkpoints and prove safe release cursor/log reclamation.
-5. Crash/restart a member before and after checkpoint commit; verify no acknowledged event is lost.
-6. Lose or restart the leader while a consumer read is pending; prove retry returns the same event without gaps.
-7. Stop PostgreSQL for 30 minutes at a defined load; prove WAL capacity, backpressure, and subsequent catch-up.
-8. Compare memory, disk, snapshot size, append latency, and recovery time against the current full-payload-in-state prototype.
+1. 写入大正文并确认状态机快照中没有对应的正文 binary。
+2. 条目仍被保留时，通过日志 effect 按 Ra index 读回正文。
+3. 证明 `live_indexes` 阻止过早截断。
+4. 推进所有必要消费者的 checkpoint，验证 release cursor 和日志回收的安全边界。
+5. 在 checkpoint 提交前后终止并重启成员，验证已确认事件均可恢复。
+6. 在消费读取尚未完成时令 leader 退出或重启，确保重试读回相同事件且无缺口。
+7. 在指定负载下停止 PostgreSQL 30 分钟，验证 WAL 容量、背压及后续追平。
+8. 与最初的全正文状态机原型比较内存、磁盘、快照大小、追加延迟及恢复时间。
 
 1. Append large payloads and prove the state-machine snapshot does not contain those payload binaries.
 2. Read payloads by Ra index through a log effect while entries are retained.
@@ -93,16 +100,17 @@ The state machine does not retain full payloads and performs no filesystem, netw
 5. Crash/restart a member before and after checkpoint commit; verify no acknowledged event is lost.
 6. Lose or restart the leader while a consumer read is pending; prove retry returns the same event without gaps.
 7. Stop PostgreSQL for 30 minutes at a defined load; prove WAL capacity, backpressure, and subsequent catch-up.
-8. Compare memory, disk, snapshot size, append latency, and recovery time against the current full-payload-in-state prototype.
+8. Compare memory, disk, snapshot size, append latency, and recovery time against the original full-payload-in-state prototype.
 
 ## 7. 当前状态 / Current status
 
-**中文：** 这是下一阶段必须验证的存储设计，不代表当前代码已经采用。当前实现仍把 payload 保存在状态机 Map 中，且 `max_events` 是硬上限。MVP 0.3 不得在该存储模型未经容量与恢复验证前宣称满足 30 分钟目标。
+**中文：** 默认格式 2 状态机和本 ADR 的实验性 WAL 状态机都已将正文放入 Ra 日志。默认引擎提供全局消费游标和显式回收；实验性引擎提供分片 checkpoint、所有权以及租约控制。磁盘格式与消费位置各自独立。两者的容量和恢复合同见 [API 参考](../api/API.md)，30 分钟目标的证据范围见 [验收矩阵](../testing/MVP-0.3-acceptance-matrix.md)。
 
-**English:** This is the storage design that must be validated next; it does not mean the current code has adopted it. The current implementation still stores payloads in a state-machine map and uses `max_events` as a hard cap. MVP 0.3 must not claim the 30-minute objective until this storage model passes capacity and recovery validation.
+**English:** Both the default format-2 machine and this ADR's experimental WAL machine store payloads in the Ra log. The default engine exposes a global consumer cursor and explicit reclamation. The experimental engine offers per-partition checkpoints, ownership and lease controls. Each has its own disk format and consumer positions. See the [API reference](../api/API.md) for capacity and recovery contracts and the [acceptance matrix](../testing/MVP-0.3-acceptance-matrix.md) for evidence on the 30-minute objective.
+
 ## 8. 原型实现状态 / Prototype implementation status
 
-**中文：** 新增隔离的 `imboy_journal_wal_machine`，当前默认生产/集成路径仍使用旧的 `imboy_journal_machine`，避免未经验证就切换 Journal 存储格式。原型已实现：
+**中文：** 新增隔离的 `imboy_journal_wal_machine`，默认路径使用格式 2 的 `imboy_journal_machine`，避免未经验证就切换 Journal 存储格式。原型已实现：
 - append 时只把 payload 放入 Ra 用户命令日志；状态机 `events` 只存 metadata、payload byte count、SHA-256 和 Ra index。
 - 幂等索引保存事件 ID 与事件 hash，不保留正文。
 - `read_partition_page` 作为 Ra command，通过 `{log, Indexes, Fun}` 从已保留 WAL 读取原始 append command，再通过 Ra reply effect 返回完整事件。
@@ -111,7 +119,7 @@ The state machine does not retain full payloads and performs no filesystem, netw
 - pending event count 和 pending payload bytes 都有硬上限；默认 payload pending budget 为 1 GiB。
 - checkpoint 和去重 hash 在 Ra System 重启后仍可恢复。
 
-**English:** Added an isolated `imboy_journal_wal_machine`. The default Journal integration path still uses the previous `imboy_journal_machine` so the storage format is not switched before validation. The prototype implements:
+**English:** Added an isolated `imboy_journal_wal_machine`. The default Journal path uses the format-2 `imboy_journal_machine` so the storage format is not switched before validation. The prototype implements:
 - Append commands carry payloads in the Ra user log; the state-machine `events` map stores only metadata, payload byte count, SHA-256, and Ra index.
 - Idempotency indexes retain event IDs and event hashes, not message bodies.
 - `read_partition_page` is a Ra command that uses the `{log, Indexes, Fun}` effect to read original append commands from retained WAL and returns full events through a Ra reply effect.
@@ -120,20 +128,21 @@ The state machine does not retain full payloads and performs no filesystem, netw
 - Pending event count and pending payload bytes have hard limits; the default pending payload budget is 1 GiB.
 - Checkpoints and deduplication hashes recover after a Ra System restart.
 
-**尚未完成 / Not yet proven：**
+**该阶段尚未验证的事项**
+
+- 多成员快照是否仅含元数据、跨成员安装是否安全。
+- 在该阶段的测试结果中，live indexes 变空且 checkpoint 经重启恢复；后续单成员物理回收检查见 [原型验证记录](../engineering/WAL-PAYLOAD-PROTOTYPE.md)。
+- leader 切换期间的消费重试、多分片 checkpoint 隔离，以及 PG 事务与 checkpoint 的集成。
+- Backend C2C 端到端路径、PostgreSQL 停机演练和容量基准。
+
+**Items unverified at that milestone**
 - Snapshot has not yet been asserted to contain metadata only and to be installed safely across members.
-- The test observes live indexes becoming empty and checkpoint state surviving restart, but does not yet prove Ra has physically compacted/truncated all eligible WAL segments.
+- At that milestone the test observed empty live indexes and checkpoints surviving restart. See the [prototype evidence](../engineering/WAL-PAYLOAD-PROTOTYPE.md) for the subsequent single-member physical reclamation check.
 - Consumer retries across leader change, multi-partition checkpoint isolation, and PG transactional checkpoint integration remain untested.
 - No Backend C2C integration, PostgreSQL outage drill, or capacity benchmark has been performed.
 
-**Not yet proven:**
-- Snapshot has not yet been asserted to contain metadata only and to be installed safely across members.
-- The test observes live indexes becoming empty and checkpoint state surviving restart, but does not yet prove Ra has physically compacted/truncated all eligible WAL segments.
-- Consumer retries across leader change, multi-partition checkpoint isolation, and PG transactional checkpoint integration remain untested.
-- No Backend C2C integration, PostgreSQL outage drill, or capacity benchmark has been performed.
 
-
-## 8. 幂等墓碑保留 / Idempotency tombstone retention
+## 9. 幂等墓碑保留 / Idempotency tombstone retention
 
 **中文：** 当前 WAL 状态机在消费者 checkpoint 后回收 payload 元数据和分片索引，但仍永久保留 `event_ids` 与 `idempotency` 去重 Map，以便对旧请求返回 duplicate。这避免重复接受，却意味着状态机元数据仍随历史总消息量无界增长。不能把 payload 从 Snapshot 移除就宣称 Journal 已有有界内存。
 

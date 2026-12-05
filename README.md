@@ -8,13 +8,17 @@
 
 **中文：** 当前已实现基于 RabbitMQ Ra 3.3.0 的 Journal 库，完整 MVP 0.3 尚未验收。实现包括单成员/三成员生命周期、提交确认与冲突检测、有界分片和消费页读取、必要消费者 checkpoint、Snapshot、消费者约束下的显式回收及可选磁盘水位准入。正文保存在 Ra WAL/segment 中，复制状态机仅保留必要元数据。
 
-2026-12-04 云电脑上的当前代码候选通过 OTP 28.0 EUnit **34/34** 和 xref。真实 Ra 测试覆盖 Leader/Follower VM 退出、失去多数派后拒绝成功、全部三 VM 重启后在 seed 缺席时恢复、Snapshot/回收后的读取，以及缺失身份时在启动 Ra 前拒绝恢复。测试数据位于 `/tmp` 的 tmpfs；这些结果不证明主机断电后的物理磁盘持久性，也不证明三个独立故障域。当前候选的 OTP 29 CI 和 PostgreSQL 停机 30 分钟端到端演练仍为 **NOT_RUN**。
+默认 `storage_engine=legacy` 使用主线格式 2；实验性的 `storage_engine=wal` 需使用独立的新数据目录，提供分片 checkpoint、分区所有权和租约约束的写入。两种格式的接口见 [API 参考](./docs/api/API.md)。
+
+2026-12-04 云电脑上验证的格式 2 候选通过 OTP 28.0 EUnit **34/34** 和 xref。真实 Ra 测试覆盖 Leader/Follower VM 退出、失去多数派后拒绝成功、全部三 VM 重启后在 seed 缺席时恢复、Snapshot/回收后的读取，以及缺失身份时在启动 Ra 前拒绝恢复。测试数据位于 `/tmp` 的 tmpfs；这些结果不证明主机断电后的物理磁盘持久性，也不证明三个独立故障域。当次验证的 OTP 29 CI 和 PostgreSQL 停机 30 分钟端到端演练仍为 **NOT_RUN**。
 
 Backend 正在集成普通 C2C `text/e2ee` 创建与送达事件、权限租约和 PostgreSQL 原子投影。该接入范围不代表全部 WebSocket 业务迁移已经完成。实测范围、待完成门禁和证据见 [实施进度](./docs/engineering/MVP-0.3-PROGRESS.md) 与 [验收矩阵](./docs/testing/MVP-0.3-acceptance-matrix.md)。
 
 **English:** The Journal library is implemented on RabbitMQ Ra 3.3.0; the complete MVP 0.3 acceptance is still pending. It includes single-member/three-member lifecycle, commit acknowledgement and conflict detection, bounded partition and consumer reads, required-consumer checkpoints, snapshots, explicit consumer-gated reclamation, and optional disk-watermark admission. Payloads remain in Ra WAL/segment files; the replicated machine retains only necessary metadata.
 
-The current code candidate passed OTP 28.0 EUnit **34/34** and xref on the cloud computer on 2026-12-04. Real Ra tests cover leader/follower VM exits, no successful acceptance after quorum loss, recovery after all three VMs restart with the seed absent, reads after snapshots/reclamation, and missing-identity refusal before Ra starts. Test data resides on `/tmp` tmpfs; these results do not prove physical-disk durability across host power loss or three independent failure domains. OTP 29 CI for this candidate and the 30-minute PostgreSQL outage end-to-end drill remain **NOT_RUN**.
+The default `storage_engine=legacy` uses mainline format 2. Experimental `storage_engine=wal` requires a separate fresh data directory and supports per-partition checkpoints, partition ownership and lease-conditioned writes. See the [API reference](./docs/api/API.md) for both contracts.
+
+The format-2 candidate passed OTP 28.0 EUnit **34/34** and xref on the cloud computer on 2026-12-04. Real Ra tests cover leader/follower VM exits, no successful acceptance after quorum loss, recovery after all three VMs restart with the seed absent, reads after snapshots/reclamation, and missing-identity refusal before Ra starts. Test data resides on `/tmp` tmpfs; these results do not prove physical-disk durability across host power loss or three independent failure domains. That run did not exercise OTP 29 CI or the 30-minute PostgreSQL outage end-to-end drill.
 
 Backend integration is in progress for ordinary C2C `text/e2ee` creation and delivery events, authorization leases, and atomic PostgreSQL projection. This scope does not imply migration of all WebSocket business events. See [implementation progress](./docs/engineering/MVP-0.3-PROGRESS.md) and the [acceptance matrix](./docs/testing/MVP-0.3-acceptance-matrix.md) for measured scope, outstanding gates, and evidence.
 

@@ -4,6 +4,10 @@
 
 ## 中文
 
+### 存储引擎
+
+`storage_engine=legacy`（默认）选择主线格式 2 的 `imboy_journal_machine`。此模式将正文保存在 Ra 日志，提供下文的全局消费游标、快照与显式回收。实验性的 `storage_engine=wal` 选择独立的 `imboy_journal_wal_machine`，使用分片级 checkpoint，并提供分区所有权和租约写入接口。两者的数据格式和消费位置不同。首次启用 WAL 使用独立、空的数据目录，重启沿用原引擎和目录；所有集群成员选择相同的引擎。
+
 ### 生命周期与配置
 
 单成员和三成员使用同一公开 API。`mode=disabled` 不启动 Journal 子进程；`single` 启动本机一成员；`cluster` 要求恰好三个不同的完整 Erlang 节点名、相同的成员列表和 seed。每个成员使用独立持久化目录。
@@ -16,6 +20,8 @@
 
 | 配置 | 默认 | 单位/约束 |
 |---|---|---|
+| `storage_engine` | `legacy` | `legacy`（格式 2）或 `wal`（显式启用） |
+| `max_pending_payload_bytes` / `snapshot_interval` | `1073741824` / `1000` | WAL 待消费正文逻辑字节预算 / 快照提示间隔 |
 | `mode` | `single` | `disabled` / `single` / `cluster` |
 | `ra_system` / `cluster_name` | `imboy_journal` | 固定 atom，不从客户端输入创建 |
 | `data_dir` | `data/imboy_journal` | 每成员独立目录 |
@@ -36,7 +42,7 @@
 
 状态机容量在创建时持久化，修改环境不会改变既有 machine 的预算。`max_read_bytes` 不得小于单条正文上限。磁盘水位是有界测量和 Leader 准入，不是 OS 硬配额；测量缺失、过期或空间不足时拒绝新写入。初始探测可能尚未完成，调用方必须处理暂时不可用。
 
-### 事件、读取与确认
+### 默认引擎的事件、读取与确认
 
 ```erlang
 Event = #{event_id => <<"message-1">>,
@@ -74,7 +80,7 @@ imboy_journal:append(Event, 2000).
 
 消费页的 `AfterSeq` 不包含在结果中。若已释放到 `Released`，`AfterSeq < Released` 返回 `{error,{cursor_expired,Released+1}}`，`AfterSeq = Released` 从第一个保留事件开始；`AfterSeq > Head` 返回 `{error,cursor_ahead}`，等于 Head 时返回空页且 Next 保持 Head。分片页的 `FromSeq` 则包含在结果中：不大于该分片已释放位置时返回 `cursor_expired`，超过分片 head 时返回空列表。不要把过期 cursor 错误转换为正常空结果。
 
-### 消费者和回收
+### 默认引擎的消费者和回收
 
 这些 API 均有额外首参数 `ServerId` 的重载，结果归一化，不沿用 append 的完整封套。
 
@@ -92,7 +98,28 @@ PG 业务写入、事件收据、checkpoint 应在同一事务中提交，提交
 
 旧原型命令/快照明确拒绝并保留原文件；不支持未经验证的在线格式迁移。Journal 不访问 PG，不负责业务授权或任意业务查询。单成员不防主机/磁盘永久损失；同宿主机三 VM 测试不证明三个独立故障域。完整故障验收边界见矩阵。
 
+### WAL 分片消费、所有权和租约
+
+WAL 的 `list_partitions/0` 返回各分片的末序号；`overview/0` 包含待消费事件数和正文字节数。消费者读出自己的 `checkpoint_position(Consumer, Partition)`，从下一序号调用 `read_partition_page(Partition, FromSeq, Limit, Timeout)`。查询正文通过 Ra 日志命令和关联回复完成。PG 投影器在同一 PG 事务中提交业务副作用和游标，然后调用 `checkpoint(Consumer, Partition, ThroughSeq[, Timeout])`。所有配置的必要消费者都越过同一分片的某个位置后，才允许回收。读取已回收区间返回 `{error,{sequence_reclaimed,ThroughSeq}}`（在 Ra 回复内）。相同事件的重复回执保留原分片和序号。
+
+以下接口供可信 Backend 调用。版本号是所有投票成员协商并由 Ra 提交的有效机器版本。指定版本生效前，相应新命令返回 `unsupported_command`。
+
+| 最低版本 | 接口和约束 |
+|---|---|
+| 1 | `transition_partition_owner/4` 用预期所有者状态更新 epoch；`append_if_owner/3` 检查活动 epoch。先接管、再用同一 epoch 退役；下次接管须使用更大 epoch。|
+| 2 | `set_lease_fence/4` 发布单调版本与 active/revoked 状态；`protect_partition/3` 永久绑定租户；`current_lease_versions/3` 读取活动版本；`check_session_lease/2`、`check_c2c_lease/2` 检查单个证明。|
+| 4 | `partition_owner/2` 读取当前所有权。写入仍需检查 epoch。|
+| 5 | `append_if_owner_and_lease/4` 原子检查分片、租户、活动 epoch、发送人及 C2C 租约；事件类型为 `message.c2c.accepted`，顶层 `producer_id` 为发送人的十进制 binary。|
+| 6 | `activate_partition_cutover/7` 一次提交所有权、租户和序号映射。Journal 起点为分片当前末序号加一，会话起点为旧高水位加一；`partition_cutover/2` 读取映射。|
+| 7 | `ensure_lease_versions/3` 为受信任身份补齐缺少的作用域版本。已有撤销记录仍生效。|
+
+租约的新写入使用 Ra 记录的受理时间，要求 `issued_at_ms ≤ system_time < expires_at_ms`。多数派恢复后，已受理的写入可能在租约到期后提交。使用相同事件和幂等键重试时，只要身份、租户和活动所有者仍匹配，就能取回已提交事件的原回执，包括租约过期或撤销后的重试。该回执不再分配序号。签名验证、连接身份及业务授权由 Backend 负责。
+
 ## English
+
+### Storage engines
+
+The default `storage_engine=legacy` selects the mainline format-2 `imboy_journal_machine`. Payloads live in the Ra log. This engine provides the global consumer cursor, snapshots and explicit reclamation described below. The opt-in experimental `storage_engine=wal` selects the separate `imboy_journal_wal_machine`, with per-partition checkpoints, partition ownership and lease-conditioned writes. The engines have different on-disk formats and consumer positions. Start WAL in a separate, empty directory. Restart with the original engine and directory. Configure every cluster member with the same engine.
 
 ### Lifecycle and configuration
 
@@ -106,7 +133,7 @@ Relative data directories resolve against BEAM CWD, not the config file location
 
 The table above lists every configuration key and exact default. Time values are milliseconds; byte budgets are bytes; other capacities are entry counts. Machine limits persist at creation, so environment edits cannot resize an existing machine. Read-byte capacity must cover the largest allowed payload. Required consumers are limited to 32 unique 1–256-byte binaries; no consumers means no compaction. Disk admission defaults off and requires explicit positive directory-byte and nonnegative free-space budgets when enabled. Sampling/Leader admission is not an OS hard quota. Missing/stale measurements or insufficient space reject new writes; the first measurement may not yet be available at startup.
 
-### Events, reads, and acknowledgements
+### Events, reads, and acknowledgements on the default engine
 
 The event example above is the complete six-field top-level schema. Business/authorization metadata goes in opaque binary payloads. Only schema version 1 is supported. The server assigns every sequence.
 
@@ -125,7 +152,7 @@ ID and partition reads return `{ok,{RaPosition,Result},Leader}`; returned events
 
 Consumer `AfterSeq` is exclusive. If history is released through `Released`, `AfterSeq < Released` returns `{error,{cursor_expired,Released+1}}`, while equality starts at the first retained event. `AfterSeq > Head` returns `{error,cursor_ahead}`; equality returns an empty page with Next still Head. Partition `FromSeq` is inclusive: at or below that partition's released position it returns `cursor_expired`; beyond the partition head it returns an empty list. Never convert an expired-cursor error into a normal empty result.
 
-### Consumers and reclamation
+### Consumers and reclamation on the default engine
 
 These APIs also accept an additional first ServerId and normalize results instead of retaining append's full envelope.
 
@@ -142,3 +169,20 @@ Commit PG business writes, event receipts, and checkpoints in one transaction be
 Successful `register_consumer` returns `{ok,Seq}`; registering an existing name returns its current checkpoint. Once any history is released, a new name returns `{error,history_already_released}`. Acknowledging an older position preserves the existing checkpoint; acknowledging beyond the head returns `checkpoint_ahead`. Compaction returns `{ok,ActualThroughSeq}`, bounded by `max_compact_batch`; callers must continue from the actual released position. After reclamation, `get_event` returns `{error,event_released}` inside its envelope. Retrying the same append can still return duplicate, which does not imply the payload remains replayable.
 
 Old prototype commands/snapshots are explicitly rejected with files preserved; unverified online format migration is unsupported. Journal neither accesses PG nor owns business authorization/general queries. One member cannot survive permanent host/disk loss. Three VMs on one host do not prove three independent failure domains. See the acceptance matrix for the complete tested boundary.
+
+### Partition consumption, ownership and leases on the WAL engine
+
+`list_partitions/0` returns partition heads. `overview/0` includes pending event and payload-byte counts. Read `checkpoint_position(Consumer, Partition)` and start `read_partition_page(Partition, FromSeq, Limit, Timeout)` at the next sequence. Payload reads use Ra commands and correlated replies. The PostgreSQL projector commits business effects and its cursor in a single PG transaction before calling `checkpoint(Consumer, Partition, ThroughSeq[, Timeout])`. Reclamation is limited by the slowest required consumer in each partition. Reading reclaimed sequences returns `{error,{sequence_reclaimed,ThroughSeq}}` inside the Ra reply. Duplicate receipts retain the original partition and sequence. WAL defaults to a 1 GiB logical pending-payload budget and a snapshot hint interval of 1,000.
+
+These interfaces are for a trusted Backend. Each version below is the effective machine version negotiated across voting members and committed by Ra. A command introduced in a later version returns `unsupported_command` until that version takes effect.
+
+| Minimum version | Interface and contract |
+|---|---|
+| 1 | `transition_partition_owner/4` changes the epoch using the expected owner state. `append_if_owner/3` checks the active epoch. Claim the partition, retire it at that epoch, and use a higher epoch to claim it again. |
+| 2 | `set_lease_fence/4` publishes monotonic versions and active/revoked status. `protect_partition/3` permanently binds a tenant. `current_lease_versions/3` reads active versions. `check_session_lease/2` and `check_c2c_lease/2` check one proof. |
+| 4 | `partition_owner/2` reads the current owner. Writes still require epoch checks. |
+| 5 | `append_if_owner_and_lease/4` atomically checks the partition, tenant, active epoch, sender and C2C lease. The event type is `message.c2c.accepted` and the top-level `producer_id` is the sender's ID as a decimal binary. |
+| 6 | `activate_partition_cutover/7` records ownership, tenant and sequence mapping together. Journal sequences start at the current partition head plus one, and conversation sequences at the old high-water mark plus one. `partition_cutover/2` reads the mapping. |
+| 7 | `ensure_lease_versions/3` initializes missing scope versions for a trusted identity. Existing revocations remain effective. |
+
+A new leased write requires `issued_at_ms ≤ system_time < expires_at_ms` at Ra admission. Once a majority returns, an admitted write can commit after lease expiry. Retrying an identical event with the same idempotency key can recover the original receipt after expiry or revocation if the identity, tenant and active owner still match. No new sequence is allocated. The Backend is responsible for signature verification, connection identity and business authorization.

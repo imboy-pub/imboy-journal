@@ -3,7 +3,7 @@
 
 -include_lib("kernel/include/file.hrl").
 
--export([start_link/0, start_link/1, admit/1, status/0, measure/3]).
+-export([start_link/0, start_link/1, admit/1, admit/2, status/0, measure/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -spec start_link() -> gen_server:start_ret().
@@ -24,6 +24,15 @@ start_link() ->
 -spec start_link(map()) -> gen_server:start_ret().
 start_link(Options) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, Options, []).
+
+-spec admit(atom(), non_neg_integer()) -> ok | {error, term()}.
+admit(ClusterName, Bytes) when is_integer(Bytes), Bytes >= 0 ->
+    Overhead = application:get_env(imboy_journal, disk_append_overhead_bytes, 4096),
+    case imboy_journal_cluster:admission_ready(ClusterName) of
+        false -> {error, member_not_ready};
+        true when is_integer(Overhead), Overhead >= 0 -> admit(Bytes + Overhead);
+        true -> {error, invalid_disk_guard_configuration}
+    end.
 
 -spec admit(non_neg_integer()) -> ok | {error, term()}.
 admit(Bytes) when is_integer(Bytes), Bytes >= 0 ->

@@ -4,7 +4,7 @@
 -export([
     init/1, apply/3, init_aux/1, handle_aux/5, live_indexes/1, overview/1,
     query_event/2, query_partition/3, query_partition_page/4,
-    query_consumer/2, validate_event/2
+    query_consumer/2, query_partitions/1, validate_event/2
 ]).
 
 -define(FORMAT_VERSION, 2).
@@ -254,17 +254,14 @@ read_sequence_range(Seq, Remaining, Bytes, LastSequence, Index, Events, Acc) ->
 init_aux(_Name) -> #{}.
 
 -spec handle_aux(atom(), term(), term(), map(), ra_aux:internal_state()) -> tuple().
+handle_aux(leader, {call, _From}, storage_engine, Aux, Internal) ->
+    {reply, legacy, Aux, Internal};
 handle_aux(leader, {call, _From}, {admit, Bytes}, Aux, Internal)
     when is_integer(Bytes), Bytes >= 0 ->
-    Overhead = application:get_env(imboy_journal, disk_append_overhead_bytes, 4096),
-    ClusterName = maps:get(name, ra_aux:machine_state(Internal)),
-    Result = case {maps:get(format_version, ra_aux:machine_state(Internal), 1),
-                   imboy_journal_cluster:admission_ready(ClusterName),
-                   is_integer(Overhead) andalso Overhead >= 0} of
-        {?FORMAT_VERSION, false, _} -> {error, member_not_ready};
-        {?FORMAT_VERSION, true, true} -> imboy_journal_disk_guard:admit(Bytes + Overhead);
-        {?FORMAT_VERSION, true, false} -> {error, invalid_disk_guard_configuration};
-        {Format, _, _} -> {error, {unsupported_storage_format, Format}}
+    State = ra_aux:machine_state(Internal),
+    Result = case maps:get(format_version, State, 1) of
+        ?FORMAT_VERSION -> imboy_journal_disk_guard:admit(maps:get(name, State), Bytes);
+        Format -> {error, {unsupported_storage_format, Format}}
     end,
     {reply, Result, Aux, Internal};
 handle_aux(leader, {call, _From}, {read, Request}, Aux, Internal)
@@ -433,6 +430,11 @@ live_indexes(#{format_version := ?FORMAT_VERSION, events := Events}) ->
     lists:sort([maps:get(raft_index, E) || E <- maps:values(Events)]);
 live_indexes(_LegacyState) ->
     [].
+
+-spec query_partitions(map()) -> [{binary(), non_neg_integer()}] | {error, term()}.
+query_partitions(#{format_version := ?FORMAT_VERSION, partition_seq := Sequences}) ->
+    lists:sort(maps:to_list(Sequences));
+query_partitions(_) -> {error, unsupported_storage_format}.
 
 -spec overview(map()) -> map().
 overview(#{format_version := ?FORMAT_VERSION} = State) ->

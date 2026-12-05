@@ -73,7 +73,7 @@ with_peers([Name | Rest], Fun) ->
 start_journal(Node, DataDir, #{system := System, cluster := Cluster,
                               members := Members, seed := Seed}, Bootstrap) ->
     ok = rpc:call(Node, application, load, [imboy_journal]),
-    Env = [{mode, cluster}, {ra_system, System}, {cluster_name, Cluster},
+    Env = [{mode, cluster}, {storage_engine, legacy}, {ra_system, System}, {cluster_name, Cluster},
            {data_dir, DataDir}, {cluster_members, Members},
            {cluster_seed_node, Seed}, {cluster_allow_bootstrap, Bootstrap},
            {cluster_bootstrap_timeout, 30000}],

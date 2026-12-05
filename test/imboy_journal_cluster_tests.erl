@@ -8,15 +8,13 @@ single_node_cluster_persists_across_system_restart() ->
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     DataDir = filename:join("/tmp", "imboy-journal-eunit-" ++ Suffix),
-    SystemName = imboy_journal_eunit_system,
-    ClusterName = imboy_journal_eunit_cluster,
-    ok = application:set_env(imboy_journal, mode, single),
-    ok = application:set_env(imboy_journal, ra_system, SystemName),
-    ok = application:set_env(imboy_journal, cluster_name, ClusterName),
-    ok = application:set_env(imboy_journal, data_dir, DataDir),
-    ok = application:set_env(imboy_journal, max_events, 100),
-    ok = application:set_env(imboy_journal, max_payload_bytes, 1024),
-    ok = application:set_env(imboy_journal, default_timeout, 5000),
+    SystemName = list_to_atom("imboy_journal_eunit_system_" ++ Suffix),
+    ClusterName = list_to_atom("imboy_journal_eunit_cluster_" ++ Suffix),
+    Env = [{mode, single}, {ra_system, SystemName}, {cluster_name, ClusterName},
+           {data_dir, DataDir}, {max_events, 100}, {max_payload_bytes, 1024},
+           {storage_engine, legacy}, {default_timeout, 5000}],
+    OldEnv = [{K, application:get_env(imboy_journal, K)} || {K, _} <- Env],
+    lists:foreach(fun({K, V}) -> application:set_env(imboy_journal, K, V) end, Env),
     try
         {ok, Sup1} = imboy_journal_sup:start_link(),
         unlink(Sup1),
@@ -45,6 +43,14 @@ single_node_cluster_persists_across_system_restart() ->
         ?assertEqual(<<"event-1">>, maps:get(event_id, PageEvent)),
         stop_supervisor(Sup2)
     after
+        case whereis(imboy_journal_sup) of
+            undefined -> ok;
+            Pid -> stop_supervisor(Pid)
+        end,
+        lists:foreach(fun
+            ({K, undefined}) -> application:unset_env(imboy_journal, K);
+            ({K, {ok, V}}) -> application:set_env(imboy_journal, K, V)
+        end, OldEnv),
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)
     end.

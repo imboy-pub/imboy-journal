@@ -4,6 +4,7 @@
 -export([
     init/1,
     version/0,
+    init_aux/1, handle_aux/5,
     apply/3,
     query_event_metadata/2,
     query_partition_metadata/4,
@@ -51,6 +52,21 @@ init(Conf) ->
         reclaimed_through => #{},
         partition_cutovers => #{}
     }.
+
+-spec init_aux(atom()) -> map().
+init_aux(_Name) -> #{}.
+
+-spec handle_aux(atom(), term(), term(), map(), ra_aux:internal_state()) -> tuple().
+handle_aux(leader, {call, _From}, storage_engine, Aux, Internal) ->
+    {reply, wal, Aux, Internal};
+handle_aux(leader, {call, _From}, {admit, Bytes}, Aux, Internal)
+    when is_integer(Bytes), Bytes >= 0 ->
+    ClusterName = maps:get(name, ra_aux:machine_state(Internal)),
+    {reply, imboy_journal_disk_guard:admit(ClusterName, Bytes), Aux, Internal};
+handle_aux(_Role, {call, _From}, _Command, Aux, Internal) ->
+    {reply, {error, unsupported_storage_engine}, Aux, Internal};
+handle_aux(_Role, cast, _Command, Aux, Internal) ->
+    {no_reply, Aux, Internal}.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
@@ -680,7 +696,8 @@ overview(State) ->
         required_consumers => maps:get(required_consumers, State)
     }.
 
-validate_event(Event, _State) ->
+-spec validate_event(map(), map()) -> ok | {error, term()}.
+validate_event(Event, State) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
     case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
         true -> {error, reserved_field};
@@ -701,7 +718,7 @@ validate_event(Event, _State) ->
                         is_integer(SchemaVersion) andalso SchemaVersion > 0 andalso
                         is_binary(EventType) andalso byte_size(EventType) > 0 andalso
                         is_binary(Payload),
-                    MaxPayloadBytes = maps:get(max_payload_bytes, _State),
+                    MaxPayloadBytes = maps:get(max_payload_bytes, State),
                     case Valid of
                         false -> {error, invalid_event};
                         true when byte_size(Payload) > MaxPayloadBytes ->
