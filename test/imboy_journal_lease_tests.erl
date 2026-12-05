@@ -91,3 +91,17 @@ append_requires_owner_and_lease_in_one_ra_command_test() ->
     {S0, {error, lease_event_identity_mismatch}} =
         run({append_if_owner_and_lease, 99, Proof#{actor => 303}, Event}, S0).
 
+
+partition_owner_query_reads_committed_raft_state_test() ->
+    S0 = initial(),
+    ?assertEqual({ok, unowned},
+        imboy_journal_wal_machine:query_partition_owner(?P, S0)),
+    S1 = new_state(),
+    ?assertEqual({ok, {active, 99}},
+        imboy_journal_wal_machine:query_partition_owner(?P, S1)),
+    {S2, ok} = run({transition_partition_owner, ?P, {active, 99}, {retired, 99}}, S1),
+    ?assertEqual({ok, {retired, 99}},
+        imboy_journal_wal_machine:query_partition_owner(?P, S2)),
+    ?assertEqual({error, invalid_partition_key},
+        imboy_journal_wal_machine:query_partition_owner(<<>>, S2)).
+
