@@ -2,7 +2,8 @@
 -behaviour(gen_server).
 
 -export([start_link/0, server_id/0, status/0, admission_ready/1, sync_identity/2,
-         activate_member/2, bootstrap_store_is_new/2]).
+         activate_member/2, bootstrap_store_is_new/2, bootstrap_config/2,
+         ensure_cluster_mesh/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -type server_id() :: {atom(), node()}.
@@ -85,9 +86,11 @@ handle_cast(_Request, State) ->
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, #{server_id := {ClusterName, _Node}}) ->
+terminate(_Reason, #{server_id := {ClusterName, _Node}, system_name := SystemName}) ->
     %% Ra owns its own supervised system and durable files. Do not delete or
     %% recreate that system when this adapter process is restarted.
+    %% A bootstrap offer is only valid while this adapter runs.
+    persistent_term:erase({?MODULE, bootstrap_config, SystemName, ClusterName}),
     persistent_term:put({?MODULE, ready, ClusterName}, false),
     ok.
 
@@ -119,7 +122,7 @@ start_single_node() ->
             DataDir = filename:absname(DataDir0),
             RaDataDir = filename:join(DataDir, "ra"),
             Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
-            case prepare_ra_system(SystemName, ClusterName, RaDataDir) of
+            case prepare_ra_system(SystemName, ClusterName, RaDataDir, Machine, [node()]) of
                 ok ->
                     start_single_cluster(SystemName, ClusterName, Machine, DataDir);
                 {error, _} = Error -> Error
@@ -167,7 +170,7 @@ start_cluster_node() ->
             DataDir = filename:absname(DataDir0),
             RaDataDir = filename:join(DataDir, "ra"),
             Machine = machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize),
-            case prepare_ra_system(SystemName, ClusterName, RaDataDir) of
+            case prepare_ra_system(SystemName, ClusterName, RaDataDir, Machine, Members) of
                 ok ->
                     start_cluster_member(SystemName, ClusterName, Machine,
                                          DataDir, Members, SeedNode, BootstrapTimeout);
@@ -191,37 +194,117 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
             {error, {member_recovery_failed, Reason}};
         new ->
             case {bootstrap_store_is_new(SystemName, ClusterName),
-                  application:get_env(imboy_journal, cluster_allow_bootstrap, false),
-                  node() =:= SeedNode} of
-                {false, _, _} ->
+                  application:get_env(imboy_journal, cluster_allow_bootstrap, false)} of
+                {false, _} ->
                     {error, existing_store_missing_identity};
-                {true, true, false} ->
-                    %% A new non-seed makes its system available to bootstrap.
-                    {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                {true, true, true} ->
-                    case wait_for_member_systems(SystemName, Members, BootstrapTimeout) of
+                {true, true} ->
+                    %% Ra persists the seed's configuration on every member, so each
+                    %% member publishes the cluster it is willing to become. The seed
+                    %% only bootstraps once every member publishes the same one.
+                    BootstrapConfig = {SeedNode, lists:sort(Members), Machine,
+                                       imboy_journal_wal_machine:version()},
+                    persistent_term:put(
+                        {?MODULE, bootstrap_config, SystemName, ClusterName},
+                        BootstrapConfig
+                    ),
+                    Result =
+                        case node() =:= SeedNode of
+                            true ->
+                                bootstrap_seed(SystemName, ClusterName, Machine, ServerIds,
+                                               Members, BootstrapConfig, BootstrapTimeout);
+                            false ->
+                                %% A new non-seed makes its system available to bootstrap.
+                                ok
+                        end,
+                    case Result of
                         ok ->
-                            case members_are_new(SystemName, ClusterName, Members) of
-                                true ->
-                                    Configs = new_server_configs(ClusterName, Machine, ServerIds),
-                                    case ra:start_cluster(SystemName, Configs, BootstrapTimeout) of
-                                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
-                                            case sync_and_activate(SystemName, ClusterName, Started) of
-                                                ok -> {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
-                                                Error -> Error
-                                            end;
-                                        Other -> {error, {cluster_bootstrap_failed, Other}}
-                                    end;
-                                false ->
-                                    {error, existing_cluster_requires_member_recovery}
-                            end;
-                        {error, _} = Error ->
+                            {ok, ServerId, SystemName, DataDir, cluster, Members, SeedNode};
+                        Error ->
+                            persistent_term:erase(
+                                {?MODULE, bootstrap_config, SystemName, ClusterName}
+                            ),
                             Error
                     end;
                 _ ->
                     {error, cluster_bootstrap_not_authorized}
             end
     end.
+
+bootstrap_seed(SystemName, ClusterName, Machine, ServerIds, Members, BootstrapConfig,
+               Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    case await_bootstrap_offers(SystemName, ClusterName, Members, BootstrapConfig, Deadline) of
+        ok ->
+            case ensure_cluster_mesh(Members, remaining(Deadline)) of
+                ok ->
+                    Configs = new_server_configs(ClusterName, Machine, ServerIds),
+                    case ra:start_cluster(SystemName, Configs, Timeout) of
+                        {ok, Started, _NotStarted} when length(Started) >= 2 ->
+                            sync_and_activate(SystemName, ClusterName, Started);
+                        Other ->
+                            {error, {cluster_bootstrap_failed, Other}}
+                    end;
+                {error, _} = Error ->
+                    Error
+            end;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% Every member must publish the same bootstrap configuration. Ra persists the
+%% seed's configuration on all of them, so a member configured differently would
+%% hold a store that disagrees with its own configuration forever.
+await_bootstrap_offers(SystemName, ClusterName, Members, BootstrapConfig, Deadline) ->
+    Offers = [{Node, bootstrap_offer(SystemName, ClusterName, Node, BootstrapConfig)}
+              || Node <- Members],
+    case [Error || {_, {error, _} = Error} <- Offers] of
+        [Error | _] ->
+            Error;
+        [] ->
+            case [Node || {Node, pending} <- Offers] of
+                [] ->
+                    ok;
+                Pending ->
+                    Remaining = remaining(Deadline),
+                    case Remaining > 0 of
+                        true ->
+                            timer:sleep(erlang:min(250, Remaining)),
+                            await_bootstrap_offers(
+                                SystemName, ClusterName, Members, BootstrapConfig, Deadline
+                            );
+                        false ->
+                            {error, {cluster_members_not_ready, Pending}}
+                    end
+            end
+    end.
+
+%% A member that is still starting stays pending. One whose adapter has left
+%% after starting its Ra system declined bootstrap or failed on its own. Any RPC
+%% failure keeps waiting: a timeout is deliberately not a match.
+bootstrap_offer(SystemName, ClusterName, Node, BootstrapConfig) ->
+    System = rpc:call(Node, ra_system, fetch, [SystemName], 1000),
+    Uid = rpc:call(Node, ra_directory, uid_of, [SystemName, ClusterName], 1000),
+    Offer = rpc:call(Node, ?MODULE, bootstrap_config, [SystemName, ClusterName], 1000),
+    Adapter = rpc:call(Node, erlang, whereis, [?MODULE], 1000),
+    case {Uid, Offer, Adapter, System} of
+        {_, BootstrapConfig, _, _} ->
+            ok;
+        {Persisted, _, _, _} when is_binary(Persisted) ->
+            %% A persisted member never bootstraps again.
+            {error, existing_cluster_requires_member_recovery};
+        {_, {_, _, _, _}, _, _} ->
+            %% Another seed, voter set, machine configuration or machine version.
+            {error, {cluster_bootstrap_config_mismatch, Node}};
+        {_, _, Pid, _} when is_pid(Pid) ->
+            pending;
+        {_, _, undefined, Running} when is_map(Running) ->
+            {error, {cluster_bootstrap_declined, Node}};
+        _ ->
+            pending
+    end.
+
+remaining(Deadline) ->
+    erlang:max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 new_server_configs(ClusterName, Machine, ServerIds) ->
     [begin
@@ -244,7 +327,17 @@ sync_identity(SystemName, ClusterName) ->
             {ok, Directory} = ra_system:lookup_name(SystemName, directory_rev),
             %% Ra registers names.dets asynchronously. Sync the UID mapping
             %% before exposing durable acceptance, including immediate VM halt.
-            dets:sync(Directory);
+            case dets:sync(Directory) of
+                ok ->
+                    Members = case application:get_env(imboy_journal, mode, single) of
+                        cluster -> application:get_env(imboy_journal, cluster_members, []);
+                        single -> [node()]
+                    end,
+                    Dir = application:get_env(imboy_journal, data_dir, "data/imboy_journal"),
+                    Identity = member_identity(SystemName, ClusterName, Uid, Members),
+                    persist_identity(member_identity_path(Dir, ClusterName), Identity);
+                Error -> Error
+            end;
         undefined -> {error, member_identity_missing}
     end.
 
@@ -282,21 +375,34 @@ restart_local_member(SystemName, ServerId) ->
 bootstrap_store_is_new(SystemName, ClusterName) ->
     persistent_term:get({?MODULE, new_store, SystemName, ClusterName}, false).
 
-record_store_state(SystemName, ClusterName, Dir) ->
+-spec bootstrap_config(atom(), atom()) -> term().
+bootstrap_config(SystemName, ClusterName) ->
+    persistent_term:get({?MODULE, bootstrap_config, SystemName, ClusterName}, undefined).
+
+record_store_state(SystemName, ClusterName, Dir, Machine, Members) ->
     %% Refuse missing identity BEFORE starting Ra: its WAL recovery skips
     %% records for unregistered UIDs, so a refusal after startup is too late.
     %% Opening existing DETS read-only with repair disabled preserves evidence.
+    persistent_term:erase({?MODULE, bootstrap_config, SystemName, ClusterName}),
     persistent_term:put({?MODULE, new_store, SystemName, ClusterName}, false),
     Owner = self(),
     Tag = make_ref(),
     {Pid, Ref} = spawn_monitor(fun() ->
         Result = case file:list_dir(Dir) of
-            {error, enoent} -> {ok, true};
-            {ok, []} -> {ok, true};
+            {error, enoent} -> fresh_member(Dir, ClusterName);
+            {ok, []} -> fresh_member(Dir, ClusterName);
             {ok, _Files} ->
-                case existing_store_identity(SystemName, ClusterName, Dir) of
-                    ok -> {ok, false};
-                    Error -> Error
+                %% Ra system scaffolding on a node that never became a member,
+                %% for example after an interrupted bootstrap, is still a fresh
+                %% store. Only a persisted member directory is existing data.
+                case member_directory_present(Dir) of
+                    false ->
+                        fresh_member(Dir, ClusterName);
+                    true ->
+                        case existing_store_identity(SystemName, ClusterName, Dir, Machine, Members) of
+                            ok -> {ok, false};
+                            Error -> Error
+                        end
                 end;
             {error, Reason} -> {error, {data_dir_unavailable, Reason}}
         end,
@@ -317,10 +423,20 @@ record_store_state(SystemName, ClusterName, Dir) ->
         Error -> Error
     end.
 
-existing_store_identity(SystemName, ClusterName, Dir) ->
+%% Ra stores each member's durable state under <Ra data dir>/<uid>/. On a fresh
+%% node ra_system:start/1 only creates shared scaffolding (names.dets, meta.dets,
+%% wal/), which is not evidence that a member ever existed.
+member_directory_present(Dir) ->
+    {ok, Entries} = file:list_dir(Dir),
+    lists:any(fun(Entry) ->
+                 Entry =/= "wal" andalso filelib:is_dir(filename:join(Dir, Entry))
+              end, Entries).
+
+existing_store_identity(SystemName, ClusterName, Dir, Machine, Members) ->
     case ra_system:fetch(SystemName) of
         #{data_dir := Dir} ->
-            validate_existing_uid(ra_directory:uid_of(SystemName, ClusterName));
+            existing_uid(SystemName, ra_directory:uid_of(SystemName, ClusterName), Dir, ClusterName,
+                         Machine, Members);
         undefined ->
             Name = imboy_journal_identity_probe,
             File = filename:join(Dir, "names.dets"),
@@ -328,7 +444,8 @@ existing_store_identity(SystemName, ClusterName, Dir) ->
                 {ok, Name} ->
                     try
                         case dets:lookup(Name, ClusterName) of
-                            [{ClusterName, Uid}] -> validate_existing_uid(Uid);
+                            [{ClusterName, Uid}] ->
+                                existing_uid(SystemName, Uid, Dir, ClusterName, Machine, Members);
                             [] -> {error, existing_store_missing_identity}
                         end
                     after dets:close(Name)
@@ -340,17 +457,115 @@ existing_store_identity(SystemName, ClusterName, Dir) ->
             {error, {ra_system_data_dir_mismatch, Dir, ActualDir}}
     end.
 
-validate_existing_uid(Uid) when is_binary(Uid), byte_size(Uid) > 0 -> ok;
-validate_existing_uid(_) -> {error, existing_store_missing_identity}.
+existing_uid(SystemName, Uid, Dir, ClusterName, Machine, Members)
+  when is_binary(Uid), byte_size(Uid) > 0 ->
+    Expected = member_identity(SystemName, ClusterName, Uid, Members),
+    Member = binary_to_list(Uid),
+    {ok, Files} = file:list_dir(Dir),
+    case [F || F <- Files, F =/= "wal", filelib:is_dir(filename:join(Dir, F))] of
+        [Member] ->
+            case verify_persisted_member_config(filename:join(Dir, Member), ClusterName,
+                                                Uid, Machine, Members) of
+                ok -> check_identity(member_identity_path(filename:dirname(Dir), ClusterName), Expected);
+                Error -> Error
+            end;
+        _ -> {error, {ra_member_config_mismatch, {ClusterName, node()}}}
+    end;
+existing_uid(_SystemName, _Uid, _Dir, _ClusterName, _Machine, _Members) ->
+    {error, existing_store_missing_identity}.
 
-prepare_ra_system(SystemName, ClusterName, RaDataDir) ->
-    case ensure_storage_format_marker(filename:dirname(RaDataDir), RaDataDir) of
-        ok -> prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir);
+%% The persisted Ra member config binds this store to its node, voter set and
+%% retention policy. Ra restores state from snapshots, so a changed policy would
+%% otherwise be ignored silently on this node alone.
+verify_persisted_member_config(MemberDir, ClusterName, Uid,
+                               {module, imboy_journal_wal_machine, Config}, Members) ->
+    ServerId = {ClusterName, node()},
+    Voters = lists:sort([{ClusterName, N} || N <- Members]),
+    Persisted =
+        try ra_log:read_config(MemberDir)
+        catch _:Caught -> {error, {unreadable, Caught}}
+        end,
+    case Persisted of
+        {ok, #{id := ServerId, cluster_name := ClusterName, uid := Uid,
+               initial_members := Ids,
+               machine := {module, imboy_journal_wal_machine, Stored}}} ->
+            case lists:sort(Ids) =:= Voters andalso
+                 retention_policy(Stored) =:= retention_policy(Config) of
+                true -> ok;
+                false -> {error, {ra_member_config_mismatch, ServerId}}
+            end;
+        {error, Reason} ->
+            {error, {ra_member_config_unreadable, ServerId, Reason}};
+        _ ->
+            {error, {ra_member_config_mismatch, ServerId}}
+    end.
+
+-define(RETENTION_KEYS, [required_consumers, max_pending_payload_bytes, snapshot_interval]).
+
+retention_policy(Config) ->
+    Policy = maps:with(?RETENTION_KEYS, Config),
+    Consumers = maps:get(required_consumers, Policy, []),
+    %% Consumer order has no meaning; the set does.
+    Policy#{required_consumers => lists:usort(Consumers)}.
+
+fresh_member(Dir, ClusterName) ->
+    case file:read_link_info(member_identity_path(filename:dirname(Dir), ClusterName)) of
+        {error, enoent} -> {ok, true};
+        _ -> {error, existing_store_missing_identity}
+    end.
+
+member_identity(System, Cluster, Uid, Members) ->
+    #{schema_version => 1, system => System, cluster => Cluster,
+      server_id => {Cluster, node()}, uid => Uid, members => Members}.
+
+member_identity_path(Dir, Cluster) ->
+    filename:join([Dir, "identity", atom_to_list(Cluster) ++ ".term"]).
+
+%% Upgrade an older installation without a sidecar only after the UID,
+%% persisted machine and exact voter set have been independently verified.
+check_identity(Path, Expected) ->
+    case file:read_file(Path) of
+        {error, enoent} -> ok;
+        {ok, Bin} ->
+            try binary_to_term(Bin, [safe]) of
+                #{members := Members} = Stored when is_list(Members) ->
+                    Match = maps:remove(members, Stored) =:= maps:remove(members, Expected)
+                        andalso lists:sort(Members) =:= lists:sort(maps:get(members, Expected)),
+                    case Match of
+                        true -> ok;
+                        false -> {error, member_identity_mismatch}
+                    end;
+                _ -> {error, member_identity_mismatch}
+            catch error:badarg -> {error, member_identity_invalid}
+            end;
         Error -> Error
     end.
 
-prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir) ->
-    case record_store_state(SystemName, ClusterName, RaDataDir) of
+persist_identity(Path, Identity) ->
+    ok = filelib:ensure_dir(Path),
+    Temp = Path ++ ".tmp-" ++ integer_to_list(erlang:unique_integer([positive])),
+    case file:write_file(Temp, term_to_binary(Identity, [compressed]), [exclusive, sync]) of
+        ok ->
+            try
+                case file:rename(Temp, Path) of
+                    ok -> ra_lib:sync_dir(filename:dirname(Path));
+                    Error -> Error
+                end
+            after file:delete(Temp) end;
+        Error -> Error
+    end.
+
+prepare_ra_system(SystemName, ClusterName, RaDataDir, Machine, Members) ->
+    case ensure_storage_format_marker(filename:dirname(RaDataDir), RaDataDir) of
+        ok ->
+            prepare_ra_system_after_format_check(
+                SystemName, ClusterName, RaDataDir, Machine, Members
+            );
+        Error -> Error
+    end.
+
+prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir, Machine, Members) ->
+    case record_store_state(SystemName, ClusterName, RaDataDir, Machine, Members) of
         ok ->
             case filelib:ensure_dir(filename:join(RaDataDir, ".keep")) of
                 ok -> ensure_ra_system(SystemName, ra_system_config(SystemName, RaDataDir));
@@ -359,41 +574,43 @@ prepare_ra_system_after_format_check(SystemName, ClusterName, RaDataDir) ->
         Error -> Error
     end.
 
-members_are_new(SystemName, ClusterName, Members) ->
-    lists:all(
-        fun(MemberNode) ->
-            %% A timeout or an existing UID is deliberately not 'new'.
-            rpc:call(MemberNode, ra_directory, uid_of,
-                     [SystemName, ClusterName], 1000) =:= undefined andalso
-            rpc:call(MemberNode, ?MODULE, bootstrap_store_is_new,
-                     [SystemName, ClusterName], 1000) =:= true
-        end, Members).
+%% Ra needs every member to reach every other member directly. Automatic
+%% connections link the seed to each member but not the members to each other,
+%% and global disconnects such a topology as overlapping partitions.
+-spec ensure_cluster_mesh([node()], non_neg_integer()) -> ok | {error, term()}.
+ensure_cluster_mesh(Members, Timeout) ->
+    ensure_cluster_mesh_until(Members, erlang:monotonic_time(millisecond) + Timeout).
 
-wait_for_member_systems(SystemName, Members, Timeout) ->
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    wait_for_member_systems_until(SystemName, Members, Deadline).
-
-wait_for_member_systems_until(SystemName, Members, Deadline) ->
-    Ready = lists:all(
-        fun(MemberNode) ->
-            case rpc:call(MemberNode, ra_system, fetch, [SystemName], 500) of
-                System when is_map(System) -> true;
-                _ -> false
-            end
-        end,
-        Members
-    ),
-    case Ready of
+ensure_cluster_mesh_until(Members, Deadline) ->
+    Connected =
+        lists:all(
+            fun(NodeA) ->
+                lists:all(
+                    fun(NodeB) ->
+                        NodeA =:= NodeB orelse
+                            rpc:call(NodeA, net_kernel, connect_node, [NodeB], 1000) =:= true
+                    end,
+                    Members
+                )
+            end,
+            Members
+        ),
+    case Connected of
         true ->
+            %% Settle global names on every member before Ra forms the cluster.
+            lists:foreach(
+                fun(Node) -> _ = rpc:call(Node, global, sync, [], 2000) end,
+                Members
+            ),
             ok;
         false ->
-            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            Remaining = remaining(Deadline),
             case Remaining > 0 of
                 true ->
-                    timer:sleep(erlang:min(500, Remaining)),
-                    wait_for_member_systems_until(SystemName, Members, Deadline);
+                    timer:sleep(erlang:min(250, Remaining)),
+                    ensure_cluster_mesh_until(Members, Deadline);
                 false ->
-                    {error, {cluster_members_not_ready, Members}}
+                    {error, {cluster_distribution_mesh_incomplete, Members}}
             end
     end.
 

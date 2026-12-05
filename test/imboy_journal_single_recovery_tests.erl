@@ -1,8 +1,8 @@
 -module(imboy_journal_single_recovery_tests).
 -include_lib("eunit/include/eunit.hrl").
--export([open_store/1]).
+-export([open_store/1, open_store/2]).
 
-abrupt_restart_preserves_registered_identity_test_() ->
+abrupt_restart_and_member_identity_test_() ->
     {timeout, 60, fun() ->
         Dir = filename:join("/tmp", "journal-single-wal-" ++ os:getpid() ++ "-" ++
                            integer_to_list(erlang:unique_integer([positive]))),
@@ -25,6 +25,24 @@ exercise_restart(Dir) ->
         ok = await_down(Peer, 100),
         FirstUid
     end),
+    peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
+    peer_run(fun(Peer) ->
+        ?assertMatch({error, _}, peer:call(Peer, ?MODULE, open_store,
+                       [Dir, [{max_pending_payload_bytes, 1}]])),
+        ?assertEqual(undefined, peer:call(Peer, ra_system, fetch, [imboy_journal]))
+    end),
+    %% A clean previous release may have a valid Ra registration and config
+    %% without a Journal sidecar. Upgrade it without replacing its member.
+    IdentityPath = filename:join([Dir, "identity", "imboy_journal.term"]),
+    {ok, IdentityBin} = file:read_file(IdentityPath),
+    Identity = binary_to_term(IdentityBin, [safe]),
+    ?assertEqual(Uid, maps:get(uid, Identity)),
+    ok = file:write_file(IdentityPath, term_to_binary(Identity#{uid => <<"wrong">>})),
+    peer_run(fun(Peer) ->
+        ?assertMatch({error, _}, peer:call(Peer, ?MODULE, open_store, [Dir])),
+        ?assertEqual(undefined, peer:call(Peer, ra_system, fetch, [imboy_journal]))
+    end),
+    ok = file:delete(IdentityPath),
     peer_run(fun(Peer) -> check_recovered(Peer, Dir, Event, Uid) end),
     RaDir = filename:join(Dir, "ra"),
     Names = filename:join(RaDir, "names.dets"),
@@ -61,7 +79,11 @@ peer_run(Run) ->
     try Run(Peer) after peer:stop(Peer) end.
 
 open_store(Dir) ->
+    open_store(Dir, []).
+
+open_store(Dir, Overrides) ->
     ok = file:set_cwd(Dir),
     ok = application:load(imboy_journal),
     ok = application:set_env(imboy_journal, data_dir, Dir),
+    lists:foreach(fun({K,V}) -> application:set_env(imboy_journal, K, V) end, Overrides),
     application:ensure_all_started(imboy_journal).

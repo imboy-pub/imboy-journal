@@ -10,9 +10,27 @@
 
 Single-member and three-member modes share the public API. `disabled` starts no Journal children, `single` starts one local member, and `cluster` requires exactly three distinct full Erlang node names with a common member list and seed. Each member uses an independent persistent directory.
 
-三成员首次引导必须显式设置 `cluster_allow_bootstrap=true)。正常重启保持 false；每个成员从原目录独立恢复。存在数据但丢失身份或其他恢复错误时拒绝启动，不重新创建空集群。`server_id/0` 在准备完成前返回 `member_not_ready`。
+三成员首次引导必须显式设置 `cluster_allow_bootstrap=true`。正常重启保持 false；每个成员从原目录独立恢复。存在数据但丢失身份或其他恢复错误时拒绝启动，不重新创建空集群。`server_id/0` 在准备完成前返回 `member_not_ready`。
 
 Three-member bootstrap requires explicit `cluster_allow_bootstrap=true`. Keep it false during normal restarts. Each member recovers independently from its original directory. If data exists but identity is missing or recovery fails, startup is refused rather than creating an empty cluster. `server_id/0` returns `member_not_ready` until admission is ready.
+
+首次引导时，每个新成员都会发布它愿意加入的集群：seed、成员表、机器配置和机器版本。只有三个成员发布的内容完全一致、且每个成员都设置了 `cluster_allow_bootstrap=true`，seed 才会创建 Ra 集群。Ra 会把 seed 的机器配置持久化到所有成员上，配置不一致的成员此后将无法通过自己的重启校验。创建集群之前，seed 还会把每个成员与其他成员直接相连：成员只与 seed 相连的拓扑会被 `global` 判为重叠分区并断开。
+
+At first bootstrap every new member publishes the cluster it is willing to join: seed, member list, machine configuration and machine version. The seed forms the Ra cluster only when all three members publish exactly the same configuration and every member sets `cluster_allow_bootstrap=true`. Ra persists the seed's machine configuration on every member, so a member configured differently could never pass its own restart check. Before forming the cluster the seed also connects every member directly to every other member: a topology where the members are only linked to the seed can make `global` disconnect them as overlapping partitions.
+
+以下原因出现在 `imboy_journal_cluster` 子进程的启动错误中，与成员相关的原因带有成员节点。
+
+These reasons appear in the startup error of the `imboy_journal_cluster` child; member-specific ones carry the member node.
+
+| 启动拒绝原因 / Startup refusal | 含义 / Meaning |
+|---|---|
+| `cluster_bootstrap_config_mismatch` | 某成员发布了不同的 seed、成员表、机器配置或版本 / a member published a different seed, member list, machine configuration or version |
+| `cluster_bootstrap_declined` | 某成员未授权引导或启动失败 / a member did not authorize bootstrap or failed to start |
+| `existing_cluster_requires_member_recovery` | 某成员已是持久化成员，不会被再次引导 / a member is already a persisted member and never bootstraps again |
+| `cluster_members_not_ready` | 成员在 `cluster_bootstrap_timeout` 内未就绪 / members were not ready within `cluster_bootstrap_timeout` |
+| `cluster_distribution_mesh_incomplete` | 成员之间在超时内无法直连 / members could not reach each other directly within the timeout |
+| `ra_member_config_mismatch` | 已有存储绑定的节点、voter 集合或保留策略与当前配置不一致 / an existing store is bound to a different node, voter set or retention policy |
+| `ra_member_config_unreadable` | 已持久化的 Ra 成员配置无法读取 / the persisted Ra member configuration cannot be read |
 
 Ra 文件位于 `<data_dir>/ra`，Ra WAL 位于其 `wal` 子目录。生产应使用绝对路径和持久化卷。
 
@@ -46,6 +64,14 @@ The event, pending-byte, deduplication-tombstone, and partition limits are hard 
 新数据目录启动时写入固定格式标记 `.imboy_journal_storage_format=wal-v1`。已有 `.imboy_journal_storage_engine=wal` 的目录可在验证后建立新格式标记；其他旧标记值均拒绝启动。没有标记但 Ra 数据目录非空的目录也拒绝启动。
 
 A new data directory receives the fixed `.imboy_journal_storage_format=wal-v1` marker. A directory marked by the previous `.imboy_journal_storage_engine=wal` marker may be adopted after validation. Other previous marker values are rejected. An unmarked, non-empty Ra data directory is also rejected.
+
+已有存储绑定创建它时的节点、voter 集合和保留策略（`required_consumers`、`max_pending_payload_bytes`、`snapshot_interval`）。Ra 从 Snapshot 恢复状态机，停机期间修改这些配置不会生效，因此这类改动在启动时被拒绝（`ra_member_config_mismatch`），而不是静默沿用旧值。`required_consumers` 的顺序没有含义。
+
+An existing store is bound to the node, voter set and retention policy (`required_consumers`, `max_pending_payload_bytes`, `snapshot_interval`) it was created with. Ra restores machine state from snapshots, so editing these while the node is down would not take effect; such a change is rejected at startup with `ra_member_config_mismatch` instead of silently keeping the old policy. The order of `required_consumers` carries no meaning.
+
+只有 Ra 系统脚手架（`names.dets`、`meta.dets`、`wal/`）的目录仍是新存储：尚未成为成员的节点重启应用后仍可被引导。只有 `<data_dir>/ra/<uid>/` 成员目录才算已有数据；存在成员目录但缺少身份时照旧拒绝启动。
+
+A directory that only holds Ra system scaffolding (`names.dets`, `meta.dets`, `wal/`) is still a fresh store: a node that never became a member may restart its application and still be bootstrapped. Only a member directory `<data_dir>/ra/<uid>/` counts as existing data; a member directory without identity is still refused.
 
 不支持将旧状态机 Snapshot 直接交给 WAL 状态机恢复，不支持在线格式转换。需要保留历史数据时，必须先备份并单独设计、验证离线导出/导入流程。
 

@@ -17,7 +17,13 @@
       {cluster_bootstrap_timeout, 60000},
       %% 仅首次创建三成员集群时显式设为 true；正常重启保持 false。
       %% Explicitly enable only for initial three-member bootstrap, not recovery.
+      %% 首次引导要求三个成员都开启，且各成员的机器配置完全一致。
+      %% Initial bootstrap needs every member to enable it with an identical machine configuration.
       {cluster_allow_bootstrap, false},
+      %% 保留策略绑定已有存储：在已有数据目录上修改 required_consumers、
+      %% max_pending_payload_bytes 或 snapshot_interval 会在启动时被拒绝。
+      %% The retention policy is bound to an existing store: changing required_consumers,
+      %% max_pending_payload_bytes or snapshot_interval on an existing data directory is refused at startup.
       {max_pending_payload_bytes, 1073741824},
       {max_dedup_entries, 1000000},
       {max_partitions, 100000},

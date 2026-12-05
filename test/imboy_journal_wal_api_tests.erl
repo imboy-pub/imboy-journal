@@ -10,10 +10,11 @@ wal_machine_is_available_through_public_api() ->
     SystemName = list_to_atom("imboy_journal_wal_api_system_" ++ Suffix),
     ClusterName = list_to_atom("imboy_journal_wal_api_cluster_" ++ Suffix),
     DataDir = filename:join("/tmp", "imboy-journal-wal-api-" ++ Suffix),
-    EnvKeys = [mode, ra_system, cluster_name, data_dir, required_consumers,
+    EnvKeys = [disk_guard_enabled, mode, ra_system, cluster_name, data_dir, required_consumers,
                max_events, max_payload_bytes, max_read_page_size,
                max_pending_payload_bytes, max_dedup_entries, max_partitions, default_timeout],
     OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
+    ok = application:set_env(imboy_journal, disk_guard_enabled, false),
     ok = application:set_env(imboy_journal, mode, single),
     ok = application:set_env(imboy_journal, ra_system, SystemName),
     ok = application:set_env(imboy_journal, cluster_name, ClusterName),
@@ -91,6 +92,17 @@ lease_append_uses_ra_admission_time() ->
                       issued_at_ms => Now, expires_at_ms => Now + 60000},
     Event = (event(<<"leased">>, <<"leased">>))#{partition_key => P, producer_id => <<"101">>,
                                                  event_type => <<"message.c2c.accepted">>},
+    %% None of the public payload write paths may bypass leader admission.
+    ok = application:set_env(imboy_journal, disk_guard_enabled, true),
+    try
+        ?assertEqual({error, disk_guard_unavailable}, imboy_journal:append(Event)),
+        ?assertEqual({error, disk_guard_unavailable}, imboy_journal:append_if_owner(Event, 1, 5000)),
+        ?assertEqual({error, disk_guard_unavailable},
+                     imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000)),
+        {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased">>)
+    after
+        ok = application:set_env(imboy_journal, disk_guard_enabled, false)
+    end,
     {ok, {ok, committed, <<"leased">>, P, 1}, _} =
         imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
     %% Lost response / same idempotency key returns the original committed receipt.

@@ -8,7 +8,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
     ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
     EnvKeys = [mode, ra_system, cluster_name, cluster_members,
-               cluster_seed_node, cluster_bootstrap_timeout, data_dir,
+               cluster_seed_node, cluster_bootstrap_timeout, cluster_allow_bootstrap, data_dir,
                required_consumers, max_pending_payload_bytes, snapshot_interval,
                max_events, max_payload_bytes, max_read_page_size, default_timeout],
     OldEnv = [{Key, application:get_env(imboy_journal, Key)} || Key <- EnvKeys],
@@ -74,8 +74,10 @@ three_member_wal_checkpoint_and_follower_restart() ->
         {ok, RestartedPeer, RestartedNode} = start_peer(FollowerName),
         try
             ?assertEqual(FollowerNode, RestartedNode),
+            %% A returning member recovers from its own directory. It never
+            %% needs bootstrap authorization to rejoin.
             ok = start_remote_journal(RestartedNode, SystemName, ClusterName, Members, node(),
-                                      FollowerDir),
+                                      FollowerDir, false),
             ok = wait_for_member_on_cluster(ServerId, RestartedNode, 30000),
             {ok, {_RestartCheckpointMeta, 2}, _} =
                 rpc:call(RestartedNode, imboy_journal, checkpoint_position,
@@ -136,13 +138,13 @@ seed_recovers_original_wal_with_two_live_peers() ->
             Names = filename:join([SeedDir,"ra","names.dets"]),
             ok = file:rename(Names, Names ++ ".hold"),
             ok = rpc:call(Seed, application, load, [imboy_journal]),
-            ok = set_journal_env(Seed, System, Cluster, Members, Seed, SeedDir),
+            ok = set_journal_env(Seed, System, Cluster, Members, Seed, SeedDir, false),
             ?assertMatch({error, {imboy_journal, {{shutdown, {failed_to_start_child,
                 imboy_journal_cluster, existing_store_missing_identity}},_}}},
                 rpc:call(Seed, application, ensure_all_started, [imboy_journal])),
             ?assertEqual(undefined, rpc:call(Seed, ra_system, fetch, [System])),
             ok = file:rename(Names ++ ".hold", Names),
-            ok = start_remote_journal(Seed, System, Cluster, Members, Seed, SeedDir),
+            ok = start_remote_journal(Seed, System, Cluster, Members, Seed, SeedDir, false),
             ?assertEqual(Uid, rpc:call(Seed, ra_directory, uid_of, [System,{Cluster,Seed}])),
             Expected = Event#{partition_seq => 1},
             {ok, {ok, [Expected]}, _} = rpc:call(Seed, imboy_journal, read_partition_page,
@@ -158,15 +160,19 @@ seed_recovers_original_wal_with_two_live_peers() ->
         file:del_dir_r(Dir)
     end.
 
-assert_member_identity(MemberNode, ClusterName, SystemName, Members, _DataDir) ->
-    %% The durable member identity is the Ra UID mapping registered from that
-    %% member's names.dets (synced by imboy_journal_cluster:sync_identity/2
-    %% before durable acceptance) plus its cluster-wide membership view.
-    Uid = rpc:call(MemberNode, ra_directory, uid_of,
-                   [SystemName, {ClusterName, MemberNode}], 5000),
+assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
+    Path = filename:join([filename:absname(DataDir), "identity",
+                           atom_to_list(ClusterName) ++ ".term"]),
+    {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
+    Identity = binary_to_term(Bin, [safe]),
+    ?assertEqual(SystemName, maps:get(system, Identity)),
+    ?assertEqual(ClusterName, maps:get(cluster, Identity)),
+    ?assertEqual({ClusterName, MemberNode}, maps:get(server_id, Identity)),
+    ?assertEqual(lists:sort(Members), lists:sort(maps:get(members, Identity))),
+    Uid = maps:get(uid, Identity),
     ?assert(is_binary(Uid)),
-    {ok, RaMembers, _Leader} = rpc:call(MemberNode, imboy_journal, health, [], 15000),
-    ?assertEqual(lists:sort([{ClusterName, N} || N <- Members]), lists:sort(RaMembers)),
+    ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
+                               [SystemName, {ClusterName, MemberNode}], 5000)),
     ok.
 
 choose_follower(ClusterName, {ClusterName, Node1},
@@ -198,11 +204,14 @@ start_peer(Name) ->
     peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
 
 start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
+    start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir, true).
+
+start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir, Bootstrap) ->
     case rpc:call(Node, application, load, [imboy_journal]) of
         ok -> ok;
         {error, {already_loaded, imboy_journal}} -> ok
     end,
-    ok = set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir),
+    ok = set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir, Bootstrap),
     case rpc:call(Node, application, ensure_all_started, [imboy_journal], 30000) of
         {ok, _Apps} -> ok;
         Other -> error({remote_wal_journal_start_failed, Node, Other})
@@ -213,9 +222,9 @@ configure_local_journal(SystemName, ClusterName, Members, SeedNode, DataDir) ->
         ok -> ok;
         {error, {already_loaded, imboy_journal}} -> ok
     end,
-    set_journal_env(node(), SystemName, ClusterName, Members, SeedNode, DataDir).
+    set_journal_env(node(), SystemName, ClusterName, Members, SeedNode, DataDir, true).
 
-set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
+set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir, Bootstrap) ->
     Env = [
         {mode, cluster},
         {required_consumers, [<<"pg_projector">>]},
@@ -226,7 +235,7 @@ set_journal_env(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
         {cluster_members, Members},
         {cluster_seed_node, SeedNode},
         {cluster_bootstrap_timeout, 30000},
-        {cluster_allow_bootstrap, true},
+        {cluster_allow_bootstrap, Bootstrap},
         {data_dir, DataDir},
         {max_events, 1000},
         {max_payload_bytes, 4096},
