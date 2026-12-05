@@ -17,6 +17,7 @@ single_node_cluster_persists_across_system_restart() ->
     ok = application:set_env(imboy_journal, data_dir, DataDir),
     ok = application:set_env(imboy_journal, max_events, 100),
     ok = application:set_env(imboy_journal, max_payload_bytes, 1024),
+    ok = application:set_env(imboy_journal, storage_engine, legacy),
     ok = application:set_env(imboy_journal, default_timeout, 5000),
     try
         {ok, Sup1} = imboy_journal_sup:start_link(),
