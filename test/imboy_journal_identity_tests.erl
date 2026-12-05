@@ -9,7 +9,7 @@ missing_identity_never_bootstraps_over_acknowledged_log() ->
     System = imboy_journal_identity_test_system,
     Cluster = imboy_journal_identity_test_cluster,
     Dir = filename:join("/tmp", "journal-identity-" ++ integer_to_list(erlang:unique_integer([positive]))),
-    Env = [{mode, single}, {ra_system, System}, {cluster_name, Cluster}, {data_dir, Dir},
+    Env = [{storage_engine, legacy}, {mode, single}, {ra_system, System}, {cluster_name, Cluster}, {data_dir, Dir},
            {disk_guard_enabled, false}, {max_payload_bytes, 1048576}, {max_events, 100}],
     Original = [{K, application:get_env(imboy_journal, K)} || {K, _} <- Env],
     lists:foreach(fun({K, V}) -> application:set_env(imboy_journal, K, V) end, Env),
