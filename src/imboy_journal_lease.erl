@@ -5,6 +5,7 @@
          protect/3, publish/4, check/4, protected/2]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
+-define(MAX_EPOCH, ?MAX_INT).
 -define(MAX_LEASE_MS, 1800000).
 %% Fixed in machine version 2; divergent per-node limits would break replay.
 -define(MAX_SCOPES, 1000000).
