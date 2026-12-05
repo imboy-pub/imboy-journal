@@ -85,5 +85,9 @@ append_requires_owner_and_lease_in_one_ra_command_test() ->
     {S0, {error, partition_owner_mismatch}} =
         run({append_if_owner_and_lease, 100, Proof, Event}, S0),
     {S0, {error, lease_partition_binding_mismatch}} =
-        run({append_if_owner_and_lease, 99, Proof#{tenant => <<"other">>}, Event}, S0).
+        run({append_if_owner_and_lease, 99, Proof#{tenant => <<"other">>}, Event}, S0),
+    {S0, {error, lease_event_identity_mismatch}} =
+        run({append_if_owner_and_lease, 99, Proof, Event#{producer_id => <<"999">>}}, S0),
+    {S0, {error, lease_event_identity_mismatch}} =
+        run({append_if_owner_and_lease, 99, Proof#{actor => 303}, Event}, S0).
 
