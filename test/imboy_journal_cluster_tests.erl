@@ -5,6 +5,7 @@ single_node_cluster_persists_across_system_restart_test_() ->
     {timeout, 30, fun single_node_cluster_persists_across_system_restart/0}.
 
 single_node_cluster_persists_across_system_restart() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     {ok, _} = application:ensure_all_started(ra),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     DataDir = filename:join("/tmp", "imboy-journal-eunit-" ++ Suffix),
