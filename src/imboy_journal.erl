@@ -184,6 +184,10 @@ current_lease_versions(Audience, Identity, Timeout) ->
         false -> {error, invalid_lease_identity}
     end.
 
+-spec ensure_lease_versions(session | c2c_send, map(), timeout_ms()) -> term().
+ensure_lease_versions(Audience, Identity, Timeout) ->
+    wal_owner_command({ensure_lease_versions, Audience, Identity}, Timeout).
+
 -spec check_session_lease(map(), timeout_ms()) -> term().
 check_session_lease(Proof, Timeout) -> check_lease(session, Proof, Timeout).
 
