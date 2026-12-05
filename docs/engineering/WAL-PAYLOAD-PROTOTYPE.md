@@ -58,4 +58,4 @@ New directories receive the fixed `.imboy_journal_storage_format=wal-v1` marker.
 
 ## 6. Backend 接口迁移 / Backend API migration
 
-旧全局 `read_page`、`register_consumer`、`ack_consumer`、`compact` API 被分区模型替代。Projector 使用 `list_partitions` 发现分区，使用 `read_partition_page` 分页读取，PostgreSQL 业务投影和事件收据事务提交后调用 `checkpoint`。客户端 ACK 与 Projector checkpoint 不得混淆。
+Projector 使用 `list_partitions` 发现分区，使用 `read_partition_page` 分页读取，PostgreSQL 业务投影和事件收据事务提交后调用 `checkpoint`。客户端 ACK 与 Projector checkpoint 不得混淆。

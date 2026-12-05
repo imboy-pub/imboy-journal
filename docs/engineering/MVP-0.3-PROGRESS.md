@@ -17,25 +17,9 @@ Journal 已决定只保留 `imboy_journal_wal_machine` 作为唯一生产状态�
 
 ## 中文
 
-### 当前 Journal 能力
+当前接口、格式和回收规则见 [API](../api/API.md)。
 
-本页记录当前状态，不以旧提交的测试结果证明新候选。接口和配置见 [API](../api/API.md)，逐项结果见 [验收矩阵](../testing/MVP-0.3-acceptance-matrix.md)。
-
-| 能力 | 实现与边界 |
-|---|---|
-| Ra 生命周期 | 独立命名 Ra System；`disabled`、单成员和三成员模式；每成员独立目录，配置 `datasync` WAL |
-| 引导与恢复 | 三成员首次引导需显式授权；身份登记同步后才开放 append；原成员独立恢复，不依赖 seed 或全部节点同时在线 |
-| 身份损坏保护 | 非空目录缺少身份时，在启动 Ra WAL 恢复前拒绝；已有 DETS 以只读、禁止修复方式检查，不新建空身份覆盖旧日志 |
-| 接收与幂等 | 六字段 schema 1、服务器序号、完整事件指纹、事件 ID/幂等键冲突拒绝；超时保留结果未知语义 |
-| 正文存储 | 格式 2 状态机仅存有界元数据；正文保留在 Ra WAL/segment；复制 `apply/3` 不做外部 I/O |
-| 有界读取 | 多数派确认的 `consistent_aux` 与公开 `ra_aux:log_fetch/2`；分片页和消费页同时受条数/字节限制，查询不追加命令 |
-| 消费与回收 | 必要消费者持久 checkpoint、单调确认；全部确认后才允许显式分批回收；`live_indexes` 保留 Snapshot 仍依赖的正文 |
-| 容量与准入 | 事件数、单条/总正文、分片、去重条目和压缩批量硬上限；可选 Leader 磁盘水位与预留，缺失/过期测量拒绝写入 |
-| 格式边界 | 新写入使用内部 `append_v2`；旧原型命令/快照明确拒绝，不进行部分重放或自动迁移 |
-
-回收保留幂等墓碑，没有自动过期或后台自动压缩。没有必要消费者时禁止回收；释放历史后禁止注册新消费者。磁盘水位不能代替文件系统配额；生产需独占目录与足够余量。多个业务分片目前共用一个 Ra cluster，尚未实现多 Ra cluster 的资源隔离或吞吐扩展。
-
-### 当前候选的验证结果
+### 2026-12-04 候选的历史验证结果
 
 2026-12-04 云电脑环境：**OTP 28.0 / ERTS 16.0、Ra 3.3.0、Rebar3 3.28.0、Debian 13.7**。代码候选基于 `728834e774390da36bea452dc6d7e9bba0a5dc04`，验证时尚未提交。该基线 SHA 不是已测试候选 SHA；代码清单和校验和见验收矩阵。
 
@@ -69,25 +53,9 @@ Backend 分支正在集成普通 C2C `text/e2ee` 创建、送达事件、有限�
 
 ## English
 
-### Current Journal capabilities
+See the [API reference](../api/API.md) for current interfaces, storage format and reclamation rules.
 
-This page records current status; older test results do not validate the new candidate. See the [API reference](../api/API.md) for interfaces/configuration and the [acceptance matrix](../testing/MVP-0.3-acceptance-matrix.md) for individual results.
-
-| Capability | Implementation and boundary |
-|---|---|
-| Ra lifecycle | Dedicated named Ra System; disabled, single-member, and three-member modes; independent member directories with `datasync` WAL configuration |
-| Bootstrap and recovery | Explicit authorization for initial three-member creation; append opens after identity synchronization; existing members recover without the seed or every node online |
-| Damaged identity protection | Missing identity in a nonempty store is refused before Ra WAL recovery starts; existing DETS is inspected read-only with repair disabled, without replacing old logs with a new empty identity |
-| Acceptance and idempotency | Six-field schema 1, server-assigned sequences, complete-event fingerprints, event-ID/idempotency-key conflict refusal, and unknown-outcome timeout semantics |
-| Payload storage | Format 2 machine state retains bounded metadata only; payloads remain in Ra WAL/segments; replicated `apply/3` performs no external I/O |
-| Bounded reads | Quorum-confirmed `consistent_aux` with public `ra_aux:log_fetch/2`; partition and consumer pages are bounded by count/bytes; queries do not append commands |
-| Consumers and reclamation | Durable required-consumer checkpoints, monotonic acknowledgement, explicit bounded reclamation only after all consumers advance, and `live_indexes` preserving payloads still needed by snapshots |
-| Capacity and admission | Hard event-count, per-event/aggregate-payload, partition, deduplication, and compaction-batch limits; optional Leader disk watermarks/reservations; missing/stale samples reject writes |
-| Format boundary | New writes use internal `append_v2`; old prototype commands/snapshots are explicitly refused without partial replay or automatic migration |
-
-Reclamation preserves deduplication tombstones; there is no automatic expiry or background compaction. No required consumers means no reclamation, and released history prevents new consumer registration. Disk watermarks do not replace filesystem quotas; production needs a dedicated directory and headroom. Business partitions currently share one Ra cluster; resource isolation and throughput scaling across multiple Ra clusters are not implemented.
-
-### Verification of the current candidate
+### Historical verification of the December 4 candidate
 
 The 2026-12-04 cloud environment was **OTP 28.0 / ERTS 16.0, Ra 3.3.0, Rebar3 3.28.0, Debian 13.7**. The candidate was an uncommitted working tree based on `728834e774390da36bea452dc6d7e9bba0a5dc04`. That base SHA is not the tested candidate SHA; the acceptance matrix records the code manifest and checksums.
 

@@ -65,6 +65,6 @@ WAL-only 合并不代表生产验收完成。仍须验证：
 
 ## 7. 影响 / Consequences
 
-旧的全局 `read_page`、`register_consumer`、`ack_consumer` 和 `compact` API 被分区 checkpoint 模型替代。Backend Projector 必须迁移到 `list_partitions`、`read_partition_page` 和 `checkpoint`。本次 Journal PR 不应被视为 Backend 迁移已经完成。
+Backend Projector 按分区读取并推进 checkpoint。接入与故障恢复需在 Backend 集成环境单独验证。
 
-WAL-only simplifies the Journal runtime but requires Backend Projector migration from the old global cursor/compaction APIs to partition reads and checkpoints. This Journal change does not itself complete the Backend migration.
+The Backend Projector reads and checkpoints each partition independently. Verify integration and recovery in the Backend environment.

@@ -114,9 +114,9 @@ Payload reads use a Ra log effect. Returned events include the server-assigned `
 
 Advance `checkpoint` only after the consumer's external side effect is durable. The PostgreSQL Projector should commit the business projection and event receipt in one PostgreSQL transaction, then advance the Journal checkpoint. If checkpoint acknowledgement times out, retry using the same event ID/idempotency key and make the projection idempotent. A client delivery ACK is not a Projector checkpoint.
 
-**接口迁移提示：** WAL-only 移除旧的全局 `read_page`、`register_consumer`、`ack_consumer` 和 `compact` 接口，统一使用固定 `required_consumers` 配置和分区 checkpoint。Backend Projector 必须迁移到 `list_partitions` + `read_partition_page` + `checkpoint`，不能继续依赖旧的全局游标接口。
+Projector 使用 `list_partitions` 发现分区，通过 `read_partition_page` 读取事件，并在 PostgreSQL 投影事务提交后推进该分区的 `checkpoint`。
 
-**API migration note:** WAL-only removes the old global `read_page`, `register_consumer`, `ack_consumer`, and `compact` APIs. Use the fixed `required_consumers` configuration and partition checkpoints. The Backend Projector must migrate to `list_partitions` + `read_partition_page` + `checkpoint`; it must not continue relying on the old global cursor API.
+The Projector discovers partitions with `list_partitions`, reads events with `read_partition_page`, and advances each partition's `checkpoint` after its PostgreSQL projection transaction commits.
 
 ## Owner / Lease / C2C Cutover
 
