@@ -65,17 +65,7 @@ three_member_wal_checkpoint_and_follower_restart() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
 
         {FollowerPeer, FollowerName, FollowerNode, FollowerDir} =
-            wait_for_identity_file(MemberNode, Path, Deadline) ->
-    case rpc:call(MemberNode, file, read_file_info, [Path], 3000) of
-        {ok, _} -> ok;
-        _ ->
-            case erlang:monotonic_time(millisecond) < Deadline of
-                true -> timer:sleep(50), wait_for_identity_file(MemberNode, Path, Deadline);
-                false -> error({member_identity_file_timeout, MemberNode, Path})
-            end
-    end.
-
-choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
+            choose_follower(ClusterName, Leader, Peer1, Peer1Name, Node1, Peer1Dir,
                             Peer2, Peer2Name, Node2, Peer2Dir),
         ok = peer:stop(FollowerPeer),
         Event3 = event(<<"wal-cluster-event-3">>, <<"wal-cluster-key-3">>, <<"payload-three">>),
@@ -184,6 +174,16 @@ assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
     ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
                                [SystemName, {ClusterName, MemberNode}], 5000)),
     ok.
+
+wait_for_identity_file(MemberNode, Path, Deadline) ->
+    case rpc:call(MemberNode, file, read_file_info, [Path], 3000) of
+        {ok, _} -> ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(50), wait_for_identity_file(MemberNode, Path, Deadline);
+                false -> error({member_identity_file_timeout, MemberNode, Path})
+            end
+    end.
 
 choose_follower(ClusterName, {ClusterName, Node1},
                 _Peer1, _Peer1Name, Node1, _Peer1Dir, Peer2, Peer2Name, Node2, Peer2Dir) ->
