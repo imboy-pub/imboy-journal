@@ -18,6 +18,13 @@
     read_partition/3,
     read_partition/4,
     read_partition_page/4,
+    read_partition_page/5,
+    read_page/3, read_page/4,
+    register_consumer/2, register_consumer/3,
+    consumer_checkpoint/2, consumer_checkpoint/3,
+    ack_consumer/3, ack_consumer/4,
+    compact/2, compact/3,
+    snapshot/1, snapshot/2,
     checkpoint/3,
     checkpoint/4,
     checkpoint_position/2,
@@ -49,16 +56,46 @@ append(Event, Timeout) ->
     with_server(fun(ServerId) -> append(ServerId, Event, Timeout) end).
 
 -spec append(server_id(), event(), timeout_ms()) -> term().
-append(ServerId, Event, Timeout) ->
-    case validate(Event) of
-        ok ->
-            Command = case storage_engine() of
-                legacy -> {append_v2, Event};
-                wal -> {append, Event}
-            end,
-            append_command(ServerId, Command, Event, Timeout);
-        Error ->
-            Error
+append(ServerId, Event, Timeout) when is_integer(Timeout), Timeout > 0 ->
+    case storage_engine() of
+        wal ->
+            case validate(Event) of
+                ok -> append_command(ServerId, {append, Event}, Event, Timeout);
+                Error -> Error
+            end;
+        %% The legacy engine serves the format-guarded v2 machine: quorum-checked
+        %% admission plus the {append_v2, Event} command is its only accepted
+        %% append path. {append, Event} is reserved for the WAL machine.
+        legacy ->
+            Limits = #{max_payload_bytes =>
+                           application:get_env(imboy_journal, max_payload_bytes, 1048576)},
+            case imboy_journal_machine:validate_event(Event, Limits) of
+                ok -> guarded_append(ServerId, Event, Timeout);
+                Error -> Error
+            end
+    end;
+append(_ServerId, _Event, _Timeout) ->
+    {error, invalid_timeout}.
+
+guarded_append(ServerId, Event, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    Bytes = erlang:external_size({append_v2, Event}),
+    %% Admission executes on the quorum-checked leader. A client node cannot
+    %% disable the member's guard by changing its own application environment.
+    case safe_call(fun() -> ra:consistent_aux(ServerId, {admit, Bytes}, Timeout) end) of
+        {ok, ok, Leader} ->
+            Remaining = Deadline - erlang:monotonic_time(millisecond),
+            case Remaining > 0 of
+                true -> safe_call(fun() -> ra:process_command(Leader, {append_v2, Event}, Remaining) end);
+                false -> {timeout, ServerId}
+            end;
+        {ok, {error, _} = Error, _Leader} -> Error;
+        Other -> Other
+    end.
+
+safe_call(Fun) ->
+    try Fun()
+    catch exit:Reason -> {error, {journal_unavailable, Reason}}
     end.
 
 -type partition_owner() :: unowned | {active | retired, pos_integer()}.
@@ -221,8 +258,8 @@ get_event(EventId, Timeout) ->
 -spec get_event(server_id(), binary(), timeout_ms()) -> term().
 get_event(ServerId, EventId, Timeout) ->
     case storage_engine() of
-        legacy ->
-            ra:leader_query(ServerId, {imboy_journal_machine, query_event, [EventId]}, Timeout);
+        %% Quorum-checked aux read: {ok, {Position, {ok, Event}}, Leader}.
+        legacy -> read_command(ServerId, {event, EventId}, Timeout);
         wal ->
             wal_read_command(ServerId, fun(Ref) ->
                 {read_event, EventId, self(), Ref}
@@ -240,12 +277,9 @@ read_partition(Partition, FromSeq, Timeout) ->
 -spec read_partition(server_id(), binary(), pos_integer(), timeout_ms()) -> term().
 read_partition(ServerId, Partition, FromSeq, Timeout) ->
     case storage_engine() of
-        legacy ->
-            ra:leader_query(
-                ServerId,
-                {imboy_journal_machine, query_partition, [Partition, FromSeq]},
-                Timeout
-            );
+        %% Preserve complete legacy results only while they fit a bounded page.
+        %% Large legacy reads fail explicitly, never silently truncate.
+        legacy -> read_command(ServerId, {legacy_partition, Partition, FromSeq}, Timeout);
         wal ->
             wal_read_command(ServerId, fun(Ref) ->
                 {read_partition_page, Partition, FromSeq, max_read_page_size(), self(), Ref}
@@ -257,12 +291,7 @@ read_partition_page(Partition, FromSeq, Limit, Timeout) ->
     with_server(
         fun(ServerId) ->
             case storage_engine() of
-                legacy ->
-                    ra:leader_query(
-                        ServerId,
-                        {imboy_journal_machine, query_partition_page, [Partition, FromSeq, Limit]},
-                        Timeout
-                    );
+                legacy -> read_partition_page(ServerId, Partition, FromSeq, Limit, Timeout);
                 wal ->
                     wal_read_command(ServerId, fun(Ref) ->
                         {read_partition_page, Partition, FromSeq, Limit, self(), Ref}
@@ -270,6 +299,81 @@ read_partition_page(Partition, FromSeq, Limit, Timeout) ->
             end
         end
     ).
+
+-spec read_partition_page(server_id(), binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+read_partition_page(ServerId, Partition, FromSeq, Limit, Timeout) ->
+    read_command(ServerId, {partition, Partition, FromSeq, Limit}, Timeout).
+
+-spec read_page(non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+read_page(AfterSeq, Limit, Timeout) ->
+    with_server(fun(ServerId) -> read_page(ServerId, AfterSeq, Limit, Timeout) end).
+
+-spec read_page(server_id(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+read_page(ServerId, AfterSeq, Limit, Timeout) ->
+    case read_command(ServerId, {page, AfterSeq, Limit}, Timeout) of
+        {ok, {{_Index, _Term}, Result}, _Leader} -> Result;
+        Other -> normalize_failure(Other)
+    end.
+
+-spec register_consumer(binary(), timeout_ms()) -> term().
+register_consumer(Name, Timeout) ->
+    with_server(fun(ServerId) -> register_consumer(ServerId, Name, Timeout) end).
+
+-spec register_consumer(server_id(), binary(), timeout_ms()) -> term().
+register_consumer(ServerId, Name, Timeout) ->
+    command(ServerId, {register_consumer, Name}, Timeout).
+
+-spec consumer_checkpoint(binary(), timeout_ms()) -> term().
+consumer_checkpoint(Name, Timeout) ->
+    with_server(fun(ServerId) -> consumer_checkpoint(ServerId, Name, Timeout) end).
+
+-spec consumer_checkpoint(server_id(), binary(), timeout_ms()) -> term().
+consumer_checkpoint(ServerId, Name, Timeout) when is_integer(Timeout), Timeout > 0 ->
+    normalize_command(safe_call(fun() ->
+        ra:consistent_query(ServerId, {imboy_journal_machine, query_consumer, [Name]}, Timeout)
+    end));
+consumer_checkpoint(_ServerId, _Name, _Timeout) -> {error, invalid_timeout}.
+
+-spec ack_consumer(binary(), non_neg_integer(), timeout_ms()) -> term().
+ack_consumer(Name, Seq, Timeout) ->
+    with_server(fun(ServerId) -> ack_consumer(ServerId, Name, Seq, Timeout) end).
+
+-spec ack_consumer(server_id(), binary(), non_neg_integer(), timeout_ms()) -> term().
+ack_consumer(ServerId, Name, Seq, Timeout) ->
+    command(ServerId, {ack_consumer, Name, Seq}, Timeout).
+
+-spec compact(non_neg_integer(), timeout_ms()) -> term().
+compact(ThroughSeq, Timeout) ->
+    with_server(fun(ServerId) -> compact(ServerId, ThroughSeq, Timeout) end).
+
+-spec compact(server_id(), non_neg_integer(), timeout_ms()) -> term().
+compact(ServerId, ThroughSeq, Timeout) ->
+    command(ServerId, {compact, ThroughSeq}, Timeout).
+
+-spec snapshot(timeout_ms()) -> term().
+snapshot(Timeout) -> with_server(fun(ServerId) -> snapshot(ServerId, Timeout) end).
+
+-spec snapshot(server_id(), timeout_ms()) -> term().
+snapshot(ServerId, Timeout) -> command(ServerId, snapshot, Timeout).
+
+command(ServerId, Command, Timeout) when is_integer(Timeout), Timeout > 0 ->
+    normalize_command(safe_call(fun() -> ra:process_command(ServerId, Command, Timeout) end));
+command(_ServerId, _Command, _Timeout) -> {error, invalid_timeout}.
+
+normalize_command({ok, Result, _Leader}) -> Result;
+normalize_command(Other) -> normalize_failure(Other).
+
+normalize_failure({timeout, _ServerId}) -> {error, timeout_unknown};
+normalize_failure(Other) -> Other.
+
+read_command(ServerId, Request, Timeout) when is_integer(Timeout), Timeout > 0 ->
+    case safe_call(fun() -> ra:consistent_aux(ServerId, {read, Request}, Timeout) end) of
+        {ok, {read_result, Position, Result}, Leader} ->
+            {ok, {Position, Result}, Leader};
+        {ok, {error, _} = Error, _Leader} -> Error;
+        Other -> Other
+    end;
+read_command(_ServerId, _Request, _Timeout) -> {error, invalid_timeout}.
 
 -spec checkpoint(binary(), binary(), non_neg_integer()) -> term().
 checkpoint(ConsumerId, Partition, ThroughSeq) ->

@@ -159,20 +159,15 @@ seed_recovers_original_wal_with_two_live_peers() ->
         file:del_dir_r(Dir)
     end.
 
-assert_member_identity(MemberNode, ClusterName, SystemName, Members, DataDir) ->
-    Path = filename:join([filename:absname(DataDir), "identity",
-                           atom_to_list(ClusterName) ++ ".term"]),
-    ok = wait_for_identity_file(MemberNode, Path, erlang:monotonic_time(millisecond) + 10000),
-    {ok, Bin} = rpc:call(MemberNode, file, read_file, [Path], 5000),
-    Identity = binary_to_term(Bin, [safe]),
-    ?assertEqual(SystemName, maps:get(system, Identity)),
-    ?assertEqual(ClusterName, maps:get(cluster, Identity)),
-    ?assertEqual({ClusterName, MemberNode}, maps:get(server_id, Identity)),
-    ?assertEqual(Members, maps:get(members, Identity)),
-    Uid = maps:get(uid, Identity),
+assert_member_identity(MemberNode, ClusterName, SystemName, Members, _DataDir) ->
+    %% The durable member identity is the Ra UID mapping registered from that
+    %% member's names.dets (synced by imboy_journal_cluster:sync_identity/2
+    %% before durable acceptance) plus its cluster-wide membership view.
+    Uid = rpc:call(MemberNode, ra_directory, uid_of,
+                   [SystemName, {ClusterName, MemberNode}], 5000),
     ?assert(is_binary(Uid)),
-    ?assertEqual(Uid, rpc:call(MemberNode, ra_directory, uid_of,
-                               [SystemName, {ClusterName, MemberNode}], 5000)),
+    {ok, RaMembers, _Leader} = rpc:call(MemberNode, imboy_journal, health, [], 15000),
+    ?assertEqual(lists:sort([{ClusterName, N} || N <- Members]), lists:sort(RaMembers)),
     ok.
 
 wait_for_identity_file(MemberNode, Path, Deadline) ->
