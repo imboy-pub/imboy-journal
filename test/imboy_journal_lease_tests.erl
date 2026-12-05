@@ -64,3 +64,26 @@ mixed_machine_test() ->
     end,[0,1]),
     {S,ok}=run({machine_version,1,2},S),
     {S,{error,lease_fence_mismatch}}=run({check_lease,c2c_send,proof()},S).
+
+append_requires_owner_and_lease_in_one_ra_command_test() ->
+    S0 = new_state(),
+    Event = ?E,
+    Proof = proof(),
+    Command = {append_if_owner_and_lease, 99, Proof, Event},
+    {S1, {ok, committed, <<"e1">>, ?P, 1}} = run(Command, S0),
+    %% An identical retry remains idempotent while the same lease is active.
+    {S1, {ok, duplicate, <<"e1">>, ?P, 1}} = run(Command, S1),
+    %% Revocation is ordered in the same Ra log. Once it commits, even a
+    %% byte-identical retry is rejected before idempotency can report success.
+    {S2, ok} = run({set_lease_fence, {relation, ?T, 101, 202}, 6, revoked}, S1),
+    {S2, {error, lease_fence_mismatch}} = run(Command, S2),
+    %% Expiry is evaluated from the Ra command's replicated system_time.
+    ExpiredMeta = #{machine_version => 2, index => 20, system_time => 2000},
+    {S0, {error, lease_expired}} =
+        imboy_journal_wal_machine:apply(ExpiredMeta, Command, S0),
+    %% Wrong owner epoch and wrong partition tenant cannot append.
+    {S0, {error, partition_owner_mismatch}} =
+        run({append_if_owner_and_lease, 100, Proof, Event}, S0),
+    {S0, {error, lease_partition_binding_mismatch}} =
+        run({append_if_owner_and_lease, 99, Proof#{tenant => <<"other">>}, Event}, S0).
+
