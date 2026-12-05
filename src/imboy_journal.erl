@@ -8,6 +8,8 @@
     append_if_owner_and_lease/4,
     transition_partition_owner/4,
     partition_owner/2,
+    activate_partition_cutover/7,
+    partition_cutover/2,
     current_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     get_event/1,
     get_event/2,
@@ -137,6 +139,23 @@ partition_owner(Partition, Timeout)
     when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
     wal_owner_command({partition_owner, Partition}, Timeout);
 partition_owner(_, _) ->
+    {error, invalid_partition_key}.
+
+%% Persist the legacy sequence bridge beside ownership in the same Ra log.
+%% Backend must never need PostgreSQL to recover the conversation sequence offset.
+-spec activate_partition_cutover(binary(), binary(), pos_integer(), pos_integer(),
+                                  pos_integer(), non_neg_integer(), timeout_ms()) -> term().
+activate_partition_cutover(Partition, Tenant, Epoch, JournalStart, ConvStart, LegacyHighWater, Timeout) ->
+    wal_owner_command(
+        {activate_partition_cutover, Partition, Tenant, Epoch, JournalStart, ConvStart, LegacyHighWater},
+        Timeout
+    ).
+
+-spec partition_cutover(binary(), timeout_ms()) -> term().
+partition_cutover(Partition, Timeout)
+    when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
+    wal_owner_command({partition_cutover, Partition}, Timeout);
+partition_cutover(_, _) ->
     {error, invalid_partition_key}.
 
 -spec transition_partition_owner(binary(), partition_owner(), partition_owner(), timeout_ms()) -> term().
