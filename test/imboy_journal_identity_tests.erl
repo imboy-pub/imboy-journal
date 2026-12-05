@@ -5,6 +5,7 @@ missing_identity_never_bootstraps_over_acknowledged_log_test_() ->
     {timeout, 30, fun missing_identity_never_bootstraps_over_acknowledged_log/0}.
 
 missing_identity_never_bootstraps_over_acknowledged_log() ->
+    ok = imboy_journal_test_lifecycle:stop_journal(),
     {ok, _} = application:ensure_all_started(ra),
     System = imboy_journal_identity_test_system,
     Cluster = imboy_journal_identity_test_cluster,
