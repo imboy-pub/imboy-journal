@@ -22,6 +22,30 @@ duplicate_and_conflict_use_payload_hash_test() ->
     {S1, {error, idempotency_conflict}} =
         imboy_journal_wal_machine:apply(#{index => 3}, {append, E2}, S1).
 
+canonical_retry_survives_upgrade_and_reclaim_test() ->
+    Partition = <<"conversation">>,
+    Consumer = <<"pg_projector">>,
+    Legacy = event(<<"legacy">>, <<"legacy-key">>, Partition, <<"legacy body">>),
+    Current = event(<<"current">>, <<"current-key">>, Partition, <<"current body">>),
+    S0 = imboy_journal_wal_machine:init(#{name => test, required_consumers => [Consumer]}),
+    {S1, {ok, committed, <<"legacy">>, Partition, 1}} =
+        imboy_journal_wal_machine:apply(#{index => 1, machine_version => 2}, {append, Legacy}, S0),
+    V3 = #{index => 2, machine_version => 3},
+    {S1, ok} = imboy_journal_wal_machine:apply(V3, {machine_version, 2, 3}, S1),
+    {S1, {ok, duplicate, <<"legacy">>, Partition, 1}} =
+        imboy_journal_wal_machine:apply(V3, {append, Legacy}, S1),
+    {S1, {error, legacy_idempotency_unverified}} =
+        imboy_journal_wal_machine:apply(V3, {append, Legacy#{payload => <<"different">>}}, S1),
+    {S2, {ok, committed, <<"current">>, Partition, 2}} =
+        imboy_journal_wal_machine:apply(V3#{index => 3}, {append, Current}, S1),
+    {S3, {ok, checkpointed, 2}, _} =
+        imboy_journal_wal_machine:apply(V3#{index => 4}, {checkpoint, Consumer, Partition, 2}, S2),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(S3)),
+    {S3, {ok, duplicate, <<"current">>, Partition, 2}} =
+        imboy_journal_wal_machine:apply(V3#{index => 5}, {append, Current}, S3),
+    {S3, {error, idempotency_conflict}} =
+        imboy_journal_wal_machine:apply(V3#{index => 6}, {append, Current#{payload => <<"different">>}}, S3).
+
 
 retry_after_checkpoint_returns_original_sequence_test() ->
     S0 = imboy_journal_wal_machine:init(#{
