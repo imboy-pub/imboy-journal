@@ -21,7 +21,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 5).
+-define(MACHINE_VERSION, 6).
 -spec version() -> pos_integer().
 version() -> ?MACHINE_VERSION.
 
@@ -48,7 +48,8 @@ init(Conf) ->
         partition_seq => #{},
         partition_index => #{},
         checkpoints => #{},
-        reclaimed_through => #{}
+        reclaimed_through => #{},
+        partition_cutovers => #{}
     }.
 
 -spec apply(map(), term(), map()) -> {map(), term()} | {map(), term(), list()}.
@@ -69,6 +70,15 @@ apply(#{machine_version := V}, {transition_partition_owner, _, _, _}, State) whe
     {State, {error, invalid_owner_transition}};
 apply(#{machine_version := V} = Meta, {partition_owner, Partition}, State) when V >= 4 ->
     control_result(Meta, {State, query_partition_owner(Partition, State)});
+apply(#{machine_version := V} = Meta,
+      {activate_partition_cutover, Partition, Tenant, Epoch, JournalStart, ConvStart, LegacyHighWater},
+      State)
+    when V >= 6 ->
+    control_result(Meta, activate_partition_cutover(
+        Partition, Tenant, Epoch, JournalStart, ConvStart, LegacyHighWater, State
+    ));
+apply(#{machine_version := V} = Meta, {partition_cutover, Partition}, State) when V >= 6 ->
+    control_result(Meta, {State, query_partition_cutover(Partition, State)});
 apply(#{machine_version := V} = Meta,
       {append_if_owner_and_lease, Epoch, Proof, Event}, State)
     when V >= 5, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
@@ -566,6 +576,90 @@ query_partition_owner(Partition, State)
         error -> {ok, unowned}
     end;
 query_partition_owner(_, _) ->
+    {error, invalid_partition_key}.
+
+-spec activate_partition_cutover(binary(), binary(), pos_integer(), pos_integer(),
+                                  pos_integer(), non_neg_integer(), map()) ->
+    {map(), {ok, map()} | {error, atom()}}.
+activate_partition_cutover(Partition, Tenant, Epoch, JournalStart, ConvStart, LegacyHighWater, State)
+    when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256,
+         is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+         is_integer(Epoch), Epoch > 0, is_integer(JournalStart), JournalStart > 0,
+         is_integer(ConvStart), ConvStart > 0,
+         is_integer(LegacyHighWater), LegacyHighWater >= 0 ->
+    Mapping = #{
+        partition_key => Partition,
+        tenant => Tenant,
+        cutover_epoch => Epoch,
+        journal_start_seq => JournalStart,
+        conv_start_seq => ConvStart,
+        legacy_high_water_seq => LegacyHighWater
+    },
+    Cutovers = maps:get(partition_cutovers, State, #{}),
+    case maps:find(Partition, Cutovers) of
+        {ok, Mapping} ->
+            {State, {ok, Mapping}};
+        {ok, _Other} ->
+            {State, {error, cutover_mapping_conflict}};
+        error ->
+            activate_new_cutover(Mapping, State)
+    end;
+activate_partition_cutover(_, _, _, _, _, _, State) ->
+    {State, {error, invalid_cutover_mapping}}.
+
+activate_new_cutover(#{partition_key := Partition, tenant := Tenant,
+                       cutover_epoch := Epoch, journal_start_seq := JournalStart,
+                       conv_start_seq := ConvStart, legacy_high_water_seq := HighWater} = Mapping,
+                    State) ->
+    CurrentJournalSeq = maps:get(Partition, maps:get(partition_seq, State, #{}), 0),
+    case JournalStart =:= CurrentJournalSeq + 1 andalso ConvStart =:= HighWater + 1 of
+        false ->
+            {State, {error, invalid_cutover_sequence_origin}};
+        true ->
+            case imboy_journal_lease:protect(Partition, Tenant, State) of
+                {State1, ok} ->
+                    Owners = maps:get(partition_owners, State1, #{}),
+                    Current = maps:get(Partition, Owners, {undefined, unowned}),
+                    Transition = case Current of
+                        {undefined, unowned} ->
+                            transition_owner(Partition, unowned, {active, Epoch}, State1);
+                        {_From, {retired, OldEpoch}} when Epoch > OldEpoch ->
+                            transition_owner(
+                                Partition, {retired, OldEpoch}, {active, Epoch}, State1
+                            );
+                        {_From, {active, Epoch}} ->
+                            {State1, {error, cutover_mapping_missing}};
+                        _ ->
+                            {State1, {error, partition_owner_mismatch}}
+                    end,
+                    case Transition of
+                        {State2, {ok, _}} ->
+                            Next = maps:get(partition_cutovers, State2, #{}),
+                            {State2#{partition_cutovers => Next#{Partition => Mapping}},
+                             {ok, Mapping}};
+                        {State2, {error, _} = Error} ->
+                            {State2, Error}
+                    end;
+                {State1, {error, _} = Error} ->
+                    {State1, Error}
+            end
+    end.
+
+-spec query_partition_cutover(binary(), map()) -> {ok, map() | unowned} | {error, atom()}.
+query_partition_cutover(Partition, State)
+    when is_binary(Partition), byte_size(Partition) > 0, byte_size(Partition) =< 256 ->
+    case maps:find(Partition, maps:get(partition_cutovers, State, #{})) of
+        {ok, Mapping} ->
+            case maps:get(Partition, maps:get(partition_owners, State, #{}), undefined) of
+                {_From, {active, Epoch}} when Epoch =:= maps:get(cutover_epoch, Mapping) ->
+                    {ok, Mapping};
+                _ ->
+                    {error, partition_owner_mismatch}
+            end;
+        error ->
+            {ok, unowned}
+    end;
+query_partition_cutover(_, _) ->
     {error, invalid_partition_key}.
 
 -spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
