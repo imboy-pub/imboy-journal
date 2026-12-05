@@ -212,7 +212,7 @@ partition_owner_read_requires_negotiated_version_four_test() ->
         Meta = #{index => 30, machine_version => Version},
         {S1, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, Command, S1)
     end, [0, 1, 2, 3]),
-    ?assertEqual(5, imboy_journal_wal_machine:version()),
+    ?assertEqual(7, imboy_journal_wal_machine:version()),
     lists:foreach(fun(Version) ->
         Meta = #{index => 31, machine_version => Version, system_time => 1999},
         {S1, {error, unsupported_command}} =
