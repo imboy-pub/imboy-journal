@@ -2,3 +2,4 @@
 /_checkouts/
 /data/
 /erl_crash.dump
+rebar3.crashdump
