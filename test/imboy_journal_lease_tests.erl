@@ -212,7 +212,7 @@ partition_owner_read_requires_negotiated_version_four_test() ->
         Meta = #{index => 30, machine_version => Version},
         {S1, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, Command, S1)
     end, [0, 1, 2, 3]),
-    ?assertEqual(7, imboy_journal_wal_machine:version()),
+    ?assert(imboy_journal_wal_machine:version() >= 4),
     lists:foreach(fun(Version) ->
         Meta = #{index => 31, machine_version => Version, system_time => 1999},
         {S1, {error, unsupported_command}} =
@@ -231,3 +231,97 @@ partition_owner_read_requires_negotiated_version_four_test() ->
     {S0, {ok, unowned}} = imboy_journal_wal_machine:apply(V4, {partition_owner, Limit}, S0),
     {S2, {ok, {retired, 99}}, [{release_cursor, 1000, S2}]} =
         imboy_journal_wal_machine:apply(V4#{index => 1000}, Command, S2).
+
+rtc_signal_checks_lease_with_sequence_and_replays_test() ->
+    State = new_state(),
+    Proof = proof(),
+    Part = imboy_journal:rtc_partition(?T, 101, 202),
+    ?assertEqual(Part, imboy_journal:rtc_partition(?T, 202, 101)),
+    Base = ?E,
+    E = Base#{partition_key := Part, event_type := <<"rtc.signal.accepted">>},
+    Meta = #{machine_version => 10, index => 20, system_time => 1000},
+    Apply = fun(Cmd, S) -> imboy_journal_wal_machine:apply(Meta, Cmd, S) end,
+    {State, {error, authorization_required}} = Apply({append, E}, State),
+    {State, {error, authorization_required}} = Apply({append_if_sequence, 0, E}, State),
+    {State, {error, lease_event_identity_mismatch}} =
+        Apply({append_rtc_signal, 0, Proof, E#{producer_id := <<"999">>}}, State),
+    Cmd = {append_rtc_signal, 0, Proof, E},
+    {Protected, ok} = Apply({protect_partition, Part, ?T}, State),
+    {Protected, {error, authorization_required}} = Apply(Cmd, Protected),
+    {Live, {ok, committed, <<"e1">>, Part, 1}} = Apply(Cmd, State),
+    {Live, {error, partition_sequence_mismatch}} = Apply(Cmd, Live),
+    {Revoked, ok} = Apply({set_lease_fence, {relation, ?T, 202, 101}, 7, revoked}, Live),
+    {Revoked, {error, lease_fence_mismatch}} = Apply({append_rtc_signal, 1, Proof, E}, Revoked),
+    Ref = make_ref(),
+    {Live, {ok, read_accepted}, [{log, [20], ReadFun}]} =
+        Apply({read_partition_page, Part, 1, 1, self(), Ref}, Live),
+    ?assertEqual(
+        [{send_msg, self(), {imboy_journal_wal_reply, Ref, {ok, [E#{partition_seq => 1}]}}}],
+        ReadFun([Cmd])
+    ).
+
+rtc_capacity_leaves_ordinary_wal_available_test() ->
+    State = (new_state())#{max_events := 10},
+    Part = imboy_journal:rtc_partition(?T, 101, 202),
+    Base = ?E,
+    Event = Base#{partition_key := Part, event_type := <<"rtc.signal.accepted">>},
+    Proof = proof(),
+    Meta = #{machine_version => 12, index => 20, system_time => 1000},
+    {State, {error, rtc_capacity_exceeded}} = imboy_journal_wal_machine:apply(
+        Meta, {append_rtc_signal, 0, Proof, Event#{payload := binary:copy(<<"x">>, 1025)}}, State
+    ),
+    {State, {error, invalid_rtc_event}} = imboy_journal_wal_machine:apply(
+        Meta, {append_rtc_signal, 0, Proof, Event#{extra => <<"unexpected">>}}, State
+    ),
+    {First, {ok, committed, <<"e1">>, Part, 1}} =
+        imboy_journal_wal_machine:apply(Meta, {append_rtc_signal, 0, Proof, Event}, State),
+    {First, {error, rtc_call_index_unavailable}} = imboy_journal_wal_machine:apply(
+        Meta#{machine_version := 13, index := 21},
+        {read_rtc_call, ?T, 101, 202, binary:copy(<<"A">>, 64)}, First
+    ),
+    {First, {ok, duplicate, <<"e1">>, Part, 1}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 21}, {append_rtc_signal, 1, Proof, Event}, First),
+    Next = Event#{event_id := <<"rtc-second">>, idempotency_key := <<"rtc-second">>},
+    {First, {error, rtc_capacity_exceeded}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 22}, {append_rtc_signal, 1, Proof, Next}, First),
+    Ordinary = Base#{event_id := <<"ordinary">>, idempotency_key := <<"ordinary">>,
+        partition_key := <<"ordinary-partition">>},
+    {_, {ok, committed, <<"ordinary">>, <<"ordinary-partition">>, 1}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 23}, {append, Ordinary}, First).
+
+rtc_reclaim_retains_live_call_and_releases_admission_budget_test() ->
+    State = (new_state())#{max_events := 20},
+    Part = imboy_journal:rtc_partition(?T, 101, 202),
+    OldKey = binary:copy(<<"A">>, 64),
+    LiveKey = binary:copy(<<"B">>, 64),
+    Old = rtc_retained_event(<<"old">>, Part, OldKey, 1000, 2000),
+    Live = rtc_retained_event(<<"live">>, Part, LiveKey, 1000, 50000),
+    Long = (proof())#{expires_at_ms := 50000},
+    Apply = fun(Index, Time, Cmd, S) ->
+        imboy_journal_wal_machine:apply(#{machine_version => 14, index => Index, system_time => Time}, Cmd, S)
+    end,
+    {First, {ok, committed, <<"old">>, Part, 1}} = Apply(20, 1000, {append_rtc_signal, 0, proof(), Old}, State),
+    {Both, {ok, committed, <<"live">>, Part, 2}} = Apply(21, 1000, {append_rtc_signal, 1, Long, Live}, First),
+    {Both, {error, rtc_retention_managed}} = Apply(22, 1000, {checkpoint, <<"pg">>, Part, 2}, Both),
+    [] = imboy_journal_wal_machine:tick(37000, Both),
+    [{append, {reclaim_expired_rtc, Part}, noreply}] = imboy_journal_wal_machine:tick(37001, Both),
+    {Both, {ok, 0}} = Apply(23, 37000, {reclaim_expired_rtc, Part}, Both),
+    {Clean, {ok, 1}, [{release_cursor, 24, Clean}]} = Apply(24, 37001, {reclaim_expired_rtc, Part}, Both),
+    [] = imboy_journal_wal_machine:tick(37001, Clean),
+    {Clean, {ok, 0}} = Apply(25, 37001, {reclaim_expired_rtc, Part}, Clean),
+    {Clean, {ok, 2, []}} = Apply(26, 37001, {read_rtc_call, ?T, 101, 202, OldKey}, Clean),
+    {Clean, {ok, 2, [#{event_id := <<"live">>}]}} =
+        Apply(27, 37001, {read_rtc_call, ?T, 202, 101, LiveKey}, Clean),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(<<"old">>, Clean)),
+    Fresh = rtc_retained_event(<<"fresh">>, Part, binary:copy(<<"C">>, 64), 37001, 50000),
+    {_, {ok, committed, <<"fresh">>, Part, 3}} =
+        Apply(28, 37001, {append_rtc_signal, 2, Long, Fresh}, Clean).
+
+rtc_retained_event(Id, Part, Key, At, Expiry) ->
+    Base = ?E,
+    Base#{event_id := Id, idempotency_key := Id, event_type := <<"rtc.signal.accepted">>,
+        partition_key := Part, payload := iolist_to_binary(json:encode(#{
+            <<"call_key">> => Key, <<"actor">> => 101, <<"peer">> => 202,
+            <<"action">> => <<"offer">>, <<"digest">> => binary:copy(<<"D">>, 64),
+            <<"transition_at">> => At, <<"call_expires_at">> => Expiry
+        }))}.

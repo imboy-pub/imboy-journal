@@ -76,9 +76,8 @@ The latest CI proves that a single-member Ra system can recover a committed even
 ## 7. 状态回填 / Status backfill（2026-12-07，MVP03 车道收口后）
 
 > 本文 §1–§6 是 **2026-12-04 之前**（`feat/journal-mvp-01` / `feat/message-journal-mvp-02`
-> 分支时代）的静态对齐快照，其中 V-05–V-09 的 BLOCKED / NOT_RUN 状态**已被 MVP03 车道
-> （IMBOY_MVP03_SYNC25_WAL_ONLY_20261206）后续实证逐一关闭**。原始文本保留作历史审计记录，
-> 本节为权威现状。逐条证据：
+> 分支时代）的静态对齐快照。后续 MVP03 证据关闭了 V-05、V-06、V-07 和 V-09 的
+> 历史项。下表对应各行所列的历史候选，V-08 的接力候选补验见表后。
 
 | ID | 12-04 快照状态 | 回填状态（2026-12-07） | 证据 |
 |---|---|---|---|
@@ -87,6 +86,18 @@ The latest CI proves that a single-member Ra system can recover a committed even
 | V-07 | NOT_RUN | **CLOSED** | ①本文 §6 已录 run 47261572274（单成员 Ra append + Ra-system stop/restart 恢复 PASS，commit `04a3e283`）②M09 T12：projector halt 后重启精确消费后缀零重复 ③M07 drill 十腿含「WAL 重启恢复」腿 ④M02 OTP28/29 双腿 49/0 + leader change/分区回收套件 |
 | V-08 | NOT_RUN | **PARTIAL → 核心已达成；成员故障注入未做真实演练** | **三成员 quorum 在 PG 停机下保活=M10 真实验证**：FD 三域集群（fd1/2/3，journal 三成员，leader=fd1，tenant=m10），PG 停机 1815s 期间 15123/15123 SERVER_ACK seq 连续零断档（receipt：backend 仓 `reports/reliability/M10-1800s-drill-receipt.json` + `docs/engineering/receipts/`）。**未覆盖**：journal 自身成员宕机 / leader 切换 / 少数派分区的真实故障注入（仅 M02 `68345d2` EUnit 模拟级覆盖）。如需该级别验收，另立真实故障注入演练卡 |
 | V-09 | NOT_RUN | **CLOSED** | M09/M10 演练 fresh release `0712bf7ad` = Backend+Journal 同一干净 release co-start（FD 三域各起完整节点，journal embedded，`{enabled,true}`，tenant 隔离），演练对登录→发送→SERVER_ACK 全链路实证；M10 达标停机 1815s ≥ 1800s |
+
+**V-08 接力候选补验（Journal `2849a6b` 加接力改动）**
+
+OTP 28 和 OTP 29 均通过三节点定向测试。测试启动三个独立 BEAM 节点及真实 Ra 集群。
+单 follower 停止后，多数派继续提交。主动转主后停止新 leader，存活成员完成重选，
+继续追加并验证读取和重试去重，旧成员以原 WAL 目录重新加入并查询停机期间提交的事件。
+两个 OTP 版本也通过本机分布式连接少数派隔离：三个 BEAM 保持运行，一个 follower
+失去与多数派的连接后无法确认追加，多数派继续提交，连接恢复后同 ID 重试只形成
+一条提交。隔离原 leader 时，两版同样验证了少数派超时、多数派重选及继续提交。
+恢复连接后向新 leader 重试写入；旧节点识别新 leader 后，从旧入口重试同 ID 返回同一序号。
+首次补验中，连接刚恢复时只向旧节点重试曾超时。跨主机网络及与 Backend 停库的组合仍待验证。
+接力证据见 Backend 的 `docs/engineering/pg30-status.json` 中 V-08 各条记录。
 
 **本文其余章节（§1–§6）按原文保留。** MVP03 最终达标证据见 Backend 仓
 `docs/engineering/receipts/`（M09-drill-receipt-v2 / M10-1800s-drill-receipt）。

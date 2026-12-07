@@ -2,7 +2,7 @@
 %% signatures and permission evaluation are owned by the trusted caller.
 -module(imboy_journal_lease).
 -export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3, ensure_versions/3, advance_fence/3,
-         protect/3, publish/4, check/4, protected/2]).
+         protect/3, publish/4, check/4, protected/2, rtc_partition/3, rtc_partitions/0]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
 -define(MAX_EPOCH, ?MAX_INT).
@@ -45,6 +45,19 @@ valid_shape(_, _, _) -> false.
 
 positive(N) -> is_integer(N) andalso N > 0 andalso N =< ?MAX_INT.
 identifier(B, Max) -> is_binary(B) andalso byte_size(B) > 0 andalso byte_size(B) =< Max.
+
+%% Fixed shard count is part of machine version 10's deterministic contract.
+-spec rtc_partition(binary(), pos_integer(), pos_integer()) -> binary().
+rtc_partition(Tenant, Actor, Peer) ->
+    Bucket = erlang:phash2({Tenant, min(Actor, Peer), max(Actor, Peer)}, 64),
+    rtc_bucket(Bucket).
+
+-spec rtc_partitions() -> [binary()].
+rtc_partitions() ->
+    [rtc_bucket(Bucket) || Bucket <- lists:seq(0, 63)].
+
+rtc_bucket(Bucket) ->
+    <<"rtc:", (integer_to_binary(Bucket))/binary>>.
 
 -spec protected(binary(), map()) -> boolean().
 protected(Partition, State) -> maps:is_key(Partition, maps:get(lease_partitions, State, #{})).

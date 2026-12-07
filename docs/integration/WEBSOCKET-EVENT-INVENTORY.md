@@ -4,7 +4,7 @@
 
 ### 1. 状态与范围
 
-本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。**（2026-12-07 状态回填：30 分钟演练结果与 M08A 设备 ACK 通道见文末「§5 状态回填」；BLOCKED/NOT_INTEGRATED=显式范围外 fail-closed 设计，非达标缺口。）**
+本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。**（2026-12-07 状态回填：30 分钟演练结果与 M08A 设备 ACK 通道见文末「§5 状态回填」；表中状态对应 MVP03 试点。扩展范围的验收状态见文末说明。）**
 
 新入口 `message_router_logic:route/6` 在开关启用时将 C2C/C2G 交给 `chat_journal_logic:route/5`。当前仅允许无 action、无引用、无阅后即焚的 C2C `text`/`e2ee`；其他 C2C/C2G 操作明确拒绝。开关关闭时继续使用原有 `route/5`。C2S、S2C、RTC 仍走原有路径。
 
@@ -116,11 +116,13 @@ Backend main `364f419f9`（M08A，C-04 方案A）已激活设备游标 ACK 通�
 （合同门 `journal_device_cursor` 之后启用）。合同真源=Backend 仓
 `reports/m08a/C04-A-contract-freeze.md`（FROZEN）。
 
-**③ 范围声明的重申（对 BLOCKED / NOT_INTEGRATED 的定性）**：
-§2 中 6 个 BLOCKED、3 个 NOT_INTEGRATED、1 个 AUDIT_REQUIRED 是 **MVP03 显式范围界定**
-而非达标缺口：本计划合同=「PG 停机 30 分钟，**核心聊天（C2C 普通文本）** 可靠运行」；
-范围外业务（C2G、编辑/撤回/输入状态/引用/阅后即焚、新登录冷授权、C2S/S2C、RTC）
-在开关启用时**明确拒绝（fail-closed）**，是架构硬规则 #14 的设计内行为，全部保留
-PG 原路径不受影响。其中「C2C 不透明加密正文：Flutter 端到端停库 BLOCKED」为真实已知
-边界（客户端逐次设备目录/密钥检查依赖 PG），如属主要求扩展试点范围，应另立卡并按
-§4 的新增 action 要求逐项过合同与故障证据。
+**③ 试点范围与后续验收**：
+
+§2 中 6 个 BLOCKED、3 个 NOT_INTEGRATED 和 1 个 AUDIT_REQUIRED 对应 MVP03
+试点记录。M10 的 1815 秒 PostgreSQL 停机回执覆盖已有连接下 C2C 普通文本的写入确认。
+超载后的客户端自动补拉和最终可见账目仍待核销。
+
+后续全范围验收按 action 核对 C2C、C2G、C2S、S2C、WebRTC 和后台系统消息。
+以 Backend 接力工作树的 `docs/engineering/pg30-t0-inventory.md` 与
+`docs/engineering/pg30-status.json` 为准，逐项绑定当前候选和故障证据。
+授权无法安全判定时保留明确拒绝，并在可用性验收中记录受影响的操作。

@@ -47,7 +47,9 @@ wal_payload_read_and_checkpoint_recovery() ->
         {ok, {ok, committed, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
             ra:process_command(ServerId, {append, Event1}, 5000),
         {ok, {ok, committed, <<"wal-event-2">>, <<"conversation-1">>, 2}, _} =
-            ra:process_command(ServerId, {append, Event2}, 5000),
+            ra:process_command(ServerId, {append_if_sequence, 1, Event2}, 5000),
+        {ok, {error, partition_sequence_mismatch}, _} =
+            ra:process_command(ServerId, {append_if_sequence, 1, Event2}, 5000),
 
         %% The replicated state machine stores metadata only; payloads are fetched from Ra log.
         ExpectedPage = [Event1#{partition_seq => 1}, Event2#{partition_seq => 2}],

@@ -268,3 +268,29 @@ event(Id, Key, Partition, Payload) ->
         event_type => <<"message.created">>,
         payload => Payload
     }.
+
+conditional_append_orders_competing_writers_and_replays_test() ->
+    P = <<"transition-fixture">>,
+    S0 = imboy_journal_wal_machine:init(#{name => test}),
+    Offer = event(<<"offer">>, <<"offer-key">>, P, <<"initial">>),
+    Answer = event(<<"answer">>, <<"answer-key">>, P, <<"accept">>),
+    Cancel = event(<<"cancel">>, <<"cancel-key">>, P, <<"cancel">>),
+    Meta = #{machine_version => 10, index => 1},
+    OfferCmd = {append_if_sequence, 0, Offer},
+    {S1, {ok, committed, <<"offer">>, P, 1}} =
+        imboy_journal_wal_machine:apply(Meta, OfferCmd, S0),
+    AnswerCmd = {append_if_sequence, 1, Answer},
+    {S2, {ok, committed, <<"answer">>, P, 2}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 2}, AnswerCmd, S1),
+    {S2, {error, partition_sequence_mismatch}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 3}, {append_if_sequence, 1, Cancel}, S2),
+    {S2, {ok, duplicate, <<"answer">>, P, 2}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 4}, {append_if_sequence, 2, Answer}, S2),
+    Ref = make_ref(),
+    {S2, {ok, read_accepted}, [{log, [1, 2], ReadFun}]} =
+        imboy_journal_wal_machine:apply(Meta#{index := 5}, {read_partition_page, P, 1, 2, self(), Ref}, S2),
+    ?assertEqual(
+        [{send_msg, self(), {imboy_journal_wal_reply, Ref,
+            {ok, [Offer#{partition_seq => 1}, Answer#{partition_seq => 2}]}}}],
+        ReadFun([OfferCmd, AnswerCmd])
+    ).

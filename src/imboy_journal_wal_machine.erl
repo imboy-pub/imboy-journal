@@ -7,6 +7,7 @@
     handle_aux/5,
     version/0,
     apply/3,
+    tick/2,
     query_event_metadata/2,
     query_partition_metadata/4,
     query_checkpoint/3,
@@ -23,7 +24,12 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 7).
+-define(MACHINE_VERSION, 17).
+-define(RTC_RECLAIM_LIMIT, 128).
+-define(RTC_RECLAIM_GRACE_MS, 35001).
+-define(RTC_CALL_EVENTS_MAX, 257).
+-define(RTC_MAX_PAYLOAD, 1024).
+-define(RTC_BUDGET_DIVISOR, 10).
 -spec version() -> pos_integer().
 version() -> ?MACHINE_VERSION.
 
@@ -82,6 +88,16 @@ apply(#{machine_version := V}, {machine_version, Old, V}, State)
     {State, ok};
 apply(Meta, {append, Event}, State) when is_map(Event) ->
     append_with_owner(Meta, unowned, Event, State);
+apply(#{machine_version := V} = Meta, {append_if_sequence, ExpectedSeq, Event}, State)
+    when V >= 10, is_integer(ExpectedSeq), ExpectedSeq >= 0, is_map(Event) ->
+    Partition = maps:get(partition_key, Event, undefined),
+    case maps:get(Partition, maps:get(partition_seq, State), 0) of
+        ExpectedSeq -> append_with_owner(Meta, unowned, Event, State);
+        _ -> {State, {error, partition_sequence_mismatch}}
+    end;
+apply(#{machine_version := V} = Meta, {append_rtc_signal, ExpectedSeq, Proof, Event}, State)
+    when V >= 10, is_integer(ExpectedSeq), ExpectedSeq >= 0, is_map(Proof), is_map(Event) ->
+    append_rtc_signal(Meta, ExpectedSeq, Proof, Event, State);
 apply(#{machine_version := V} = Meta, {append_if_owner, Epoch, Event}, State)
     when V >= 1, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Event) ->
     append_with_owner(Meta, {active, Epoch}, Event, State);
@@ -119,12 +135,106 @@ apply(#{machine_version := V} = Meta, {current_lease_versions, Aud, Identity}, S
     control_result(Meta, {State, imboy_journal_lease:current_versions(Aud, Identity, State)});
 apply(#{machine_version := V} = Meta, {check_lease, Aud, Proof}, State) when V >= 2 ->
     control_result(Meta, {State, imboy_journal_lease:check(Aud, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta, {check_rtc_delivery_leases, Sender, Recipient, Sequence}, State)
+    when V >= 11, is_integer(Sequence), Sequence > 0 ->
+    control_result(Meta, {State, check_rtc_delivery_leases(Sender, Recipient, Sequence, Meta, State)});
+apply(#{machine_version := V} = Meta, {check_rtc_sibling_leases, Winner, Sibling, Sequence}, State)
+    when V >= 16, is_integer(Sequence), Sequence > 0 ->
+    control_result(Meta, {State, check_rtc_sibling_leases(Winner, Sibling, Sequence, Meta, State)});
+apply(#{machine_version := V} = Meta, {check_rtc_sender_at_head, Proof, Sequence}, State)
+    when V >= 17, is_integer(Sequence), Sequence > 0 ->
+    control_result(Meta, {State, check_rtc_sender_at_head(Proof, Sequence, Meta, State)});
 apply(#{machine_version := V} = Meta, {ensure_lease_versions, Aud, Identity}, State) when V >= 7 ->
     control_result(Meta, imboy_journal_lease:ensure_versions(Aud, Identity, State));
+apply(#{machine_version := V} = Meta,
+      {activate_group_cutover, Group, Tenant, Epoch, HighWater}, State)
+    when V >= 8, is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
+         is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_integer(HighWater), HighWater >= 0, HighWater < ?MAX_EPOCH ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    control_result(Meta, activate_partition_cutover(
+        Partition, Tenant, Epoch, 1, HighWater + 1, HighWater, State
+    ));
+apply(#{machine_version := V} = Meta,
+      {activate_group_baseline, Group, Tenant, Epoch, HighWater, Members}, State)
+    when V >= 8, is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
+         is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_integer(HighWater), HighWater >= 0, HighWater < ?MAX_EPOCH ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case imboy_journal_group_auth:bootstrap(Group, Epoch, Members, State) of
+        {WithMembers, ok} ->
+            case activate_partition_cutover(Partition, Tenant, Epoch, 1, HighWater + 1, HighWater,
+                                            WithMembers) of
+                {Activated, {ok, _} = Ok} -> control_result(Meta, {Activated, Ok});
+                {_, Error} -> control_result(Meta, {State, Error})
+            end;
+        {_, Error} ->
+            control_result(Meta, {State, Error})
+    end;
+apply(#{machine_version := V}, {activate_group_baseline, _, _, _, _, _}, State) when V >= 8 ->
+    {State, {error, invalid_group_cutover}};
+apply(#{machine_version := V}, {activate_group_cutover, _, _, _, _}, State) when V >= 8 ->
+    {State, {error, invalid_group_cutover}};
+apply(#{machine_version := V} = Meta,
+      {set_group_member, Group, Tenant, Epoch, Actor, Member}, State) when V >= 8 ->
+    control_result(Meta, imboy_journal_group_auth:set_member(Group, Tenant, Epoch, Actor, Member, State));
+apply(#{machine_version := V} = Meta,
+      {leave_group, Group, Epoch, Version, Proof}, State) when V >= 8 ->
+    control_result(Meta, imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State));
+apply(#{machine_version := V} = Meta,
+      {leave_group_and_append, Group, Epoch, Version, Proof, Event}, State) when V >= 9 ->
+    leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State);
+apply(#{machine_version := V} = Meta,
+      {group_member_status, Group, Tenant, Epoch, Actor}, State) when V >= 9 ->
+    Result = imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
+      {group_member_status_batch, Tenant, Actor, Groups}, State)
+  when V >= 9, is_list(Groups), Groups =/= [], length(Groups) =< 1000 ->
+    Active = lists:all(fun
+        ({Group, Epoch}) ->
+            imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State) =:= {ok, active, 1};
+        (_) -> false
+    end, Groups),
+    control_result(Meta, {State, {ok, Active}});
+apply(#{machine_version := V} = Meta,
+      {check_group_send, Group, Epoch, MemberVersion, Proof}, State) when V >= 8 ->
+    Result = imboy_journal_group_auth:check_send(Group, Epoch, MemberVersion, Proof, Meta, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta, {group_send_context, Group, Epoch, Proof}, State) when V >= 8 ->
+    Result = imboy_journal_group_auth:send_context(Group, Epoch, Proof, Meta, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
+      {check_group_delivery, Group, Epoch, Event, Proof}, State) when V >= 8 ->
+    Result = check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
+      {check_group_delivery_batch, Group, Epoch, Event, Proofs}, State)
+  when V >= 8, is_list(Proofs), Proofs =/= [], length(Proofs) =< 256 ->
+    Result = case committed_group_delivery(V, Group, Epoch, Event, State) of
+        {ok, ConvSeq, Recipients} ->
+            {ok, ConvSeq, [imboy_journal_group_auth:check_receive(Group, Epoch, Recipients, Proof, Meta, State)
+                  || Proof <- Proofs]};
+        Error -> Error
+    end,
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
+      {append_group, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 8 ->
+    append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State);
+apply(#{machine_version := V} = Meta, {read_rtc_call, Tenant, Actor, Peer, CallKey}, State)
+    when V >= 13, is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+         is_integer(Actor), Actor > 0, is_integer(Peer), Peer > 0, Actor =/= Peer,
+         is_binary(CallKey), byte_size(CallKey) =:= 64 ->
+    control_result(Meta, {State, rtc_call_snapshot(Tenant, Actor, Peer, CallKey, State)});
 apply(_Meta, {read_partition_page, Partition, FromSeq, Limit, ReplyTo, Ref}, State) ->
     read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State);
 apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
     read_event(Meta, EventId, ReplyTo, Ref, State);
+apply(#{machine_version := V, system_time := Now} = Meta, {reclaim_expired_rtc, Partition}, State)
+    when V >= 14, is_integer(Now), Now > 0 ->
+    reclaim_expired_rtc(Meta, Partition, State);
+apply(#{machine_version := V}, {checkpoint, _, <<"rtc:", _/binary>>, _}, State) when V >= 14 ->
+    {State, {error, rtc_retention_managed}};
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
 apply(#{index := Index}, snapshot, State) ->
@@ -199,6 +309,183 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
             end
     end.
 
+append_group(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Event, State)
+    when is_integer(Group), Group > 0, is_integer(Actor), Actor > 0, is_map(Event) ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case {maps:get(partition_key, Event, undefined), maps:get(event_type, Event, undefined),
+          maps:get(producer_id, Event, undefined)} of
+        {Partition, <<"message.c2g.accepted">>, Producer} ->
+            case Producer =:= integer_to_binary(Actor) of
+                true -> append_group_authorized(Meta, Group, Epoch, Version, Proof, Event, State);
+                false -> {State, {error, group_event_identity_mismatch}}
+            end;
+        _ ->
+            {State, {error, group_event_identity_mismatch}}
+    end;
+append_group(_, _, _, _, _, _, State) ->
+    {State, {error, invalid_group_append}}.
+
+check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) ->
+    case committed_group_delivery(V, Group, Epoch, Event, State) of
+        {ok, ConvSeq, Recipients} ->
+            case imboy_journal_group_auth:check_receive(Group, Epoch, Recipients, Proof, Meta, State) of
+                ok -> {ok, ConvSeq};
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+committed_group_delivery(V, Group, Epoch, #{
+        event_type := <<"message.c2g.accepted">>, partition_key := Partition,
+        idempotency_key := Key, recipient_uids := Recipients, partition_seq := Seq
+    } = Event, State) when is_integer(Group), Group > 0, is_list(Recipients) ->
+    GroupPartition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case {Partition =:= GroupPartition, maps:find(Key, maps:get(idempotency, State))} of
+        {true, {ok, Tombstone}} ->
+            case check_tombstone(V, maps:remove(partition_seq, Event), Tombstone, State) of
+                {ok, duplicate, _, Partition, Seq} ->
+                    case query_partition_cutover(Partition, State) of
+                        {ok, #{cutover_epoch := Epoch, journal_start_seq := Start,
+                               conv_start_seq := Base}} when Seq >= Start ->
+                            {ok, Base + Seq - Start, sets:from_list(Recipients, [{version, 2}])};
+                        _ -> {error, group_delivery_denied}
+                    end;
+                _ -> {error, group_delivery_denied}
+            end;
+        _ -> {error, group_delivery_denied}
+    end;
+committed_group_delivery(_, _, _, _, _) ->
+    {error, group_delivery_denied}.
+
+leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State) ->
+    case imboy_journal_group_auth:leave_event(Group, Epoch, Version, Proof) of
+        {ok, Event} ->
+            case imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State) of
+                {Changed, {ok, revoked, NewVersion}} ->
+                    case append_leave_event(Meta, Event, Changed) of
+                        {Next, {ok, committed, _, _, _}} -> {Next, {ok, revoked, NewVersion}};
+                        {Next, {ok, committed, _, _, _}, Effects} ->
+                            {Next, {ok, revoked, NewVersion}, Effects};
+                        {_, {error, _} = Error} -> {State, Error};
+                        _ -> {State, {error, group_leave_event_conflict}}
+                    end;
+                {State, {ok, already_revoked, _} = Reply} ->
+                    Key = maps:get(idempotency_key, Event),
+                    case maps:find(Key, maps:get(idempotency, State)) of
+                        {ok, Tombstone} ->
+                            case check_tombstone(maps:get(machine_version, Meta), Event, Tombstone, State) of
+                                {ok, duplicate, _, _, _} -> control_result(Meta, {State, Reply});
+                                _ -> {State, {error, group_leave_receipt_unavailable}}
+                            end;
+                        error -> {State, {error, group_leave_receipt_unavailable}}
+                    end;
+                {State, {error, _} = Error} -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_group_leave_event}}
+    end.
+
+append_leave_event(Meta, Event, State) ->
+    case validate_event(Event, State) of
+        ok -> append_valid_event(Meta, Event, State);
+        Error -> {State, Error}
+    end.
+
+append_group_authorized(Meta, Group, Epoch, Version, Proof, Event, State) ->
+    case imboy_journal_group_auth:check_send(Group, Epoch, Version, Proof, Meta, State) of
+        ok ->
+            case validate_event(Event, State) of
+                ok -> append_group_snapshot(Meta, Group, Epoch, Event, State);
+                Error -> {State, Error}
+            end;
+        Error -> {State, Error}
+    end.
+
+append_group_snapshot(Meta, Group, Epoch, Event, State) ->
+    Key = maps:get(idempotency_key, Event),
+    case maps:is_key(Key, maps:get(idempotency, State)) of
+        true ->
+            %% The fingerprint requires the original recipient list for a retry.
+            append_event(Meta, Event, State);
+        false ->
+            Recipients = maps:get(recipient_uids, Event, undefined),
+            case imboy_journal_group_auth:recipients_match(Group, Epoch, Recipients, State) of
+                true -> append_event(Meta, Event, State);
+                false -> {State, {error, group_recipient_snapshot_mismatch}}
+            end
+    end.
+
+check_rtc_delivery_leases(#{tenant := Tenant, actor := Sender, subject := Recipient} = SenderProof,
+        #{tenant := Tenant, actor := Recipient, subject := Sender} = RecipientProof, Sequence, Meta, State)
+    when Sender =/= Recipient ->
+    check_rtc_leases_at_head(Tenant, Sender, Recipient, SenderProof, RecipientProof, Sequence, Meta, State);
+check_rtc_delivery_leases(_, _, _, _, _) ->
+    {error, lease_event_identity_mismatch}.
+
+check_rtc_sibling_leases(#{tenant := Tenant, actor := Callee, subject := Caller, device := Winner} = WinnerProof,
+        #{tenant := Tenant, actor := Callee, subject := Caller, device := Sibling} = SiblingProof, Sequence, Meta, State)
+    when Callee =/= Caller, Winner =/= Sibling ->
+    check_rtc_leases_at_head(Tenant, Callee, Caller, WinnerProof, SiblingProof, Sequence, Meta, State);
+check_rtc_sibling_leases(_, _, _, _, _) ->
+    {error, lease_event_identity_mismatch}.
+
+check_rtc_sender_at_head(#{tenant := Tenant, actor := Actor, subject := Peer} = Proof, Sequence, Meta, State) ->
+    case imboy_journal_lease:valid_proof(c2c_send, Proof) of
+        true ->
+            Partition = imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
+            case maps:get(Partition, maps:get(partition_seq, State), 0) of
+                Sequence -> imboy_journal_lease:check(c2c_send, Proof, Meta, State);
+                _ -> {error, partition_sequence_mismatch}
+            end;
+        false -> {error, invalid_lease_proof}
+    end;
+check_rtc_sender_at_head(_, _, _, _) ->
+    {error, invalid_lease_proof}.
+
+check_rtc_leases_at_head(Tenant, Actor, Peer, First, Second, Sequence, Meta, State) ->
+    case imboy_journal_lease:check(c2c_send, First, Meta, State) of
+        ok ->
+            Partition = imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
+            case maps:get(Partition, maps:get(partition_seq, State), 0) of
+                Sequence -> imboy_journal_lease:check(c2c_send, Second, Meta, State);
+                _ -> {error, partition_sequence_mismatch}
+            end;
+        {error, _} = Error -> Error
+    end.
+
+append_rtc_signal(Meta, ExpectedSeq, #{tenant := Tenant, actor := Actor, subject := Peer} = Proof,
+        #{event_type := <<"rtc.signal.accepted">>, schema_version := 1,
+          partition_key := Partition, producer_id := Producer} = Event, State) ->
+    IdentityMatches = imboy_journal_lease:valid_proof(c2c_send, Proof) andalso
+        Producer =:= integer_to_binary(Actor) andalso
+        Partition =:= imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
+    case {IdentityMatches, imboy_journal_lease:protected(Partition, State)} of
+        {false, _} -> {State, {error, lease_event_identity_mismatch}};
+        {true, true} -> {State, {error, authorization_required}};
+        {true, false} ->
+            case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
+                ok ->
+                    case maps:get(Partition, maps:get(partition_seq, State), 0) of
+                        ExpectedSeq ->
+                            Context = Meta#{rtc_pair => {Tenant, Actor, Peer},
+                                            rtc_proof_expiry => maps:get(expires_at_ms, Proof),
+                                            rtc_proof => Proof},
+                            append_owned(Context, unowned, Event, State);
+                        _ -> {State, {error, partition_sequence_mismatch}}
+                    end;
+                {error, _} = Error -> {State, Error}
+            end
+    end;
+append_rtc_signal(_, _, _, _, State) ->
+    {State, {error, lease_event_identity_mismatch}}.
+
+append_with_owner(#{machine_version := V}, _Expected, #{partition_key := <<"rtc:", _/binary>>}, State)
+    when V >= 10 ->
+    {State, {error, authorization_required}};
+append_with_owner(#{machine_version := V}, _Expected, #{event_type := <<"rtc.signal.accepted">>}, State)
+    when V >= 10 ->
+    {State, {error, authorization_required}};
+append_with_owner(#{machine_version := V}, _Expected, #{event_type := <<"message.c2g.accepted">>}, State) when V >= 8 ->
+    {State, {error, authorization_required}};
 append_with_owner(Meta, Expected, Event, State) ->
     case imboy_journal_lease:protected(maps:get(partition_key, Event, undefined), State) of
         true -> {State, {error, authorization_required}};
@@ -271,7 +558,21 @@ read_event(_Meta, EventId, ReplyTo, Ref, State)
 read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
+append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
+    case reserved_leave_event(Event) of
+        true -> {State, {error, authorization_required}};
+        false -> append_valid_event(Meta, Event, State)
+    end;
 append_event(Meta, Event, State) ->
+    append_valid_event(Meta, Event, State).
+
+reserved_leave_event(#{event_id := <<"group-leave:", _/binary>>}) -> true;
+reserved_leave_event(#{idempotency_key := <<"group-leave:", _/binary>>}) -> true;
+reserved_leave_event(#{partition_key := <<"c2gctl:", _/binary>>}) -> true;
+reserved_leave_event(#{event_type := <<"group.member.left">>}) -> true;
+reserved_leave_event(_) -> false.
+
+append_valid_event(Meta, Event, State) ->
     EventId = maps:get(event_id, Event),
     Key = maps:get(idempotency_key, Event),
     Version = maps:get(machine_version, Meta, 0),
@@ -319,12 +620,236 @@ new_fingerprint(_V, Event) ->
     Hash = crypto:hash(sha256, term_to_binary(Event)),
     {Hash, Hash}.
 
-append_new_event(#{index := RaftIndex}, Event, Version, State) ->
+append_new_event(Meta, #{event_type := <<"rtc.signal.accepted">>} = Event, Version, State)
+    when Version >= 12 ->
+    case rtc_capacity(Event, Version, State) of
+        ok when Version >= 13 -> append_indexed_rtc(Meta, Event, Version, State);
+        ok -> append_within_global_capacity(Meta, Event, Version, State);
+        {error, _} = Error -> {State, Error}
+    end;
+append_new_event(Meta, Event, Version, State) ->
+    append_within_global_capacity(Meta, Event, Version, State).
+
+append_indexed_rtc(#{rtc_pair := {Tenant, Actor, Peer}} = Meta, #{partition_key := Partition, payload := Payload,
+                           producer_id := Producer} = Event, Version, State) ->
+    case rtc_call_metadata(Payload) of
+        {ok, CallKey, #{<<"actor">> := Actor, <<"peer">> := Peer} = Metadata} ->
+            Head = maps:get(Partition, maps:get(partition_seq, State), 0),
+            Calls = maps:get(rtc_calls, State, #{}),
+            Complete = maps:get(rtc_indexed_heads, State, #{}),
+            Position = rtc_call_position(Tenant, Actor, Peer, CallKey),
+            Entries = maps:get(Position, Calls, []),
+            IndexedHead = maps:get(Partition, Complete, 0) =:= Head andalso length(Entries) < ?RTC_CALL_EVENTS_MAX,
+            Retainable = rtc_retention_metadata(Version, Meta, Metadata, Entries, State),
+            case {IndexedHead andalso Retainable, rtc_sender_authorized(Version, Meta, Metadata, Entries)} of
+                {true, true} ->
+                    Indexed = maps:with([event_id, event_type, schema_version, partition_key], Event),
+                    BaseEntry = Indexed#{partition_seq => Head + 1, producer_id => Producer, rtc_metadata => Metadata},
+                    Entry = index_connection(Version, Meta, BaseEntry),
+                    IndexedState = State#{
+                        rtc_calls => Calls#{Position => [Entry | Entries]},
+                        rtc_indexed_heads => Complete#{Partition => Head + 1}
+                    },
+                    Retained = track_rtc_retention(Version, Event, Position, Metadata, IndexedState),
+                    case append_within_global_capacity(Meta, Event, Version, Retained) of
+                        {_, {error, _} = Error} -> {State, Error};
+                        Result -> Result
+                    end;
+                {true, false} ->
+                    {State, {error, rtc_sender_mismatch}};
+                {false, _} ->
+                    {State, {error, rtc_call_index_unavailable}}
+            end;
+        _ ->
+            {State, {error, invalid_rtc_event}}
+    end.
+
+rtc_sender_authorized(Version, _, _, _) when Version < 17 ->
+    true;
+rtc_sender_authorized(_, #{rtc_proof := Proof}, #{<<"actor">> := Actor, <<"action">> := Action}, Entries) ->
+    %% Before a callee answers, any prepared device may accept. Once a binding
+    %% exists, only the session recorded by the OFFER or ANSWER may advance it.
+    case lists:search(fun(#{rtc_metadata := #{<<"actor">> := EventActor, <<"action">> := Kind}}) ->
+        EventActor =:= Actor andalso (Kind =:= <<"offer">> orelse Kind =:= <<"answer">>)
+    end, Entries) of
+        {value, #{rtc_connection_key := Connection}} ->
+            Action =/= <<"answer">> andalso Connection =:= imboy_journal:rtc_connection_key(Proof);
+        {value, _} -> false;
+        false -> true
+    end.
+
+index_connection(Version, #{rtc_proof := Proof}, Entry) when Version >= 15 ->
+    Entry#{rtc_connection_key => imboy_journal:rtc_connection_key(Proof)};
+index_connection(_, _, Entry) ->
+    Entry.
+
+rtc_retention_metadata(Version, _, _, _, _) when Version < 14 ->
+    true;
+rtc_retention_metadata(_, #{system_time := Now, rtc_proof_expiry := ProofExpiry},
+                       #{<<"transition_at">> := At, <<"call_expires_at">> := Expires,
+                         <<"action">> := Action}, Entries, State) ->
+    Fresh = Now >= maps:get(rtc_reclaim_floor, State, 0) andalso
+        At >= Now - 30000 andalso At =< Now + 5000 andalso Expires > Now,
+    Fresh andalso case Entries of
+        [] -> Action =:= <<"offer">> andalso Expires =< ProofExpiry;
+        [#{rtc_metadata := #{<<"call_expires_at">> := Expires}} | _] -> Action =/= <<"offer">>;
+        _ -> false
+    end.
+
+track_rtc_retention(Version, _, _, _, State) when Version < 14 ->
+    State;
+track_rtc_retention(_, #{event_id := Id, idempotency_key := Key}, Position,
+                    #{<<"call_expires_at">> := Expiry}, State) ->
+    Tracked = maps:get(rtc_retention, State, #{}),
+    State#{rtc_retention => Tracked#{Id => {Key, Position, Expiry + ?RTC_RECLAIM_GRACE_MS}}}.
+
+rtc_call_metadata(Payload) ->
+    try json:decode(Payload) of
+        #{<<"call_key">> := Key, <<"actor">> := Actor, <<"peer">> := Peer,
+          <<"action">> := Action, <<"digest">> := Digest, <<"transition_at">> := At,
+          <<"call_expires_at">> := Expires} = Meta
+            when map_size(Meta) =:= 7, is_binary(Key), byte_size(Key) =:= 64,
+                 is_integer(Actor), Actor > 0, is_integer(Peer), Peer > 0, Actor =/= Peer,
+                 is_binary(Action), byte_size(Action) =< 16, is_binary(Digest), byte_size(Digest) =:= 64,
+                 is_integer(At), At >= 0, is_integer(Expires), Expires > At ->
+            <<_:256>> = binary:decode_hex(Key),
+            <<_:256>> = binary:decode_hex(Digest),
+            true = lists:member(Action, [<<"offer">>, <<"answer">>, <<"ringing">>,
+                <<"candidate">>, <<"busy">>, <<"bye">>, <<"track_state">>]),
+            {ok, Key, Meta};
+        _ -> {error, invalid_rtc_event}
+    catch
+        error:_ -> {error, invalid_rtc_event}
+    end.
+
+rtc_call_snapshot(Tenant, Actor, Peer, CallKey, State) ->
+    Partition = imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
+    Head = maps:get(Partition, maps:get(partition_seq, State), 0),
+    case maps:get(Partition, maps:get(rtc_indexed_heads, State, #{}), 0) of
+        Head ->
+            Position = rtc_call_position(Tenant, Actor, Peer, CallKey),
+            Entries = maps:get(Position, maps:get(rtc_calls, State, #{}), []),
+            {ok, Head, lists:reverse(Entries)};
+        _ ->
+            {error, rtc_call_index_unavailable}
+    end.
+
+rtc_call_position(Tenant, Actor, Peer, CallKey) ->
+    {Tenant, min(Actor, Peer), max(Actor, Peer), CallKey}.
+
+%% Bound historical RTC occupancy even before RTC reclamation is enabled.
+%% Counting shard high-water marks also accounts for persistent dedup entries.
+rtc_capacity(#{partition_key := Partition, payload := Payload,
+               event_id := Id, idempotency_key := Key} = Event, Version, State)
+    when map_size(Event) =:= 7, byte_size(Id) =< 128, byte_size(Key) =< 128 ->
+    Seqs = maps:get(partition_seq, State),
+    Shards = [Shard || Shard <- imboy_journal_lease:rtc_partitions(), maps:is_key(Shard, Seqs)],
+    EventCount = rtc_budget_count(Version, Shards, State),
+    MaxEvents = lists:min([
+        maps:get(max_events, State) div ?RTC_BUDGET_DIVISOR,
+        maps:get(max_pending_payload_bytes, State) div (?RTC_BUDGET_DIVISOR * ?RTC_MAX_PAYLOAD),
+        maps:get(max_dedup_entries, State, 1000000) div ?RTC_BUDGET_DIVISOR
+    ]),
+    MaxPartitions = maps:get(max_partitions, State, 100000) div ?RTC_BUDGET_DIVISOR,
+    case byte_size(Payload) =< ?RTC_MAX_PAYLOAD andalso EventCount < MaxEvents andalso
+        (maps:is_key(Partition, Seqs) orelse length(Shards) < MaxPartitions) of
+        true -> ok;
+        false -> {error, rtc_capacity_exceeded}
+    end;
+rtc_capacity(_, _, _) ->
+    {error, invalid_rtc_event}.
+
+rtc_budget_count(Version, Shards, State) when Version >= 14 ->
+    Indexes = maps:get(partition_index, State),
+    lists:sum([gb_trees:size(maps:get(Shard, Indexes, gb_trees:empty())) || Shard <- Shards]);
+rtc_budget_count(_, Shards, State) ->
+    Seqs = maps:get(partition_seq, State),
+    lists:sum([maps:get(Shard, Seqs) || Shard <- Shards]).
+
+%% Ra runs this callback on its leader. The tick only proposes work; the
+%% replicated reclaim command decides eligibility with its own admission time.
+-spec tick(non_neg_integer(), map()) -> [ra_machine:effect()].
+tick(Now, State) ->
+    Tracked = maps:get(rtc_retention, State, #{}),
+    case map_size(Tracked) of
+        0 -> [];
+        _ ->
+            Shards = lists:sort(imboy_journal_lease:rtc_partitions()),
+            Last = maps:get(rtc_reclaim_after, State, <<>>),
+            {Previous, Following} = lists:splitwith(fun(Shard) -> Shard =< Last end, Shards),
+            Indexes = maps:get(partition_index, State),
+            case lists:search(fun(Shard) -> rtc_prefix_expired(Shard, Indexes, Tracked, Now) end,
+                              Following ++ Previous) of
+                {value, Shard} -> [{append, {reclaim_expired_rtc, Shard}, noreply}];
+                false -> []
+            end
+    end.
+
+rtc_prefix_expired(Shard, Indexes, Tracked, Now) ->
+    case maps:find(Shard, Indexes) of
+        {ok, Index} ->
+            {_, {Id, _}} = gb_trees:smallest(Index),
+            case maps:find(Id, Tracked) of
+                {ok, {_, _, Until}} -> Now >= Until;
+                error -> false
+            end;
+        error -> false
+    end.
+
+reclaim_expired_rtc(#{index := RaIndex, system_time := Now}, Partition, State) ->
+    case lists:member(Partition, imboy_journal_lease:rtc_partitions()) of
+        false -> {State, {error, invalid_partition_key}};
+        true ->
+            Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+            Tracked = maps:get(rtc_retention, State, #{}),
+            Candidates = rtc_expired_prefix(gb_trees:iterator(Index), Tracked, Now, ?RTC_RECLAIM_LIMIT, []),
+            case Candidates of
+                [] -> {State, {ok, 0}};
+                [{Through, _, _, _} | _] ->
+                    {Pruned, true} = reclaim_through(Partition, Through, State),
+                    Updated = lists:foldl(fun rtc_remove_metadata/2, Pruned, Candidates),
+                    Next = Updated#{rtc_reclaim_floor => max(Now, maps:get(rtc_reclaim_floor, State, 0)),
+                                    rtc_reclaim_after => Partition},
+                    {Next, {ok, length(Candidates)}, [{release_cursor, RaIndex, Next}]}
+            end
+    end.
+
+rtc_expired_prefix(_, _, _, 0, Acc) ->
+    Acc;
+rtc_expired_prefix(Iterator, Tracked, Now, Remaining, Acc) ->
+    case gb_trees:next(Iterator) of
+        {Seq, {Id, _}, Next} ->
+            case maps:get(Id, Tracked, undefined) of
+                {Key, Position, RetainUntil} when Now >= RetainUntil ->
+                    rtc_expired_prefix(Next, Tracked, Now, Remaining - 1, [{Seq, Id, Key, Position} | Acc]);
+                _ -> Acc
+            end;
+        none -> Acc
+    end.
+
+rtc_remove_metadata({_Seq, Id, Key, Position}, State) ->
+    Calls = maps:get(rtc_calls, State),
+    Remaining = [Entry || #{event_id := EventId} = Entry <- maps:get(Position, Calls), EventId =/= Id],
+    Live = case Remaining of
+        [] -> maps:remove(Position, Calls);
+        _ -> Calls#{Position := Remaining}
+    end,
+    State#{
+        rtc_calls := Live,
+        rtc_retention := maps:remove(Id, maps:get(rtc_retention, State)),
+        event_ids := maps:remove(Id, maps:get(event_ids, State)),
+        idempotency := maps:remove(Key, maps:get(idempotency, State))
+    }.
+
+append_within_global_capacity(#{index := RaftIndex}, Event, Version, State) ->
     PendingCount = maps:get(pending_count, State),
     PendingBytes = maps:get(pending_payload_bytes, State),
     MaxEvents = maps:get(max_events, State),
     Payload = maps:get(payload, Event),
-    PayloadBytes = byte_size(Payload),
+    PayloadBytes = byte_size(Payload) + case maps:get(event_type, Event) of
+        <<"message.c2g.accepted">> when Version >= 8 -> erlang:external_size(maps:get(recipient_uids, Event, []));
+        _ -> 0
+    end,
     MaxPendingBytes = maps:get(max_pending_payload_bytes, State),
     Idempotency = maps:get(idempotency, State),
     Partition = maps:get(partition_key, Event),
@@ -464,6 +989,18 @@ decode_append_commands(
 ) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
+    [{append_rtc_signal, ExpectedSeq, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) when is_integer(ExpectedSeq), ExpectedSeq >= 0, Seq =:= ExpectedSeq + 1 ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_if_sequence, ExpectedSeq, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) when is_integer(ExpectedSeq), ExpectedSeq >= 0, Seq =:= ExpectedSeq + 1 ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
     [{append_if_owner, Epoch, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
     Acc
@@ -474,6 +1011,18 @@ decode_append_commands(
     [{Seq, EventId} | Positions],
     Acc
 ) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Proof) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_group, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{leave_group_and_append, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(_Commands, _Positions, _Acc) ->
     {error, wal_log_entry_identity_mismatch}.

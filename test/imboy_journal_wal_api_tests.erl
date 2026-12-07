@@ -52,6 +52,7 @@ wal_machine_is_available_through_public_api() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         lease_append_uses_ra_admission_time(),
+        Rtc = rtc_append_before_restart(),
         owner_before_restart(),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
@@ -62,6 +63,7 @@ wal_machine_is_available_through_public_api() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         owner_after_restart(),
+        {ok, {ok, Rtc}, _} = imboy_journal:get_event(<<"rtc-api-signal">>),
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
         ok = file:delete(filename:join(DataDir, ".imboy_journal_storage_format")),
@@ -76,6 +78,72 @@ wal_machine_is_available_through_public_api() ->
         _ = file:del_dir_r(DataDir),
         restore_env(OldEnv)
     end.
+
+rtc_append_before_restart() ->
+    Tenant = <<"rtc-fixture">>,
+    Actor = 303,
+    Peer = 404,
+    Device = <<"rtc-device">>,
+    Session = <<"rtc-session">>,
+    Identity = #{tenant => Tenant, actor => Actor, subject => Peer, device => Device, session => Session},
+    {ok, {ok, Versions}, _} = imboy_journal:ensure_lease_versions(c2c_send, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Proof = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000},
+    PeerIdentity = Identity#{actor := Peer, subject := Actor, device := <<"peer-device">>, session := <<"peer-session">>},
+    {ok, {ok, PeerVersions}, _} = imboy_journal:ensure_lease_versions(c2c_send, PeerIdentity, 5000),
+    PeerProof = Proof#{actor := Peer, subject := Actor, device := <<"peer-device">>,
+        session := <<"peer-session">>, versions := PeerVersions},
+    Id = <<"rtc-api-signal">>,
+    Partition = imboy_journal:rtc_partition(Tenant, Actor, Peer),
+    CallKey = binary:copy(<<"A">>, 64),
+    Payload = iolist_to_binary(json:encode(#{
+        <<"call_key">> => CallKey, <<"actor">> => Actor, <<"peer">> => Peer,
+        <<"action">> => <<"offer">>, <<"digest">> => binary:copy(<<"B">>, 64),
+        <<"transition_at">> => Now, <<"call_expires_at">> => Now + 60000
+    })),
+    Event = (event(Id, Id))#{
+        partition_key => Partition, producer_id => integer_to_binary(Actor),
+        event_type => <<"rtc.signal.accepted">>, payload => Payload
+    },
+    {ok, {error, authorization_required}, _} = imboy_journal:append(Event),
+    {ok, {ok, committed, Id, Partition, 1}, _} = imboy_journal:append_rtc_signal(Event, 0, Proof, 5000),
+    ConnectionKey = imboy_journal:rtc_connection_key(Proof),
+    {ok, {ok, 1, [#{event_id := Id, partition_seq := 1, rtc_connection_key := ConnectionKey,
+                    rtc_metadata := #{<<"call_key">> := CallKey}}]}, _} =
+        imboy_journal:read_rtc_call(Tenant, {Peer, Actor, CallKey}, 5000),
+    {ok, {ok, 1, []}, _} = imboy_journal:read_rtc_call(Tenant, {Actor, Peer, binary:copy(<<"C">>, 64)}, 5000),
+    {ok, {error, partition_sequence_mismatch}, _} =
+        imboy_journal:check_rtc_delivery_leases(Proof, PeerProof, 2, 5000),
+    {ok, ok, _} = imboy_journal:check_rtc_delivery_leases(Proof, PeerProof, 1, 5000),
+    {ok, ok, _} = imboy_journal:check_rtc_sender_at_head(Proof, 1, 5000),
+    {ok, {error, partition_sequence_mismatch}, _} = imboy_journal:check_rtc_sender_at_head(Proof, 2, 5000),
+    SiblingIdentity = Identity#{device := <<"rtc-sibling">>, session := <<"rtc-sibling-session">>},
+    {ok, {ok, SiblingVersions}, _} = imboy_journal:ensure_lease_versions(c2c_send, SiblingIdentity, 5000),
+    SiblingProof = SiblingIdentity#{aud => c2c_send, versions => SiblingVersions,
+        issued_at_ms => Now, expires_at_ms => Now + 60000},
+    {ok, ok, _} = imboy_journal:check_rtc_sibling_leases(Proof, SiblingProof, 1, 5000),
+    {ok, {error, lease_event_identity_mismatch}, _} =
+        imboy_journal:check_rtc_sibling_leases(Proof, Proof, 1, 5000),
+    {ok, {error, lease_event_identity_mismatch}, _} =
+        imboy_journal:check_rtc_sibling_leases(Proof, PeerProof, 1, 5000),
+    {ok, ok, _} = imboy_journal:set_lease_fence(
+        {device, Tenant, Actor, <<"rtc-sibling">>}, maps:get(device, SiblingVersions) + 1, revoked, 5000
+    ),
+    {ok, {error, lease_fence_mismatch}, _} = imboy_journal:check_rtc_sibling_leases(Proof, SiblingProof, 1, 5000),
+    {ok, {error, lease_event_identity_mismatch}, _} = imboy_journal:check_rtc_delivery_leases(Proof, Proof, 1, 5000),
+    {ok, ok, _} = imboy_journal:set_lease_fence(
+        {device, Tenant, Peer, <<"peer-device">>}, maps:get(device, PeerVersions) + 1, revoked, 5000
+    ),
+    {ok, {error, lease_fence_mismatch}, _} = imboy_journal:check_rtc_delivery_leases(Proof, PeerProof, 1, 5000),
+    {ok, ok, _} = imboy_journal:check_c2c_lease(Proof, 5000),
+    {ok, {error, partition_sequence_mismatch}, _} = imboy_journal:append_rtc_signal(Event, 0, Proof, 5000),
+    {ok, {ok, duplicate, Id, Partition, 1}, _} = imboy_journal:append_rtc_signal(Event, 1, Proof, 5000),
+    {ok, ok, _} = imboy_journal:set_lease_fence({relation, Tenant, Peer, Actor}, maps:get(reverse, Versions) + 1, revoked, 5000),
+    End = Event#{event_id => <<"rtc-api-end">>, idempotency_key => <<"rtc-api-end">>},
+    {ok, {error, lease_fence_mismatch}, _} = imboy_journal:append_rtc_signal(End, 1, Proof, 5000),
+    Stored = Event#{partition_seq => 1},
+    {ok, {ok, [Stored]}, _} = imboy_journal:read_partition(Partition, 1, 5000),
+    Stored.
 
 lease_append_uses_ra_admission_time() ->
     P = <<"c2c:101:202">>, T = <<"tenant-A">>, D = <<"D1">>, Session = <<"S1">>,

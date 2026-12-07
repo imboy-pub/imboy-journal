@@ -1,16 +1,27 @@
 -module(imboy_journal).
 
+-export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, check_group_delivery/5, check_group_delivery_batch/5, append_group/6]).
+
 -export([
     append/1,
     append/2,
     append/3,
     append_if_owner/3,
+    append_if_sequence/3,
+    append_rtc_signal/4,
+    rtc_partition/3,
+    rtc_connection_key/1,
+    read_rtc_call/3,
+    reclaim_expired_rtc/2,
     append_if_owner_and_lease/4,
     transition_partition_owner/4,
     partition_owner/2,
     activate_partition_cutover/7,
     partition_cutover/2,
     current_lease_versions/3, ensure_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
+    check_rtc_delivery_leases/4,
+    check_rtc_sibling_leases/4,
+    check_rtc_sender_at_head/3,
     get_event/1,
     get_event/2,
     get_event/3,
@@ -71,6 +82,30 @@ append_if_owner(Event, Epoch, Timeout) ->
         ok -> append_command_for_server({append_if_owner, Epoch, Event}, Event, Timeout);
         Error -> Error
     end.
+
+-spec append_if_sequence(event(), non_neg_integer(), timeout_ms()) -> term().
+append_if_sequence(Event, ExpectedSequence, Timeout)
+    when is_integer(ExpectedSequence), ExpectedSequence >= 0 ->
+    case validate(Event) of
+        ok -> append_command_for_server({append_if_sequence, ExpectedSequence, Event}, Event, Timeout);
+        Error -> Error
+    end;
+append_if_sequence(_, _, _) ->
+    {error, invalid_expected_sequence}.
+
+-spec rtc_partition(binary(), pos_integer(), pos_integer()) -> binary().
+rtc_partition(Tenant, Actor, Peer) ->
+    imboy_journal_lease:rtc_partition(Tenant, Actor, Peer).
+
+-spec append_rtc_signal(event(), non_neg_integer(), map(), timeout_ms()) -> term().
+append_rtc_signal(Event, ExpectedSeq, Proof, Timeout)
+    when is_integer(ExpectedSeq), ExpectedSeq >= 0, is_map(Proof) ->
+    case validate(Event) of
+        ok -> append_command_for_server({append_rtc_signal, ExpectedSeq, Proof, Event}, Event, Timeout);
+        Error -> Error
+    end;
+append_rtc_signal(_, _, _, _) ->
+    {error, invalid_rtc_append}.
 
 append_command_for_server(Command, Event, Timeout)
     when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
@@ -168,6 +203,111 @@ partition_cutover(_, _) ->
 transition_partition_owner(Partition, From, To, Timeout) ->
     wal_owner_command({transition_partition_owner, Partition, From, To}, Timeout).
 
+%% Requires a committed PostgreSQL group write fence supplied by the trusted
+%% cutover coordinator. Older Ra machine versions reject the command.
+-spec activate_group_cutover(pos_integer(), binary(), pos_integer(), non_neg_integer(), timeout_ms()) -> term().
+activate_group_cutover(Group, Tenant, Epoch, PGHighWater, Timeout) ->
+    wal_owner_command({activate_group_cutover, Group, Tenant, Epoch, PGHighWater}, Timeout).
+
+%% Snapshot and partition ownership become observable together.
+-spec activate_group_baseline(pos_integer(), binary(), pos_integer(), non_neg_integer(), map(), timeout_ms()) -> term().
+activate_group_baseline(Group, Tenant, Epoch, PGHighWater, Members, Timeout)
+    when is_map(Members), map_size(Members) > 0, map_size(Members) =< 5000 ->
+    wal_owner_command({activate_group_baseline, Group, Tenant, Epoch, PGHighWater, Members}, Timeout);
+activate_group_baseline(_, _, _, _, _, _) ->
+    {error, invalid_group_baseline}.
+
+%% Trusted control callers order membership changes on the same Ra log.
+-spec set_group_member(pos_integer(), binary(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+set_group_member(Group, Tenant, Epoch, Actor, Member, Timeout) ->
+    wal_owner_command({set_group_member, Group, Tenant, Epoch, Actor, Member}, Timeout).
+
+%% The actor is derived only from the signed session proof. ExpectedVersion
+%% makes a retried leave unable to revoke a later membership generation.
+-spec leave_group(pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+leave_group(Group, Epoch, ExpectedVersion, Proof, Timeout) ->
+    case {imboy_journal_lease:valid_proof(session, Proof),
+          imboy_journal_group_auth:leave_event(Group, Epoch, ExpectedVersion, Proof)} of
+        {true, {ok, Event}} ->
+            append_command_for_server(
+                {leave_group_and_append, Group, Epoch, ExpectedVersion, Proof, Event}, Event, Timeout
+            );
+        {false, _} -> {error, invalid_lease_proof};
+        {true, Error} -> Error
+    end.
+
+%% Called by the trusted Backend after authenticating the requesting user.
+-spec group_member_status(pos_integer(), binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+group_member_status(Group, Tenant, Epoch, Actor, Timeout) ->
+    wal_owner_command({group_member_status, Group, Tenant, Epoch, Actor}, Timeout).
+
+%% True only if all referenced PostgreSQL baseline memberships still exist.
+-spec group_member_status_batch(binary(), pos_integer(), [{pos_integer(), pos_integer()}], timeout_ms()) -> term().
+group_member_status_batch(Tenant, Actor, Groups, Timeout)
+  when is_list(Groups), Groups =/= [], length(Groups) =< 1000 ->
+    wal_owner_command({group_member_status_batch, Tenant, Actor, Groups}, Timeout);
+group_member_status_batch(_, _, _, _) ->
+    {error, invalid_group_member_batch}.
+
+%% An advisory read for diagnostics. A future append must run this check inside
+%% the same apply command that commits the event.
+-spec check_group_send(pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+check_group_send(Group, Epoch, MemberVersion, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({check_group_send, Group, Epoch, MemberVersion, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% Read the ordered membership without PostgreSQL. The returned context is
+%% provisional: append_group/6 rechecks it in the commit command.
+-spec group_send_context(pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+group_send_context(Group, Epoch, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_send_context, Group, Epoch, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% Authorize delivery of this exact committed event and return its conversation sequence.
+-spec check_group_delivery(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
+check_group_delivery(Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
+  when is_integer(Seq), Seq > 0 ->
+    case {validate(maps:remove(partition_seq, Event)), imboy_journal_lease:valid_proof(session, Proof)} of
+        {ok, true} ->
+            wal_owner_command({check_group_delivery, Group, Epoch, Event, Proof}, Timeout);
+        {{error, _} = Error, _} -> Error;
+        _ -> {error, invalid_lease_proof}
+    end;
+check_group_delivery(_, _, _, _, _) ->
+    {error, invalid_group_delivery}.
+
+%% Return the conversation sequence and a result list in proof order. Each element independently authorizes
+%% one receiving session against the same committed event and Ra state.
+-spec check_group_delivery_batch(pos_integer(), pos_integer(), event(), [map()], timeout_ms()) -> term().
+check_group_delivery_batch(Group, Epoch, #{partition_seq := Seq} = Event, Proofs, Timeout)
+  when is_integer(Seq), Seq > 0, is_list(Proofs), Proofs =/= [], length(Proofs) =< 256 ->
+    case {validate(maps:remove(partition_seq, Event)),
+          lists:all(fun(P) -> imboy_journal_lease:valid_proof(session, P) end, Proofs)} of
+        {ok, true} ->
+            wal_owner_command({check_group_delivery_batch, Group, Epoch, Event, Proofs}, Timeout);
+        {{error, _} = Error, _} -> Error;
+        _ -> {error, invalid_lease_proof}
+    end;
+check_group_delivery_batch(_, _, _, _, _) ->
+    {error, invalid_group_delivery_batch}.
+
+%% Recipient IDs must be the exact ordered membership snapshot. Ra verifies
+%% this together with the session proof before assigning a sequence.
+-spec append_group(event(), pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+append_group(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
+    case {validate(Event), imboy_journal_lease:valid_proof(session, Proof)} of
+        {ok, true} ->
+            append_command_for_server(
+                {append_group, Group, Epoch, MemberVersion, Proof, Event}, Event, Timeout
+            );
+        {{error, _} = Error, _} -> Error;
+        _ -> {error, invalid_lease_proof}
+    end.
+
 %% Trusted internal callers only. Validate proofs before putting anything in the Ra log.
 -spec set_lease_fence(tuple(), pos_integer(), active | revoked, timeout_ms()) -> term().
 set_lease_fence(Key, Version, Status, Timeout) ->
@@ -199,6 +339,41 @@ check_session_lease(Proof, Timeout) -> check_lease(session, Proof, Timeout).
 
 -spec check_c2c_lease(map(), timeout_ms()) -> term().
 check_c2c_lease(Proof, Timeout) -> check_lease(c2c_send, Proof, Timeout).
+
+%% A purpose-specific correlation key for a verified Native connection.
+-spec rtc_connection_key(map()) -> binary().
+rtc_connection_key(#{tenant := Tenant, actor := Actor, device := Device, session := Session}) ->
+    crypto:hash(sha256, term_to_binary({Tenant, Actor, Device, Session}, [deterministic])).
+
+-spec reclaim_expired_rtc(binary(), timeout_ms()) -> term().
+reclaim_expired_rtc(Partition, Timeout) ->
+    wal_owner_command({reclaim_expired_rtc, Partition}, Timeout).
+
+-spec read_rtc_call(binary(), {pos_integer(), pos_integer(), binary()}, timeout_ms()) -> term().
+read_rtc_call(Tenant, {Actor, Peer, CallKey}, Timeout) ->
+    wal_owner_command({read_rtc_call, Tenant, Actor, Peer, CallKey}, Timeout).
+
+-spec check_rtc_delivery_leases(map(), map(), pos_integer(), timeout_ms()) -> term().
+check_rtc_delivery_leases(Sender, Recipient, Sequence, Timeout) ->
+    check_rtc_leases(check_rtc_delivery_leases, Sender, Recipient, Sequence, Timeout).
+
+-spec check_rtc_sender_at_head(map(), pos_integer(), timeout_ms()) -> term().
+check_rtc_sender_at_head(Proof, Sequence, Timeout) ->
+    case imboy_journal_lease:valid_proof(c2c_send, Proof) of
+        true -> wal_owner_command({check_rtc_sender_at_head, Proof, Sequence}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+-spec check_rtc_sibling_leases(map(), map(), pos_integer(), timeout_ms()) -> term().
+check_rtc_sibling_leases(Winner, Sibling, Sequence, Timeout) ->
+    check_rtc_leases(check_rtc_sibling_leases, Winner, Sibling, Sequence, Timeout).
+
+check_rtc_leases(Command, Sender, Recipient, Sequence, Timeout) ->
+    case imboy_journal_lease:valid_proof(c2c_send, Sender) andalso
+        imboy_journal_lease:valid_proof(c2c_send, Recipient) of
+        true -> wal_owner_command({Command, Sender, Recipient, Sequence}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
 
 check_lease(Aud, Proof, Timeout) ->
     case imboy_journal_lease:valid_proof(Aud, Proof) of

@@ -118,6 +118,18 @@ Projector 使用 `list_partitions` 发现分区，通过 `read_partition_page` �
 
 The Projector discovers partitions with `list_partitions`, reads events with `read_partition_page`, and advances each partition's `checkpoint` after its PostgreSQL projection transaction commits.
 
+### 条件追加 / Conditional append
+
+`append_if_sequence(Event, ExpectedSequence, Timeout)` 在 Ra 状态机版本 10 或更高版本可用。仅允许常规、未划转且无保护的分区。当分区最后一个分配序号不等于预期值时，返回 `partition_sequence_mismatch`，不追加事件。新分区的预期值为 0。收到冲突后，调用方须重读分区并再次执行业务校验，再用原事件 ID 重试。超时依旧表示结果未知。
+
+`append_if_sequence(Event, ExpectedSequence, Timeout)` requires Ra machine version 10 or later. It applies only to regular, unowned, unprotected partitions. If the partition's last assigned sequence differs from the expected value, it returns `partition_sequence_mismatch` and appends nothing. Use 0 for a new partition. On conflict, reread the partition and repeat business validation before retrying with the original event ID. A timeout still means the outcome is unknown.
+
+### RTC 信令追加 / RTC signaling append
+
+`rtc_partition(Tenant, Actor, Peer)` 将双方映射到 64 个固定分区之一。`append_rtc_signal(Event, ExpectedSequence, Proof, Timeout)` 在 Ra 状态机版本 10 起可用，要求 `rtc.signal.accepted` 事件及与生产者、分区相符的双边关系证明。Ra 在同一有序命令中检查租约和预期序号。普通追加不得写入 RTC 分区。Backend 校验通话用途、信令状态及投递截止时间，Ra v13 的 `read_rtc_call(Tenant, {Actor, Peer, CallKey}, Timeout)` 返回一通电话的元数据及所在分区水位。Ra v14 的 `reclaim_expired_rtc(Partition, Timeout)` 每次回收最多 128 条已经超过通话截止时间及保留期的连续前缀记录。普通消费者 checkpoint 会拒绝 RTC 分区。Ra leader 会定期轮转可回收分区。启用 RTC 前需确认分区无旧 RTC 历史或已完成迁移。
+
+`rtc_partition(Tenant, Actor, Peer)` maps the pair to one of 64 fixed partitions. `append_rtc_signal(Event, ExpectedSequence, Proof, Timeout)` requires machine version 10, an `rtc.signal.accepted` event, and a bilateral relationship proof matching the producer and partition. Ra checks the lease and expected sequence in one ordered command. Ordinary appends cannot write to RTC partitions. Backend validates the bound call, signaling state and delivery deadline. Machine v13 adds `read_rtc_call(Tenant, {Actor, Peer, CallKey}, Timeout)` for call metadata and shard head. In v14, `reclaim_expired_rtc(Partition, Timeout)` removes up to 128 entries from the contiguous prefix once their call expiry and retention grace have elapsed. Regular consumer checkpoints reject RTC partitions. The Ra leader periodically selects an eligible partition in rotation. Before enabling RTC, verify the partitions have no pre-v14 RTC history or that it has been migrated.
+
 ## Owner / Lease / C2C Cutover
 
 Owner and Lease state is replicated in the same Ra group as Journal events. Public internal APIs include `transition_partition_owner/4`, `partition_owner/2`, `append_if_owner/3`, `append_if_owner_and_lease/4`, `set_lease_fence/4`, `protect_partition/3`, `current_lease_versions/3`, `check_session_lease/2`, `check_c2c_lease/2`, `activate_partition_cutover/7`, and `partition_cutover/2`.
@@ -129,3 +141,15 @@ Owner/Lease checks are linearized in the replicated Ra command path. Authenticat
 WAL-only code selection is not proof of production reliability. Before production claims, validate three-member snapshot installation/recovery, leader change during reads, multi-consumer retention, physical WAL segment reclamation, disk-full/backpressure, host-level durability, Backend projector integration, and the 30-minute PostgreSQL outage/catch-up drill.
 
 WAL-only is an architecture decision, not a production reliability claim. The gates above remain required.
+
+### Ra 群发送授权
+
+状态机版本 8 提供 `set_group_member/6` 和 `check_group_send/5`。成员记录属于一个已绑定租户和切换 epoch 的 `c2g:<group_id>` 分区，以递增版本更新。相同记录可安全重试，旧版本和同版本异值会被拒绝。撤权记录保留版本，防止旧成员更新复活授权。
+
+发送检查在 Ra 命令时间验证会话围栏、租约到期、当前成员版本和禁言截止时间。此接口只返回授权判断。独立检查的结果不能作为提交凭据。
+
+`append_group/6` 在一次 Ra 写入命令中校验同一授权并追加 WAL。调用方提供按用户 ID 升序排列的 `recipient_uids`，Ra 核对当前有效群成员后才接受新消息。回读保留首次提交的收件人快照。仍有权限的发送者以完全相同的事件重试时可取回原序号；改变快照或正文会返回冲突。
+
+`group_send_context/4` 从 Ra 获取当前 `member_version` 和按用户 ID 升序排列的 `recipient_uids`。接口要求当前租户、群 epoch、有效会话租约及未禁言的有效成员身份。Backend 可在 PG 不可用时读取该快照。若成员在读取后离开，新 append 携带旧快照会失败。已提交的精确重试仍取回初次序号与初次记录的收件人。
+
+新群切换可由受信任的控制面调用 `activate_group_baseline/6`，用同一个 Ra 命令安装完整的非空成员基线和分区所有权。调用方需先提交 PG 写入围栏并固定高水位和授权数据。相同基线重试返回原切换映射，不覆盖随后发生的退群或禁言；同一 epoch 的不同基线会被拒绝。
