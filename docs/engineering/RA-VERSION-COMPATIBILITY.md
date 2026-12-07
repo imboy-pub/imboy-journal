@@ -1,6 +1,6 @@
 # Ra 版本兼容矩阵 / Ra Version Compatibility Matrix
 
-- **状态 / Status：** 静态配置已对齐；构建与运行验证待 CI / Static configuration aligned; build and runtime verification pending CI
+- **状态 / Status：** ~~构建与运行验证待 CI~~ → **V-05–V-09 已于 MVP03 车道收口时全部关闭（V-08 为 PARTIAL：quorum 保活已真实验证，成员故障注入仅 EUnit 级）；详见文末 §7 状态回填（2026-12-07）** / Gates V-05–V-09 closed by the MVP03 lane; see §7 backfill below
 - **目标版本 / Target version：** Ra 3.3.0
 - **Journal 分支 / Journal branch：** feat/journal-mvp-01
 - **Backend 分支 / Backend branch：** feat/message-journal-mvp-02
@@ -72,3 +72,21 @@
 
 最新 CI 证明单成员 Ra 在同一 VM 内停止并重启 Ra System 后，可以从原数据目录恢复已提交事件；这不是 VM 重启或断电证明，也不是三节点可靠性证明。
 The latest CI proves that a single-member Ra system can recover a committed event from the same data directory after stopping and restarting the Ra System within one VM. It does not prove VM restart or power-loss recovery, nor three-member reliability.
+
+## 7. 状态回填 / Status backfill（2026-12-07，MVP03 车道收口后）
+
+> 本文 §1–§6 是 **2026-12-04 之前**（`feat/journal-mvp-01` / `feat/message-journal-mvp-02`
+> 分支时代）的静态对齐快照，其中 V-05–V-09 的 BLOCKED / NOT_RUN 状态**已被 MVP03 车道
+> （IMBOY_MVP03_SYNC25_WAL_ONLY_20261206）后续实证逐一关闭**。原始文本保留作历史审计记录，
+> 本节为权威现状。逐条证据：
+
+| ID | 12-04 快照状态 | 回填状态（2026-12-07） | 证据 |
+|---|---|---|---|
+| V-05 | BLOCKED: Journal not yet in active Backend DEPS graph | **CLOSED** | Journal 已入 Backend `include/deps.mk:49`（M03-B `84c5352d8` 首钉 4c2c07fd6e → B-08 `16c912d87` 重钉 7c9b4c4d → PR#168 squash 进 backend main `8f30136ac`）；`dep_ra` 保持 upstream `v3.3.0`（M03 receipt G-1 实证 `dep_ra:44=v3.3.0` 完好） |
+| V-06 | NOT_RUN | **CLOSED** | PR#168 合并时 Backend CI 33 门全绿（含全量 EUnit，唯一 E2EE 残红按 D-017 基线对照处置）；此后 Release v1.0.0-alpha.86；M08A（backend main `364f419f9`）新/改套件+13 套件回归 rc=0；main CI 持续运行 |
+| V-07 | NOT_RUN | **CLOSED** | ①本文 §6 已录 run 47261572274（单成员 Ra append + Ra-system stop/restart 恢复 PASS，commit `04a3e283`）②M09 T12：projector halt 后重启精确消费后缀零重复 ③M07 drill 十腿含「WAL 重启恢复」腿 ④M02 OTP28/29 双腿 49/0 + leader change/分区回收套件 |
+| V-08 | NOT_RUN | **PARTIAL → 核心已达成；成员故障注入未做真实演练** | **三成员 quorum 在 PG 停机下保活=M10 真实验证**：FD 三域集群（fd1/2/3，journal 三成员，leader=fd1，tenant=m10），PG 停机 1815s 期间 15123/15123 SERVER_ACK seq 连续零断档（receipt：backend 仓 `reports/reliability/M10-1800s-drill-receipt.json` + `docs/engineering/receipts/`）。**未覆盖**：journal 自身成员宕机 / leader 切换 / 少数派分区的真实故障注入（仅 M02 `68345d2` EUnit 模拟级覆盖）。如需该级别验收，另立真实故障注入演练卡 |
+| V-09 | NOT_RUN | **CLOSED** | M09/M10 演练 fresh release `0712bf7ad` = Backend+Journal 同一干净 release co-start（FD 三域各起完整节点，journal embedded，`{enabled,true}`，tenant 隔离），演练对登录→发送→SERVER_ACK 全链路实证；M10 达标停机 1815s ≥ 1800s |
+
+**本文其余章节（§1–§6）按原文保留。** MVP03 最终达标证据见 Backend 仓
+`docs/engineering/receipts/`（M09-drill-receipt-v2 / M10-1800s-drill-receipt）。

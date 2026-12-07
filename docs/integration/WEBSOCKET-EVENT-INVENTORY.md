@@ -4,7 +4,7 @@
 
 ### 1. 状态与范围
 
-本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。
+本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。**（2026-12-07 状态回填：30 分钟演练结果与 M08A 设备 ACK 通道见文末「§5 状态回填」；BLOCKED/NOT_INTEGRATED=显式范围外 fail-closed 设计，非达标缺口。）**
 
 新入口 `message_router_logic:route/6` 在开关启用时将 C2C/C2G 交给 `chat_journal_logic:route/5`。当前仅允许无 action、无引用、无阅后即焚的 C2C `text`/`e2ee`；其他 C2C/C2G 操作明确拒绝。开关关闭时继续使用原有 `route/5`。C2S、S2C、RTC 仍走原有路径。
 
@@ -93,3 +93,34 @@ Server-side opaque encrypted-payload support does not establish Flutter encrypte
 - BLOCKED: An explicit contract/dependency gap remains unresolved.
 
 Every additional action must document handler → logic → DS → Repo, each PG dependency, server-selected durability, authorization/revocation, idempotency/partition keys, and independent COMMITTED, DELIVERED, CLIENT_ACK, and PROJECTED states, backed by real fault/recovery evidence. Ping/pong and protocol transport controls themselves are not Journal events; business delivery ACK is handled separately under the offline-recovery contract.
+
+### 5. 状态回填 / Status backfill（2026-12-07，MVP03 车道收口后）
+
+> §2 的状态表是 **2026-12-04 时点**的范围声明，写于 PG 30 分钟正式演练与 M08A 设备 ACK
+> 通道落地之前。回填两件事：
+
+**① 30 分钟演练结果（§2 表中「30 分钟结果见集成合同」的回填）**：
+M10 正式演练达标（2026-12-06，receipt=Backend 仓 `docs/engineering/receipts/` 与
+`reports/reliability/M10-1800s-drill-receipt.json`）：PG 停机 **1815s ≥ 1800s**，
+**15123/15123** `C2C_SERVER_ACK`，ack_seq 5→15127 **连续零断档零丢失**；三成员 journal
+集群（leader=fd1）全程受理；projector 恢复后精确收敛 15127；REST 离线补拉排空。
+表中 IMPLEMENTED 各行（C2C 普通文本 / CLIENT_ACK / 心跳租约 / HTTP message_result）
+即该演练覆盖的路径。
+
+**② M08A 设备 ACK 通道（本文未及收录的新增集成）**：
+Backend main `364f419f9`（M08A，C-04 方案A）已激活设备游标 ACK 通道，作为 §2
+「C2C CLIENT_ACK」之外的序号级 ACK 面独立通道：事件 `sync.device_ack.v1` @
+`devack:{uid}:{did}` 分区（journal 通用 append 摄入，零 journal 代码改动）、Backend
+迁移 316 `device_sync_cursor` CAS 投影、WS 帧 `device_ack` / `device_ack_confirm` /
+`device_ack_rejected`（AHEAD / TRANSIENT fail-closed）、flutter schema v42 活路径
+（合同门 `journal_device_cursor` 之后启用）。合同真源=Backend 仓
+`reports/m08a/C04-A-contract-freeze.md`（FROZEN）。
+
+**③ 范围声明的重申（对 BLOCKED / NOT_INTEGRATED 的定性）**：
+§2 中 6 个 BLOCKED、3 个 NOT_INTEGRATED、1 个 AUDIT_REQUIRED 是 **MVP03 显式范围界定**
+而非达标缺口：本计划合同=「PG 停机 30 分钟，**核心聊天（C2C 普通文本）** 可靠运行」；
+范围外业务（C2G、编辑/撤回/输入状态/引用/阅后即焚、新登录冷授权、C2S/S2C、RTC）
+在开关启用时**明确拒绝（fail-closed）**，是架构硬规则 #14 的设计内行为，全部保留
+PG 原路径不受影响。其中「C2C 不透明加密正文：Flutter 端到端停库 BLOCKED」为真实已知
+边界（客户端逐次设备目录/密钥检查依赖 PG），如属主要求扩展试点范围，应另立卡并按
+§4 的新增 action 要求逐项过合同与故障证据。
