@@ -3,7 +3,7 @@
 - **状态 / Status：** 待验证；兼容性门禁通过前禁止集成 / Pending validation; integration is blocked until compatibility gates pass
 - **关联 / Related：** ADR-0001, ADR-0002
 
-## 1. 已观察到的基线 / Observed baseline
+## 1. 初始设计基线（历史） / Initial design baseline (historical)
 
 **中文**
 
@@ -78,7 +78,7 @@ These are repository observations, not proof that the Ra versions are incompatib
 
 **Important limitation:** Backend's current explicit Makefile `DEPS` list does not yet include `ra` or `imboy_journal`. This change aligns the dependency pin only; it does not prove that the Backend release resolves or runs Ra 3.3.0. Once Journal is added to the Backend release dependency graph, a clean build must verify the final `ra.app` version.
 
-## 7. 当前验证状态 / Current validation status
+## 7. 后续验证记录 / Follow-up verification
 
 - Ra pin alignment: **DONE on feature branches**.
 - Journal CI workflow for OTP 28/29 compile, EUnit, xref: **ADDED; NOT YET RUN**.

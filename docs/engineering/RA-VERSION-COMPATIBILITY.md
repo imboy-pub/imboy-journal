@@ -84,7 +84,7 @@ The latest CI proves that a single-member Ra system can recover a committed even
 | V-05 | BLOCKED: Journal not yet in active Backend DEPS graph | **CLOSED** | Journal 已入 Backend `include/deps.mk:49`（M03-B `84c5352d8` 首钉 4c2c07fd6e → B-08 `16c912d87` 重钉 7c9b4c4d → PR#168 squash 进 backend main `8f30136ac`）；`dep_ra` 保持 upstream `v3.3.0`（M03 receipt G-1 实证 `dep_ra:44=v3.3.0` 完好） |
 | V-06 | NOT_RUN | **CLOSED** | PR#168 合并时 Backend CI 33 门全绿（含全量 EUnit，唯一 E2EE 残红按 D-017 基线对照处置）；此后 Release v1.0.0-alpha.86；M08A（backend main `364f419f9`）新/改套件+13 套件回归 rc=0；main CI 持续运行 |
 | V-07 | NOT_RUN | **CLOSED** | ①本文 §6 已录 run 47261572274（单成员 Ra append + Ra-system stop/restart 恢复 PASS，commit `04a3e283`）②M09 T12：projector halt 后重启精确消费后缀零重复 ③M07 drill 十腿含「WAL 重启恢复」腿 ④M02 OTP28/29 双腿 49/0 + leader change/分区回收套件 |
-| V-08 | NOT_RUN | **PARTIAL → 核心已达成；成员故障注入未做真实演练** | **三成员 quorum 在 PG 停机下保活=M10 真实验证**：FD 三域集群（fd1/2/3，journal 三成员，leader=fd1，tenant=m10），PG 停机 1815s 期间 15123/15123 SERVER_ACK seq 连续零断档（receipt：backend 仓 `reports/reliability/M10-1800s-drill-receipt.json` + `docs/engineering/receipts/`）。**未覆盖**：journal 自身成员宕机 / leader 切换 / 少数派分区的真实故障注入（仅 M02 `68345d2` EUnit 模拟级覆盖）。如需该级别验收，另立真实故障注入演练卡 |
+| V-08 | NOT_RUN | **PARTIAL → 核心已达成；成员故障注入未做真实演练** | **三成员 quorum 在 PG 停机下保活=M10 真实验证**：FD 三域集群（fd1/2/3，journal 三成员，leader=fd1，tenant=m10），PG 停机 1815s 期间 15123/15123 SERVER_ACK seq 连续零断档（receipt：Backend 仓 `docs/engineering/receipts/m10-1800s-drill-receipt.json`）。**未覆盖**：journal 自身成员宕机 / leader 切换 / 少数派分区的真实故障注入（仅 M02 `68345d2` EUnit 模拟级覆盖）。如需该级别验收，另立真实故障注入演练卡 |
 | V-09 | NOT_RUN | **CLOSED** | M09/M10 演练 fresh release `0712bf7ad` = Backend+Journal 同一干净 release co-start（FD 三域各起完整节点，journal embedded，`{enabled,true}`，tenant 隔离），演练对登录→发送→SERVER_ACK 全链路实证；M10 达标停机 1815s ≥ 1800s |
 
 **V-08 接力候选补验（Journal `2849a6b` 加接力改动）**
@@ -100,4 +100,4 @@ OTP 28 和 OTP 29 均通过三节点定向测试。测试启动三个独立 BEAM
 接力证据见 Backend 的 `docs/engineering/pg30-status.json` 中 V-08 各条记录。
 
 **本文其余章节（§1–§6）按原文保留。** MVP03 最终达标证据见 Backend 仓
-`docs/engineering/receipts/`（M09-drill-receipt-v2 / M10-1800s-drill-receipt）。
+`docs/engineering/receipts/`（`m09-drill-receipt-v2.json` / `m10-1800s-drill-receipt.json`）。

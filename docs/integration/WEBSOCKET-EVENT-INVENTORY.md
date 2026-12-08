@@ -16,7 +16,7 @@
 |---|---|---|
 | C2C 普通文本 | route/6 → chat_journal_logic → 授权 DS/租约 → Journal 提交并回读 → 实时投递；Projector 异步投影 PG | IMPLEMENTED；真实单节点/三节点 60 秒停库专项通过；30 分钟结果见集成合同 |
 | C2C 不透明加密正文 | 同一提交路径，保留 imboy_policy:validate_message_write/6 策略验证 | IMPLEMENTED；Flutter 端到端停库 BLOCKED |
-| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED |
+| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED →（2026-12-08 回填）已落地：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面（c2g:/c2gctl: 投影、群 90001 590s 真停库 drill PASS、T10 1791s 窗停机中 commit）|
 | C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED |
 | C2C 输入状态 | 尚无独立 ephemeral/coalesced 合同；启用时拒绝 | BLOCKED |
 | C2C 引用、阅后即焚及其他消息类型 | 当前白名单排除 | BLOCKED |
@@ -24,7 +24,7 @@
 | CLIENT_NACK、其他类型的客户端 ACK | 未完成 Journal 迁移 | NOT_INTEGRATED |
 | C2S 请求及离线同步 | msg_c2s_logic；PG 查询/游标仍为原合同 | NOT_INTEGRATED |
 | S2C 客户端操作 | msg_s2c_logic | NOT_INTEGRATED |
-| RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED |
+| RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED →（2026-12-08 回填）journal 层已锚定：webrtc_journal_transition 状态机 + rtc 专用 append 面（rtc: 分区、租据围栏、回收保留面）；停机中 append/readback/守卫实证；ws 双端/媒体面单列待验 |
 | 已有连接心跳/会话有效性 | 使用有界租约；失效后拒绝，不在停库时延长权限 | IMPLEMENTED；真实停库专项覆盖 |
 | 新登录、新连接、冷授权 | 仍需 PG，不能从已有连接试验推导可用性 | BLOCKED |
 | HTTP 发送结果查询 | 仅精确 GET message_result 使用签名验证、设备/会话租约和 Journal 提交证明 | IMPLEMENTED；真实签名请求停库专项覆盖 |
@@ -100,8 +100,7 @@ Every additional action must document handler → logic → DS → Repo, each PG
 > 通道落地之前。回填两件事：
 
 **① 30 分钟演练结果（§2 表中「30 分钟结果见集成合同」的回填）**：
-M10 正式演练达标（2026-12-06，receipt=Backend 仓 `docs/engineering/receipts/` 与
-`reports/reliability/M10-1800s-drill-receipt.json`）：PG 停机 **1815s ≥ 1800s**，
+M10 正式演练达标（2026-12-06，receipt=Backend 仓 `docs/engineering/receipts/m10-1800s-drill-receipt.json`；2026-12-08 路径修正——Backend 仓无 `reports/reliability/`）：PG 停机 **1815s ≥ 1800s**，
 **15123/15123** `C2C_SERVER_ACK`，ack_seq 5→15127 **连续零断档零丢失**；三成员 journal
 集群（leader=fd1）全程受理；projector 恢复后精确收敛 15127；REST 离线补拉排空。
 表中 IMPLEMENTED 各行（C2C 普通文本 / CLIENT_ACK / 心跳租约 / HTTP message_result）
