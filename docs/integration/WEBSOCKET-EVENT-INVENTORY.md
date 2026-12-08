@@ -17,7 +17,7 @@
 | C2C 普通文本 | route/6 → chat_journal_logic → 授权 DS/租约 → Journal 提交并回读 → 实时投递；Projector 异步投影 PG | IMPLEMENTED；真实单节点/三节点 60 秒停库专项通过；30 分钟结果见集成合同 |
 | C2C 不透明加密正文 | 同一提交路径，保留 imboy_policy:validate_message_write/6 策略验证 | IMPLEMENTED；Flutter 端到端停库 BLOCKED |
 | C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED →（2026-12-08 回填）已落地：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面（c2g:/c2gctl: 投影、群 90001 590s 真停库 drill PASS、T10 1811s 全类型窗停机中 commit）|
-| C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED →（2026-12-08 回填，PG30-ACTIONS-24H）已拆分落地：撤回/编辑（受理时点窗口判定+投影权威复核）/已读/操作确认（动作通道经 WAL+投影落读模型）——短停库窗实测受理+投影 ✓；房间密钥转发未含（随 E2EE TODO）；撤回目标缺失时 act: 分区 wedge=已登记设计限制 |
+| C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED →（2026-12-08 终回填，PG30-ACTIONS-24H）已拆分落地：撤回/编辑（受理时点 journal 出生时戳回扫验真 + 融合守卫 commit_action_tx/9 judged_at 锚复核 + 排空判据）/已读/操作确认（动作通道经 WAL+投影落读模型，通知腿所有权拒绝=sanctioned skip、游标为已读权威）——短停库窗实测受理+投影 ✓；撤回目标永久缺失不再楔死 act: 分区（journal-drain 拒绝，活体实证 checkpoint 自愈至 journal 头）；房间密钥转发未含（随 E2EE TODO） |
 | C2C 输入状态 | 尚无独立 ephemeral/coalesced 合同；启用时拒绝 | BLOCKED →（2026-12-08 回填，PG30-ACTIONS-24H）已落地：journal_allowed_action 白名单放行 message_input 经心跳门内存中继（无 WAL/无 PG 依赖，离线静默）——白名单实测 ✓；完整合同（coalesce 参数化）随后续 |
 | C2C 引用、阅后即焚及其他消息类型 | 当前白名单排除 | BLOCKED →（2026-12-08 回填，PG30-ACTIONS-24H）已落地：reply_to/expire_secs 进 C2C+C2G 白名单与 WAL body（additive 旧形态兼容），投影端 expire_at=accepted_at+expire_secs 时点保真、ReplyMeta 三列透传——17 例聚焦 ✓；停库期 realtime 投递面待扩展（恢复后离线拉取可达，已登记） |
 | C2C CLIENT_ACK | websocket_handler → chat_journal_logic:client_ack/4；验证当前身份和原事件后持久化送达事件；Projector 清理离线暂存 | IMPLEMENTED；真实停库及恢复专项覆盖 |
