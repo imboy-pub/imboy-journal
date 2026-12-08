@@ -51,7 +51,7 @@
 
 ### 1. Status and scope
 
-This inventory describes the opt-in MVP 0.3 ordinary-C2C-text pilot on existing connections with valid authorization leases. It does not claim that every WebSocket business action has migrated. Measured evidence is recorded in Backend's `docs/architecture/imboy-journal-integration-contract.md` and the commits pinned by the PRs.
+This inventory describes the opt-in MVP 0.3 ordinary-C2C-text pilot on existing connections with valid authorization leases. It does not claim that every WebSocket business action has migrated. Measured evidence is recorded in Backend's `docs/architecture/imboy-journal-integration-contract.md` and the commits pinned by the PRs. **(2026-12-07 status backfill: the 30-minute drill results and the M08A device-ACK channel are documented in "§5 Status backfill" at the end of this file; table statuses reflect the MVP03 pilot. Acceptance status of the extended scope is described in the closing notes.)**
 
 When enabled, the new `message_router_logic:route/6` sends C2C/C2G to `chat_journal_logic:route/5`. Only C2C `text`/`e2ee` without an action, quote, or burn-after-reading setting is allowed. Other C2C/C2G operations are explicitly rejected. With the feature disabled, the original `route/5` remains active. C2S, S2C, and RTC retain their previous paths.
 
