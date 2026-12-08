@@ -80,6 +80,14 @@ These are repository observations, not proof that the Ra versions are incompatib
 
 ## 7. 后续验证记录 / Follow-up verification
 
+> 以下条目为 2026-12-04 时点的记录。其后 MVP03 车道已运行的验证（Journal CI、三成员
+> quorum/转主/少数派定向测试、PostgreSQL 30 分钟停库演练）以
+> `docs/engineering/RA-VERSION-COMPATIBILITY.md` §7 状态回填为准。
+> The entries below are the 2026-12-04-era record; verifications run since then
+> (Journal CI, three-member quorum/leader-change/minority-partition directed tests,
+> the PostgreSQL 30-minute outage drill) are tracked in the §7 status backfill of
+> `docs/engineering/RA-VERSION-COMPATIBILITY.md`.
+
 - Ra pin alignment: **DONE on feature branches**.
 - Journal CI workflow for OTP 28/29 compile, EUnit, xref: **ADDED; NOT YET RUN**.
 - Backend clean release dependency resolution: **BLOCKED until Journal is added to active DEPS graph**.

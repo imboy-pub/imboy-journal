@@ -16,7 +16,7 @@
 |---|---|---|
 | C2C 普通文本 | route/6 → chat_journal_logic → 授权 DS/租约 → Journal 提交并回读 → 实时投递；Projector 异步投影 PG | IMPLEMENTED；真实单节点/三节点 60 秒停库专项通过；30 分钟结果见集成合同 |
 | C2C 不透明加密正文 | 同一提交路径，保留 imboy_policy:validate_message_write/6 策略验证 | IMPLEMENTED；Flutter 端到端停库 BLOCKED |
-| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED →（2026-12-08 回填）已落地：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面（c2g:/c2gctl: 投影、群 90001 590s 真停库 drill PASS、T10 1791s 窗停机中 commit）|
+| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED →（2026-12-08 回填）已落地：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面（c2g:/c2gctl: 投影、群 90001 590s 真停库 drill PASS、T10 1811s 全类型窗停机中 commit）|
 | C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED |
 | C2C 输入状态 | 尚无独立 ephemeral/coalesced 合同；启用时拒绝 | BLOCKED |
 | C2C 引用、阅后即焚及其他消息类型 | 当前白名单排除 | BLOCKED |
@@ -24,7 +24,7 @@
 | CLIENT_NACK、其他类型的客户端 ACK | 未完成 Journal 迁移 | NOT_INTEGRATED |
 | C2S 请求及离线同步 | msg_c2s_logic；PG 查询/游标仍为原合同 | NOT_INTEGRATED |
 | S2C 客户端操作 | msg_s2c_logic | NOT_INTEGRATED |
-| RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED →（2026-12-08 回填）journal 层已锚定：webrtc_journal_transition 状态机 + rtc 专用 append 面（rtc: 分区、租据围栏、回收保留面）；停机中 append/readback/守卫实证；ws 双端/媒体面单列待验 |
+| RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED →（2026-12-08 回填）已锚定：Backend f6e97c5ad webrtc_journal_transition 状态机 + journal bda68e9 rtc 专用 append 面（rtc: 分区、租据围栏、回收保留面）；停机中 append/readback/守卫实证；ws 双端/媒体面单列待验 |
 | 已有连接心跳/会话有效性 | 使用有界租约；失效后拒绝，不在停库时延长权限 | IMPLEMENTED；真实停库专项覆盖 |
 | 新登录、新连接、冷授权 | 仍需 PG，不能从已有连接试验推导可用性 | BLOCKED |
 | HTTP 发送结果查询 | 仅精确 GET message_result 使用签名验证、设备/会话租约和 Journal 提交证明 | IMPLEMENTED；真实签名请求停库专项覆盖 |
@@ -63,7 +63,7 @@ Server-side opaque encrypted-payload support does not establish Flutter encrypte
 |---|---|---|
 | Ordinary C2C text | route/6 → chat_journal_logic → authorization DS/lease → Journal commit/readback → realtime delivery; asynchronous PG projection | IMPLEMENTED; real single-node/three-node 60-second outage checks passed; see integration contract for 30-minute result |
 | Opaque C2C encrypted body | Same commit path, retaining imboy_policy:validate_message_write/6 policy validation | IMPLEMENTED; Flutter end-to-end outage BLOCKED |
-| Ordinary C2G messages | Membership generations, history visibility, and group delivery contracts are absent; rejected when enabled | BLOCKED |
+| Ordinary C2G messages | Membership generations, history visibility, and group delivery contracts are absent; rejected when enabled | BLOCKED → (backfilled 2026-12-08) landed: Journal bda68e9 group authorization + Backend f6e97c5ad C2G surfaces (c2g:/c2gctl: projection, group 90001 590s real-outage drill PASS, T10 1811s all-type window mid-outage commits) |
 | C2C/C2G edits, recalls, read receipts, action acknowledgements, room-key relay | Nonempty actions are not integrated and are rejected when enabled | BLOCKED |
 | C2C typing | No separate ephemeral/coalesced contract; rejected when enabled | BLOCKED |
 | C2C quotes, burn-after-reading, other message types | Excluded by current allowlist | BLOCKED |
@@ -71,7 +71,7 @@ Server-side opaque encrypted-payload support does not establish Flutter encrypte
 | CLIENT_NACK, other client ACK types | Journal migration incomplete | NOT_INTEGRATED |
 | C2S requests and offline sync | msg_c2s_logic; PG queries/cursors retain original contract | NOT_INTEGRATED |
 | Client-triggered S2C operations | msg_s2c_logic | NOT_INTEGRATED |
-| RTC signaling | webrtc_ws_logic; durability requires per-action review | AUDIT_REQUIRED |
+| RTC signaling | webrtc_ws_logic; durability requires per-action review | AUDIT_REQUIRED → (backfilled 2026-12-08) anchored: Backend f6e97c5ad webrtc_journal_transition state machine + Journal bda68e9 rtc-specific append surface (rtc: partition, lease fence, reclaim retention); mid-outage append/readback/guard proven; WS dual-device/media faces listed separately pending verification |
 | Existing-connection heartbeat/session validity | Bounded leases; expiration denies access, outages do not extend authority | IMPLEMENTED; real outage checks cover this path |
 | New login, new connections, cold authorization | Still needs PG; existing-connection tests do not establish availability | BLOCKED |
 | HTTP send-result lookup | Only exact GET message_result uses signature checks, device/session leases, and Journal commit proof | IMPLEMENTED; real signed requests tested during outage |
