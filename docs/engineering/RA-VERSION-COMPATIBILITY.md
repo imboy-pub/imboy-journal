@@ -35,10 +35,10 @@
 | V-03 | Journal xref on OTP 28 | PASS — CI run 47260397406 |
 | V-04 | Journal compile/EUnit on OTP 29 | PASS — 3 tests, 0 failures; xref pass; CI run 47260397406 |
 | V-05 | Backend clean dependency resolution includes exactly Ra 3.3.0 | BLOCKED: Journal not yet in active Backend DEPS graph |
-| V-06 | Backend full compile and relevant tests after Journal integration | NOT_RUN |
-| V-07 | Single-node Journal real disk restart/recovery | NOT_RUN |
-| V-08 | Three-node quorum, leader failure, minority partition | NOT_RUN |
-| V-09 | Backend + Journal co-start in one clean release | NOT_RUN |
+| V-06 | Backend full compile and relevant tests after Journal integration | **CLOSED**（见 §7） |
+| V-07 | Single-node Journal real disk restart/recovery | **CLOSED**（见 §7） |
+| V-08 | Three-node quorum, leader failure, minority partition | **PARTIAL**（quorum 保活已真实验证；成员故障注入未做真实演练——见 §7） |
+| V-09 | Backend + Journal co-start in one clean release | **CLOSED**（见 §7） |
 
 ## 4. Decision / 决策
 
@@ -48,9 +48,9 @@
 
 ## 5. CI interpretation / CI 结果解释
 
-**中文：** 新增 Journal CI 将在 OTP 28 和 29 上执行 compile、EUnit 和 xref。CI 未运行前所有状态保持 NOT_RUN。通过这些门禁也不能代替三节点真实故障测试或 PostgreSQL 30 分钟端到端演练。
+**中文：** 新增 Journal CI 在 OTP 28 和 29 上执行 compile、EUnit 和 xref（已运行，各行裁决见 §7）。通过这些门禁也不能代替三节点真实故障测试或 PostgreSQL 30 分钟端到端演练。
 
-**English:** The new Journal CI runs compile, EUnit, and xref on OTP 28 and 29. All statuses remain NOT_RUN until CI actually runs. Passing these checks does not replace real three-node fault tests or the end-to-end 30-minute PostgreSQL outage drill.
+**English:** The new Journal CI runs compile, EUnit, and xref on OTP 28 and 29 (now run; per-gate verdicts in §7). Passing these checks does not replace real three-node fault tests or the end-to-end 30-minute PostgreSQL outage drill.
 ## 6. 已执行的 CI 证据 / Executed CI evidence
 
 - Workflow: [Journal CI run 47260397406](https://github.com/imboy-pub/imboy-journal/actions/runs/47260397406)

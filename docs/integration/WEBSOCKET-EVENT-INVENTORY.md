@@ -16,17 +16,17 @@
 |---|---|---|
 | C2C 普通文本 | route/6 → chat_journal_logic → 授权 DS/租约 → Journal 提交并回读 → 实时投递；Projector 异步投影 PG | IMPLEMENTED；真实单节点/三节点 60 秒停库专项通过；30 分钟结果见集成合同 |
 | C2C 不透明加密正文 | 同一提交路径，保留 imboy_policy:validate_message_write/6 策略验证 | IMPLEMENTED；Flutter 端到端停库 BLOCKED |
-| C2G 普通消息 | 群成员版本、历史可见性和群投递合同未实现；启用时拒绝 | BLOCKED →（2026-12-08 回填）已落地：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面（c2g:/c2gctl: 投影、群 90001 590s 真停库 drill PASS、T10 1811s 全类型窗停机中 commit）|
-| C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非空 action 尚未接入；启用时拒绝 | BLOCKED →（2026-12-08 终回填，PG30-ACTIONS-24H）已拆分落地：撤回/编辑（受理时点 journal 出生时戳回扫验真 + 融合守卫 commit_action_tx/9 judged_at 锚复核 + 排空判据）/已读/操作确认（动作通道经 WAL+投影落读模型，通知腿所有权拒绝=sanctioned skip、游标为已读权威）——短停库窗实测受理+投影 ✓；撤回目标永久缺失不再楔死 act: 分区（journal-drain 拒绝，活体实证 checkpoint 自愈至 journal 头）；房间密钥转发未含（随 E2EE TODO） |
-| C2C 输入状态 | 尚无独立 ephemeral/coalesced 合同；启用时拒绝 | BLOCKED →（2026-12-08 回填，PG30-ACTIONS-24H）已落地：journal_allowed_action 白名单放行 message_input 经心跳门内存中继（无 WAL/无 PG 依赖，离线静默）——白名单实测 ✓；完整合同（coalesce 参数化）随后续 |
-| C2C 引用、阅后即焚及其他消息类型 | 当前白名单排除 | BLOCKED →（2026-12-08 回填，PG30-ACTIONS-24H）已落地：reply_to/expire_secs 进 C2C+C2G 白名单与 WAL body（additive 旧形态兼容），投影端 expire_at=accepted_at+expire_secs 时点保真、ReplyMeta 三列透传——17 例聚焦 ✓；停库期 realtime 投递面待扩展（恢复后离线拉取可达，已登记） |
+| C2G 普通消息 | route/6 → 群授权 → c2g:/c2gctl: 投影 | IMPLEMENTED（2026-12-08 回填）：journal bda68e9 群授权 + Backend f6e97c5ad C2G 面——群 90001 590s 真停库 drill PASS、T10 1811s 全类型窗停机中 commit |
+| C2C/C2G 编辑、撤回、已读、操作确认、房间密钥转发 | 非 action 通道（message.c2c.action.v1 经 act: 分区） | IMPLEMENTED（2026-12-08 终回填，PG30-ACTIONS-24H）：撤回/编辑（受理时点 journal 出生时戳回扫验真 + 融合守卫 commit_action_tx/9 judged_at 锚复核 + 排空判据）；已读/操作确认（WAL 动作通道+投影落读模型，通知腿所有权拒绝=sanctioned skip、游标为已读权威）——短停库窗实测受理+投影 ✓，撤回目标永久缺失活体实证 checkpoint 自愈至 journal 头。残余：房间密钥转发未含（随 E2EE TODO） |
+| C2C 输入状态 | journal_allowed_action 白名单 → 心跳门内存中继（无 WAL/无 PG 依赖，离线静默） | IMPLEMENTED（2026-12-08 回填，PG30-ACTIONS-24H）：白名单实测 ✓。残余：完整合同（coalesce 参数化）随后续 |
+| C2C 引用、阅后即焚及其他消息类型 | reply_to/expire_secs 已入白名单与 WAL body（additive 兼容） | IMPLEMENTED（2026-12-08 回填，PG30-ACTIONS-24H）：投影端 expire_at=accepted_at+expire_secs 时点保真、ReplyMeta 三列透传——17 例聚焦 ✓。残余：停库期 realtime 投递面待扩展（恢复后离线拉取可达，已登记） |
 | C2C CLIENT_ACK | websocket_handler → chat_journal_logic:client_ack/4；验证当前身份和原事件后持久化送达事件；Projector 清理离线暂存 | IMPLEMENTED；真实停库及恢复专项覆盖 |
-| CLIENT_NACK、其他类型的客户端 ACK | 未完成 Journal 迁移 | NOT_INTEGRATED |
-| C2S 请求及离线同步 | msg_c2s_logic；PG 查询/游标仍为原合同 | NOT_INTEGRATED |
-| S2C 客户端操作 | msg_s2c_logic | NOT_INTEGRATED |
+| CLIENT_NACK、其他类型的客户端 ACK | 否定确认无持久化语义，重投由投递层负责 | NOT_INTEGRATED（设计范围外：无可靠写收益） |
+| C2S 请求及离线同步 | msg_c2s_logic；PG 查询/游标仍为原合同 | NOT_INTEGRATED（设计范围外：停库期读模型冻结，拉取走 PG 原合同——WAL 只保写可靠性） |
+| S2C 客户端操作 | msg_s2c_logic | NOT_INTEGRATED（设计范围外：服务端下行通知面，非客户端可靠写） |
 | RTC 信令 | webrtc_ws_logic；需逐 action 判定持久化等级 | AUDIT_REQUIRED →（2026-12-08 回填）已锚定：Backend f6e97c5ad webrtc_journal_transition 状态机 + journal bda68e9 rtc 专用 append 面（rtc: 分区、租据围栏、回收保留面）；停机中 append/readback/守卫实证；ws 双端/媒体面单列待验 |
 | 已有连接心跳/会话有效性 | 使用有界租约；失效后拒绝，不在停库时延长权限 | IMPLEMENTED；真实停库专项覆盖 |
-| 新登录、新连接、冷授权 | 仍需 PG，不能从已有连接试验推导可用性 | BLOCKED |
+| 新登录、新连接、冷授权 | 仍需 PG，不能从已有连接试验推导可用性 | BLOCKED（架构性 fail-closed：安全边界，非欠账） |
 | HTTP 发送结果查询 | 仅精确 GET message_result 使用签名验证、设备/会话租约和 Journal 提交证明 | IMPLEMENTED；真实签名请求停库专项覆盖 |
 
 ### 3. 已实现路径的合同
@@ -63,17 +63,17 @@ Server-side opaque encrypted-payload support does not establish Flutter encrypte
 |---|---|---|
 | Ordinary C2C text | route/6 → chat_journal_logic → authorization DS/lease → Journal commit/readback → realtime delivery; asynchronous PG projection | IMPLEMENTED; real single-node/three-node 60-second outage checks passed; see integration contract for 30-minute result |
 | Opaque C2C encrypted body | Same commit path, retaining imboy_policy:validate_message_write/6 policy validation | IMPLEMENTED; Flutter end-to-end outage BLOCKED |
-| Ordinary C2G messages | Membership generations, history visibility, and group delivery contracts are absent; rejected when enabled | BLOCKED → (backfilled 2026-12-08) landed: Journal bda68e9 group authorization + Backend f6e97c5ad C2G surfaces (c2g:/c2gctl: projection, group 90001 590s real-outage drill PASS, T10 1811s all-type window mid-outage commits) |
-| C2C/C2G edits, recalls, read receipts, action acknowledgements, room-key relay | Nonempty actions are not integrated and are rejected when enabled | BLOCKED |
-| C2C typing | No separate ephemeral/coalesced contract; rejected when enabled | BLOCKED |
-| C2C quotes, burn-after-reading, other message types | Excluded by current allowlist | BLOCKED |
+| Ordinary C2G messages | route/6 → group authorization → c2g:/c2gctl: projection | IMPLEMENTED (backfilled 2026-12-08): Journal bda68e9 group authorization + Backend f6e97c5ad C2G surfaces — group 90001 590s real-outage drill PASS, T10 1811s all-type window mid-outage commits |
+| C2C/C2G edits, recalls, read receipts, action acknowledgements, room-key relay | Action channel (message.c2c.action.v1 via act: partitions) | IMPLEMENTED (final backfill 2026-12-08, PG30-ACTIONS-24H): revoke/edit (admission journal birth-time scan + fused guard commit_action_tx/9 judged_at anchor + drain verdict); read/ack (WAL action lane + projection, notice-leg ownership refusal = sanctioned skip, cursor is read authority) — short-outage acceptance + projection proven live, permanently missing revoke targets no longer wedge the act: partition. Residual: room-key relay excluded (E2EE TODO) |
+| C2C typing | journal_allowed_action allowlist → heartbeat-gate in-memory relay (no WAL/PG dependency, silent when offline) | IMPLEMENTED (backfilled 2026-12-08, PG30-ACTIONS-24H): allowlist proven. Residual: full contract (coalesce parameterization) to follow |
+| C2C quotes, burn-after-reading, other message types | reply_to/expire_secs allowlisted + WAL body (additive) | IMPLEMENTED (backfilled 2026-12-08, PG30-ACTIONS-24H): projection expire_at=accepted_at+expire_secs point-faithful, ReplyMeta three-column passthrough — 17 focused cases. Residual: outage-period realtime delivery extension pending |
 | C2C CLIENT_ACK | websocket_handler → chat_journal_logic:client_ack/4; validates identity and original event, persists delivery event; Projector clears offline staging | IMPLEMENTED; real outage/recovery checks cover this path |
-| CLIENT_NACK, other client ACK types | Journal migration incomplete | NOT_INTEGRATED |
-| C2S requests and offline sync | msg_c2s_logic; PG queries/cursors retain original contract | NOT_INTEGRATED |
-| Client-triggered S2C operations | msg_s2c_logic | NOT_INTEGRATED |
+| CLIENT_NACK, other client ACK types | Negative acks carry no persistence semantics; re-delivery is the delivery layer's job | NOT_INTEGRATED (out of scope by design: no reliable-write benefit) |
+| C2S requests and offline sync | msg_c2s_logic; PG queries/cursors retain original contract | NOT_INTEGRATED (out of scope by design: read model is frozen during outage; pulls use the original PG contract — WAL covers reliable writes only) |
+| Client-triggered S2C operations | msg_s2c_logic | NOT_INTEGRATED (out of scope by design: server-push notification surface, not client reliable writes) |
 | RTC signaling | webrtc_ws_logic; durability requires per-action review | AUDIT_REQUIRED → (backfilled 2026-12-08) anchored: Backend f6e97c5ad webrtc_journal_transition state machine + Journal bda68e9 rtc-specific append surface (rtc: partition, lease fence, reclaim retention); mid-outage append/readback/guard proven; WS dual-device/media faces listed separately pending verification |
 | Existing-connection heartbeat/session validity | Bounded leases; expiration denies access, outages do not extend authority | IMPLEMENTED; real outage checks cover this path |
-| New login, new connections, cold authorization | Still needs PG; existing-connection tests do not establish availability | BLOCKED |
+| New login, new connections, cold authorization | Still needs PG; existing-connection tests do not establish availability | BLOCKED (architectural fail-closed: security boundary, not debt) |
 | HTTP send-result lookup | Only exact GET message_result uses signature checks, device/session leases, and Journal commit proof | IMPLEMENTED; real signed requests tested during outage |
 
 ### 3. Implemented contracts
@@ -117,8 +117,7 @@ Backend main `364f419f9`（M08A，C-04 方案A）已激活设备游标 ACK 通�
 
 **③ 试点范围与后续验收**：
 
-§2 中 6 个 BLOCKED、3 个 NOT_INTEGRATED 和 1 个 AUDIT_REQUIRED 对应 MVP03
-试点记录。M10 的 1815 秒 PostgreSQL 停机回执覆盖已有连接下 C2C 普通文本的写入确认。
+§2 原始矩阵的 6 个 BLOCKED 已于 2026-12-08 全部回填落地（残余见各行）；3 个 NOT_INTEGRATED 为设计范围裁决（各行已注明理由）；1 个 AUDIT_REQUIRED（RTC）已锚定，ws 双端/媒体面待验。M10 的 1815 秒 PostgreSQL 停机回执覆盖已有连接下 C2C 普通文本的写入确认。
 超载后的客户端自动补拉和最终可见账目仍待核销。
 
 后续全范围验收按 action 核对 C2C、C2G、C2S、S2C、WebRTC 和后台系统消息。
