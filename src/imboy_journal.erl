@@ -480,10 +480,14 @@ current_lease_versions(Audience, Identity, Timeout) ->
 ensure_lease_versions(Audience, Identity, Timeout) ->
     wal_owner_command({ensure_lease_versions, Audience, Identity}, Timeout).
 
--spec check_session_lease(map(), timeout_ms()) -> term().
+%% The machine answers {check_lease, ...} with `ok | {error, atom()}` and ra
+%% wraps it as {ok, Reply, Meta}; transport failures surface as {error, _}.
+-spec check_session_lease(map(), timeout_ms()) ->
+    {ok, ok | {error, atom()}, map()} | {error, term()}.
 check_session_lease(Proof, Timeout) -> check_lease(session, Proof, Timeout).
 
--spec check_c2c_lease(map(), timeout_ms()) -> term().
+-spec check_c2c_lease(map(), timeout_ms()) ->
+    {ok, ok | {error, atom()}, map()} | {error, term()}.
 check_c2c_lease(Proof, Timeout) -> check_lease(c2c_send, Proof, Timeout).
 
 %% A purpose-specific correlation key for a verified Native connection.
