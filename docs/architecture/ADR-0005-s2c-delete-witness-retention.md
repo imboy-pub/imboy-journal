@@ -20,6 +20,11 @@ v18 在既有 C2C/C2G 受保护消息提交中保留最小见证
 群投递通过 `s2c_group_recipient_status/6` 或带会话租约的
 `check_s2c_group_recipient/5` 再核对连续成员资格。
 
+`C2C_DEL_EVERYONE` 的收件集合包含操作者与对端；`C2G_DEL_EVERYONE`
+包含仍符合原件资格的操作者与群成员。操作者的即时回复不能替代其其他设备的持久通知。
+`C2G_DEL_FOR_ME` 仍只包含操作者。消费端按接收 UID 派生稳定通知，沿用逐设备 ACK；
+API、业务身份、租约和容量规则不变。已受理事件保留原冻结集合，重复调用不改写旧事件。
+
 ### 容量与恢复不变量
 
 * `remember/5` 只在 `append_within_global_capacity/4` 通过全部容量检查后调用。
@@ -70,6 +75,14 @@ notification obligations and its checkpoint atomically.
 admission. Group replay rechecks continuous membership through
 `s2c_group_recipient_status/6` or the session-lease-bearing
 `check_s2c_group_recipient/5`.
+
+`C2C_DEL_EVERYONE` includes both the actor and peer. `C2G_DEL_EVERYONE`
+includes the actor and group members who retain eligibility for the original.
+The immediate operator reply does not replace durable delivery to the actor's
+other devices. `C2G_DEL_FOR_ME` still includes only the actor. Consumers derive
+stable notices by recipient UID and use the existing per-device ACK contract;
+the API, business identity, lease and capacity rules remain unchanged. Accepted
+events keep their original frozen audience; retries do not rewrite old events.
 
 ### Capacity and recovery invariants
 
