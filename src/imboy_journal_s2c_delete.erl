@@ -18,7 +18,7 @@ encode(Term) -> term_to_binary(Term, [deterministic, {minor_version,2}]).
 %% same max_dedup_entries limit throughout snapshot recovery.
 -spec remember(map(), pos_integer(), map(), pos_integer(), map()) -> map().
 remember(#{index := Index, machine_version := V, delete_source := {Tenant,Epoch,Actor,Scope,Kind}},
-         Seq, #{event_id := EId, partition_key := P, payload := Payload}, _Version, State) when V >= 18 ->
+         Seq, #{event_id := EId, partition_key := P, payload := Payload}, _Version, State) when V >= 27 ->
     try json:decode(Payload) of
         #{<<"msg_id">> := T, <<"from_id">> := Actor} = Body
           when is_binary(T), byte_size(T) > 0, byte_size(T) =< 40 ->
@@ -42,11 +42,11 @@ canonical(c2g, EId, _, Scope, T, #{<<"group_id">> := Scope}) ->
     EId =:= <<"c2g:", (binary:encode_hex(crypto:hash(sha256,T)))/binary>>;
 canonical(_, _, _, _, _, _) -> false.
 
-%% An active member in a pre-v18 baseline predates every witnessed source.
+%% An active member in a pre-v27 baseline predates every witnessed source.
 %% After an inactive->active transition only sources from the new tenure qualify.
 -spec member_transition(map(), integer(), binary(), integer(), integer(), map(), map(), tuple()) -> tuple().
 member_transition(#{index := Index, machine_version := V}, G, _Tenant, Epoch, Uid,
-                  #{status := active}, Before, {After,ok}) when V >= 18 ->
+                  #{status := active}, Before, {After,ok}) when V >= 27 ->
     Prev = maps:get(Uid, maps:get({G,Epoch}, maps:get(group_members,Before,#{}), #{}), #{}),
     case maps:get(status,Prev,absent) of
         active -> {After,ok};
@@ -81,7 +81,7 @@ prepare(Action, Scope, Target, Epoch, #{actor := Actor, tenant := Tenant} = Proo
             Id = event_id(Tenant,Epoch,Action,Actor,Scope,Target),
             P = <<"s2cdel:",Source/binary>>,
             case maps:find(Id,maps:get(idempotency,State)) of
-                {ok,{Id,{guarded_delete_v18,_},P,Seq}} -> {ok,duplicate,Id,P,Seq};
+                {ok,{Id,{guarded_delete_v27,_},P,Seq}} -> {ok,duplicate,Id,P,Seq};
                 {ok,_} -> {error,delete_identity_conflict};
                 error ->
                     case clean_partition(P,State) of
@@ -93,9 +93,9 @@ prepare(Action, Scope, Target, Epoch, #{actor := Actor, tenant := Tenant} = Proo
     end;
 prepare(_,_,_,_,_,_,_) -> {error,invalid_s2c_delete}.
 
-%% Before v18 generic append could use this future partition name. The
+%% Before v27 generic append could use this future partition name. The
 %% projector correctly refuses to execute that data. Never acknowledge a new
-%% intent behind such a pending head. Once v18 starts, only this guarded
+%% intent behind such a pending head. Once v27 starts, only this guarded
 %% command can extend a clean partition, so checking its live tail is enough.
 clean_partition(P,State) ->
     Entries = maps:get(P,maps:get(partition_index,State),gb_trees:empty()),
@@ -104,7 +104,7 @@ clean_partition(P,State) ->
         false ->
             {Seq,{Id,_Index}} = gb_trees:largest(Entries),
             case maps:find(Id,maps:get(idempotency,State)) of
-                {ok,{Id,{guarded_delete_v18,_},P,Seq}} -> true;
+                {ok,{Id,{guarded_delete_v27,_},P,Seq}} -> true;
                 _ -> false
             end
     end.
@@ -124,7 +124,7 @@ context(<<"C2C_DEL_EVERYONE">>, Actor, Peer, Epoch, T, #{subject := Peer} = Proo
           maps:get(P,maps:get(lease_partitions,State,#{}),undefined)} of
         {{_,{active,Epoch}},T} ->
             case imboy_journal_lease:check(c2c_send,Proof,Meta,State) of
-                ok -> {ok,P,lists:sort([Actor,Peer])};
+                ok -> {ok,P,[Peer]};
                 Error -> Error
             end;
         _ -> {error,partition_owner_mismatch}
@@ -137,7 +137,7 @@ context(A, _, G, Epoch, T, #{actor := Actor} = Proof, Meta, State)
         {ok,{ok,active,_}} when A =:= <<"C2G_DEL_FOR_ME">> -> {ok,P,[Actor]};
         {ok,{ok,active,_}} ->
             Members = maps:get({G,Epoch}, maps:get(group_members,State)),
-            Current = lists:sort([U || {U,#{status := active}} <- maps:to_list(Members)]),
+            Current = lists:sort([U || {U,#{status := active}} <- maps:to_list(Members), U =/= Actor]),
             {ok,P,Current};
         {{error,_} = Error,_} -> Error;
         _ -> {error,group_delivery_denied}
@@ -170,6 +170,6 @@ build(Action,Scope,Target,Epoch,T,Actor,Source,Current,Owner,Seq,I,Id,P,State) -
 -spec verify_digest(binary(),binary(),pos_integer(),binary(),map()) -> ok | {error,atom()}.
 verify_digest(Id,Partition,Seq,Digest,State) ->
     case maps:find(Id,maps:get(idempotency,State)) of
-        {ok,{Id,{guarded_delete_v18,Digest},Partition,Seq}} -> ok;
+        {ok,{Id,{guarded_delete_v27,Digest},Partition,Seq}} -> ok;
         _ -> {error,untrusted_delete_event}
     end.

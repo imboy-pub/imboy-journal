@@ -24,7 +24,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 26).
+-define(MACHINE_VERSION, 27).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
@@ -268,9 +268,9 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V} = Meta,
       {append_group, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 8 ->
     append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State);
-apply(#{machine_version := V} = Meta, {prepare_s2c_delete,A,S,T,E,Proof}, State) when V >= 18 ->
+apply(#{machine_version := V} = Meta, {prepare_s2c_delete,A,S,T,E,Proof}, State) when V >= 27 ->
     control_result(Meta,{State,imboy_journal_s2c_delete:prepare(A,S,T,E,Proof,Meta,State)});
-apply(#{machine_version := V} = Meta, {append_s2c_delete,A,S,T,E,Proof,Event}, State) when V >= 18 ->
+apply(#{machine_version := V} = Meta, {append_s2c_delete,A,S,T,E,Proof,Event}, State) when V >= 27 ->
     case imboy_journal_s2c_delete:prepare(A,S,T,E,Proof,Meta,State) of
         {ok,Event} ->
             case validate_event(Event,State) of
@@ -287,7 +287,7 @@ apply(#{machine_version := V} = Meta, {append_s2c_delete,A,S,T,E,Proof,Event}, S
         Other -> {State,Other}
     end;
 apply(#{machine_version := V} = Meta, {check_s2c_group_recipient,G,E,I,#{actor := U,tenant := T}=Proof}, State)
-  when V >= 18 ->
+  when V >= 27 ->
     Result = case imboy_journal_s2c_delete:recipient_status(G,T,E,I,U,State) of
         {ok,true} -> imboy_journal_lease:check(session,Proof,Meta,State);
         _ -> {error,group_delivery_denied}
@@ -947,9 +947,9 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
-    case (reserved_leave_event(Event) orelse (V >= 18 andalso reserved_s2c_event(Event)) orelse
-          (V >= 18 andalso reserved_group_receipt(Event)) orelse
-          (V >= 24 andalso reserved_group_action(Event))) of
+    case (reserved_leave_event(Event) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
+          (V >= 24 andalso reserved_group_action(Event)) orelse
+          (V >= 27 andalso reserved_s2c_event(Event))) of
         true -> {State, {error, authorization_required}};
         false -> append_valid_event(Meta, Event, State)
     end;
@@ -1308,7 +1308,7 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             Events = maps:put(EventId, Stored, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
             StoredFingerprint = case maps:get(s2c_action,Meta,false) of
-                true -> {guarded_delete_v18,EventHash};
+                true -> {guarded_delete_v27,EventHash};
                 false -> Fingerprint
             end,
             UpdatedIdempotency = maps:put(

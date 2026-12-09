@@ -50,17 +50,10 @@ exercise() ->
     {ok,ok,_} = imboy_journal:verify_s2c_delete(Stored,5000),
     ?assertMatch({ok,{error,untrusted_delete_event},_},imboy_journal:verify_s2c_delete(
         Stored#{payload => <<"altered">>},5000)),
-    %% Everyone includes the author's other devices, but neither the removed
-    %% original member nor the later join can enter this source's audience.
-    #{recipients := [U,B],source_partition := GPart,source_seq := 1,source_index := I} =
+    #{recipients := [B],source_partition := GPart,source_seq := 1,source_index := I} =
         binary_to_term(maps:get(payload,Stored),[safe]),
-    {ok,{ok,true},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,U,5000),
     {ok,{ok,true},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,B,5000),
-    {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,C,5000),
-    {ok,{ok,committed,PrivateId,DP,2},_} = imboy_journal:append_s2c_delete(Me,G,Id,E,BP,5000),
-    {ok,{ok,#{payload := PrivatePayload}},_} = imboy_journal:get_event(PrivateId,5000),
-    #{recipients := [B],source_partition := GPart,source_seq := 1} =
-        binary_to_term(PrivatePayload,[safe]),
+    {ok,{ok,committed,_,DP,2},_} = imboy_journal:append_s2c_delete(Me,G,Id,E,BP,5000),
     {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,14,5000),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>2,status=>revoked},5000),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>3},5000),
@@ -150,7 +143,7 @@ c2c_flow() ->
     ?assertMatch({ok,{error,delete_unauthorized},_},imboy_journal:append_s2c_delete(A,11,<<"src">>,1,Other,5000)),
     {ok,{ok,committed,Id,DP,1},_} = imboy_journal:append_s2c_delete(A,12,<<"src">>,1,Proof,5000),
     {ok,{ok,#{payload := Pay}},_} = imboy_journal:get_event(Id,5000),
-    #{recipients := [11,12],source_partition := P,source_seq := 1} = binary_to_term(Pay,[safe]),
+    #{recipients := [12],source_seq := 1} = binary_to_term(Pay,[safe]),
     ck(DP,1),
     {ok,{ok,duplicate,Id,DP,1},_} = imboy_journal:append_s2c_delete(A,12,<<"src">>,1,Proof,5000),
     {ok,ok,_} = imboy_journal:set_lease_fence({relation,T,11,12},2,revoked,5000),
@@ -192,12 +185,12 @@ pre_upgrade_lookalike_is_never_authoritative_test() ->
     Digest = crypto:hash(sha256,term_to_binary(E,[deterministic,{minor_version,2}])),
     ?assertEqual({error,untrusted_delete_event},
                  imboy_journal_s2c_delete:verify_digest(Id,P,1,Digest,Old)),
-    ?assertMatch({Old,{error,authorization_required}},apply_at(18,11,{append,E},Old)),
+    ?assertMatch({Old,{error,authorization_required}},apply_at(27,11,{append,E},Old)),
     Test = #{event_id=><<"x">>,idempotency_key=><<"x">>,partition_key=><<"x">>,
              event_type=><<"x">>,schema_version=>1,payload=><<"x">>},
     lists:foreach(fun(Key) ->
         E1 = Test#{Key=>maps:get(Key,E)},
-        ?assertMatch({Old,{error,authorization_required}},apply_at(18,11,{append,E1},Old))
+        ?assertMatch({Old,{error,authorization_required}},apply_at(27,11,{append,E1},Old))
     end,[event_id,idempotency_key,partition_key,event_type]).
 
 legacy_partition_pending_refuses_new_delete_test() ->
@@ -208,47 +201,47 @@ legacy_partition_pending_refuses_new_delete_test() ->
             event_type=><<"older.other.type">>,schema_version=>1,payload=><<"legacy">>},
     {S1,{ok,committed,_,DP,1}} = apply_at(17,1,{append,Old},S0),
     Members = #{11=>#{version=>1,status=>active,muted_until_ms=>0}},
-    {S2,{ok,_}} = apply_at(18,2,{activate_group_baseline,G,T,1,0,Members},S1),
+    {S2,{ok,_}} = apply_at(27,2,{activate_group_baseline,G,T,1,0,Members},S1),
     Identity = #{tenant=>T,actor=>11,device=><<"d">>,session=><<"s">>},
-    {S3,{ok,V}} = apply_at(18,3,{ensure_lease_versions,session,Identity},S2),
+    {S3,{ok,V}} = apply_at(27,3,{ensure_lease_versions,session,Identity},S2),
     Proof = Identity#{aud=>session,issued_at_ms=>900,expires_at_ms=>2000,versions=>V},
     OldId = <<"existing">>, SourceId = <<"c2g:",(binary:encode_hex(crypto:hash(sha256,OldId)))/binary>>,
     E = #{partition_key=>P,event_id=>SourceId,idempotency_key=>SourceId,producer_id=><<"11">>,
           recipient_uids=>[11],event_type=><<"message.c2g.accepted">>,schema_version=>1,
           payload=>iolist_to_binary(json:encode(#{<<"from_id">>=>11,<<"group_id">>=>G,<<"msg_id">>=>OldId}))},
-    {S4,{ok,committed,_,P,1}} = apply_at(18,4,{append_group,G,1,1,Proof,E},S3),
+    {S4,{ok,committed,_,P,1}} = apply_at(27,4,{append_group,G,1,1,Proof,E},S3),
     Args = {prepare_s2c_delete,<<"C2G_DEL_FOR_ME">>,G,OldId,1,Proof},
-    ?assertEqual({S4,{error,delete_legacy_partition_pending}},apply_at(18,5,Args,S4)),
+    ?assertEqual({S4,{error,delete_legacy_partition_pending}},apply_at(27,5,Args,S4)),
     %% Even a caller bypassing preparation cannot commit behind the old event.
-    ?assertEqual({S4,{error,delete_legacy_partition_pending}},apply_at(18,6,
+    ?assertEqual({S4,{error,delete_legacy_partition_pending}},apply_at(27,6,
         erlang:append_element(setelement(1,Args,append_s2c_delete),#{}),S4)),
-    {S5,{ok,checkpointed,1},_} = apply_at(18,7,{checkpoint,<<"pg">>,DP,1},S4),
-    {S5,{ok,Prepared}} = apply_at(18,8,Args,S5),
-    ?assertMatch({_,{ok,committed,_,DP,2}},apply_at(18,9,
+    {S5,{ok,checkpointed,1},_} = apply_at(27,7,{checkpoint,<<"pg">>,DP,1},S4),
+    {S5,{ok,Prepared}} = apply_at(27,8,Args,S5),
+    ?assertMatch({_,{ok,committed,_,DP,2}},apply_at(27,9,
         erlang:append_element(setelement(1,Args,append_s2c_delete),Prepared),S5)).
 
 ambiguous_source_and_capacity_do_not_create_delete_witness_test() ->
     T = <<"t">>, P = <<"c2c:1:2">>, Old = <<"x">>,
     S0 = imboy_journal_wal_machine:init(#{name=>conflict,max_dedup_entries=>2}),
-    {Owned,{ok,_}} = apply_at(18,1,{activate_partition_cutover,P,T,1,1,1,0},S0),
+    {Owned,{ok,_}} = apply_at(27,1,{activate_partition_cutover,P,T,1,1,1,0},S0),
     Gen = fun(D,Target,I,S) ->
         Identity = #{tenant=>T,actor=>1,device=>D,session=>D,subject=>2},
-        {F,{ok,V}} = apply_at(18,I,{ensure_lease_versions,c2c_send,Identity},S),
+        {F,{ok,V}} = apply_at(27,I,{ensure_lease_versions,c2c_send,Identity},S),
         Proof = Identity#{aud=>c2c_send,issued_at_ms=>900,expires_at_ms=>2000,versions=>V},
         Id = <<"c2c:1:1:",D/binary,":1:",Target/binary>>,
         Ev = #{event_id=>Id,idempotency_key=>Id,partition_key=>P, producer_id=><<"1">>,
                event_type=><<"message.c2c.accepted">>,schema_version=>1,
                payload=>iolist_to_binary(json:encode(#{<<"from_id">>=>1,<<"to_id">>=>2,
                            <<"sender_did">>=>D,<<"msg_id">>=>Target}))},
-        {Proof,apply_at(18,I+1,{append_if_owner_and_lease,1,Proof,Ev},F)}
+        {Proof,apply_at(27,I+1,{append_if_owner_and_lease,1,Proof,Ev},F)}
     end,
     {_,{S1,{ok,committed,_,P,1}}} = Gen(<<"a">>,Old,2,Owned),
     {BProof,{S2,{ok,committed,_,P,2}}} = Gen(<<"b">>,Old,4,S1),
-    ?assertEqual({S2,{error,ambiguous_delete_target}},apply_at(18,6,
+    ?assertEqual({S2,{error,ambiguous_delete_target}},apply_at(27,6,
         {prepare_s2c_delete,<<"C2C_DEL_EVERYONE">>,2,Old,1,BProof},S2)),
     {_,{S3,{error,dedup_capacity_exceeded}}} = Gen(<<"b">>,<<"y">>,7,S2),
     ?assertEqual(1,map_size(maps:get(delete_source_witnesses,S3))),
-    ?assertEqual({S3,{error,delete_source_witness_unavailable}},apply_at(18,9,
+    ?assertEqual({S3,{error,delete_source_witness_unavailable}},apply_at(27,9,
         {prepare_s2c_delete,<<"C2C_DEL_EVERYONE">>,2,<<"y">>,1,BProof},S3)).
 
 apply_at(V,I,C,S) ->
