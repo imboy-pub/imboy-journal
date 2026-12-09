@@ -2,7 +2,7 @@
 
 -export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
 -export([append_group_device_ack/5]).
--export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5]).
+-export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4]).
 
 -export([
     append/1,
@@ -346,6 +346,15 @@ append_group_action(Group, Epoch, Request, Proof, Timeout) ->
             );
         {false, _} -> {error, invalid_lease_proof};
         {_, Error} -> Error
+    end.
+
+%% Active membership of the acting generation: action fan-out and replay gating.
+%% Read-only; delivery still needs each device's own proof.
+-spec group_action_recipients(pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+group_action_recipients(Group, Epoch, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_action_recipients, Group, Epoch, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
     end.
 
 %% Recipient IDs must be the exact ordered membership snapshot. Ra verifies
