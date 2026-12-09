@@ -11,6 +11,7 @@
 | [ADR-0002](./architecture/ADR-0002-postgres-maintenance-autonomy.md) | PostgreSQL 维护期间聊天自治目标 | 已建立 |
 | [ADR-0003](./architecture/ADR-0003-backend-ra-compatibility.md) | Backend 与 Ra 版本兼容门禁 | 已建立 |
 | [ADR-0004](./architecture/ADR-0004-ra-wal-payload-storage.md) | Ra WAL 正文存储、live indexes 与消费者保留 | 提议验证 |
+| [ADR-0005](./architecture/ADR-0005-s2c-delete-witness-retention.md) | S2C 删除见证、去重容量与快照恢复 | 提议评审 |
 | [API](./api/API.md) | 当前单节点 API 和限制 | 已建立 |
 | [WebSocket Event Inventory](./integration/WEBSOCKET-EVENT-INVENTORY.md) | Backend WebSocket 业务事件盘点 | 初步盘点 |
 | [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | 目标故障测试与验收标准 | 已建立，未全部执行 |
@@ -28,6 +29,7 @@
 | [ADR-0002](./architecture/ADR-0002-postgres-maintenance-autonomy.md) | Chat autonomy during PostgreSQL maintenance | Created |
 | [ADR-0003](./architecture/ADR-0003-backend-ra-compatibility.md) | Backend and Ra version compatibility gates | Created |
 | [ADR-0004](./architecture/ADR-0004-ra-wal-payload-storage.md) | Ra WAL payload storage, live indexes, and consumer retention | Proposed for validation |
+| [ADR-0005](./architecture/ADR-0005-s2c-delete-witness-retention.md) | S2C delete witnesses, dedup capacity and snapshot recovery | Proposed for review |
 | [API](./api/API.md) | Current single-node API and limitations | Created |
 | [WebSocket Event Inventory](./integration/WEBSOCKET-EVENT-INVENTORY.md) | Backend WebSocket business event inventory | Initial inventory |
 | [MVP 0.3 Acceptance Matrix](./testing/MVP-0.3-acceptance-matrix.md) | Target fault tests and acceptance criteria | Created; not all tests executed |

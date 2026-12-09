@@ -1,5 +1,6 @@
 -module(imboy_journal).
 
+-export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
 -export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, check_group_delivery/5, check_group_delivery_batch/5, append_group/6]).
 
 -export([
@@ -306,6 +307,65 @@ append_group(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
             );
         {{error, _} = Error, _} -> Error;
         _ -> {error, invalid_lease_proof}
+    end.
+
+%% A preparation supplies the precise payload to the WAL command. It grants no
+%% acceptance. The applying member repeats all authority and audience checks.
+-spec append_s2c_delete(binary(),pos_integer(),binary(),pos_integer(),map(),timeout_ms()) -> term().
+append_s2c_delete(Action,Scope,Target,Epoch,Proof,Timeout)
+  when (is_integer(Timeout) andalso Timeout > 0) orelse Timeout =:= infinity ->
+    case is_integer(Scope) andalso Scope > 0 andalso Scope =< 16#7fffffffffffffff andalso
+         is_integer(Epoch) andalso Epoch > 0 andalso Epoch =< 16#7fffffffffffffff andalso
+         is_binary(Target) andalso byte_size(Target) > 0 andalso byte_size(Target) =< 40 andalso
+         lists:member(Action, [<<"C2C_DEL_EVERYONE">>, <<"C2G_DEL_EVERYONE">>, <<"C2G_DEL_FOR_ME">>]) of
+        true -> prepare_s2c_delete(Action,Scope,Target,Epoch,Proof,Timeout);
+        false -> {error,invalid_s2c_delete}
+    end;
+append_s2c_delete(_,_,_,_,_,_) -> {error,invalid_timeout}.
+
+prepare_s2c_delete(Action,Scope,Target,Epoch,Proof,Timeout) ->
+    Aud = case Action of <<"C2C_DEL_EVERYONE">> -> c2c_send; _ -> session end,
+    case imboy_journal_lease:valid_proof(Aud,Proof) of
+        false -> {error,invalid_lease_proof};
+        true ->
+            End = deadline(Timeout),
+            case wal_owner_command({prepare_s2c_delete,Action,Scope,Target,Epoch,Proof}, Timeout) of
+                {ok,{ok,Event},_} when is_map(Event) ->
+                    case remaining(End) of
+                        0 -> {error,delete_prepare_timeout};
+                        Budget ->
+                            Command = {append_s2c_delete,Action,Scope,Target,Epoch,Proof,Event},
+                            append_command_for_server(Command,Event,Budget)
+                    end;
+                Other -> Other
+            end
+    end.
+
+%% Verify retained/replayed business payloads before applying effects. This
+%% also excludes lookalike events created before the reserved prefix existed.
+-spec verify_s2c_delete(map(),timeout_ms()) -> term().
+verify_s2c_delete(#{event_id := Id, idempotency_key := Id, partition_key := P,
+                    partition_seq := Seq} = Event,Timeout) ->
+    Digest = crypto:hash(sha256,term_to_binary(maps:remove(partition_seq, Event),
+                                               [deterministic,{minor_version,2}])),
+    s2c_query(verify_digest,[Id,P,Seq,Digest],Timeout);
+verify_s2c_delete(_,_) -> {error,invalid_s2c_delete}.
+
+-spec s2c_group_recipient_status(pos_integer(),binary(),pos_integer(),pos_integer(),pos_integer(),timeout_ms()) -> term().
+s2c_group_recipient_status(G,Tenant,E,I,Uid,Timeout) ->
+    s2c_query(recipient_status,[G,Tenant,E,I,Uid],Timeout).
+
+s2c_query(F,Args,Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    with_server(fun(Server) ->
+        safe_call(fun() -> ra:consistent_query(Server,{imboy_journal_s2c_delete,F,Args},Timeout) end)
+    end);
+s2c_query(_,_,_) -> {error,invalid_timeout}.
+
+-spec check_s2c_group_recipient(pos_integer(),pos_integer(),pos_integer(),map(),timeout_ms()) -> term().
+check_s2c_group_recipient(G,E,I,Proof,Timeout) ->
+    case imboy_journal_lease:valid_proof(session,Proof) of
+        true -> wal_owner_command({check_s2c_group_recipient,G,E,I,Proof},Timeout);
+        false -> {error,invalid_lease_proof}
     end.
 
 %% Trusted internal callers only. Validate proofs before putting anything in the Ra log.
