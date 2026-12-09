@@ -79,16 +79,22 @@ receipt_event(_, _, _, _) ->
 
 %% The ID is scoped to the action request rather than its mutable content.
 %% Reusing the same ID with different content is an idempotency conflict.
+%% `target_msg_id` is the client-visible id of the addressed message; the
+%% machine addresses the WAL by `target` (the deterministic message event id),
+%% but delivery and the read model need the id a client can match on. It is
+%% part of the body, not of the event id derivation.
 action_event(Group, Epoch, #{id := Id, target := Target, kind := Kind,
-        content := Content, window_ms := Window} = Request, #{actor := Actor})
+        content := Content, window_ms := Window, target_msg_id := TargetMsgId} = Request,
+        #{actor := Actor})
   when is_integer(Group), Group > 0, Group =< ?MAX_INT,
        is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_INT,
        is_integer(Actor), Actor > 0, Actor =< ?MAX_INT,
        is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< 40,
        is_binary(Target), byte_size(Target) > 0, byte_size(Target) =< 256,
+       is_binary(TargetMsgId), byte_size(TargetMsgId) > 0, byte_size(TargetMsgId) =< 40,
        is_binary(Content), byte_size(Content) =< 65535,
        is_integer(Window), Window >= 0, Window =< ?MAX_INT,
-       map_size(Request) =:= 5 ->
+       map_size(Request) =:= 6 ->
     case valid_action(Kind, Content, Window) of
         true ->
             Key = term_to_binary({Group, Epoch, Actor, Kind, Id}, [deterministic]),
