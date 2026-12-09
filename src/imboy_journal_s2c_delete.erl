@@ -124,7 +124,7 @@ context(<<"C2C_DEL_EVERYONE">>, Actor, Peer, Epoch, T, #{subject := Peer} = Proo
           maps:get(P,maps:get(lease_partitions,State,#{}),undefined)} of
         {{_,{active,Epoch}},T} ->
             case imboy_journal_lease:check(c2c_send,Proof,Meta,State) of
-                ok -> {ok,P,[Peer]};
+                ok -> {ok,P,lists:sort([Actor,Peer])};
                 Error -> Error
             end;
         _ -> {error,partition_owner_mismatch}
@@ -137,7 +137,7 @@ context(A, _, G, Epoch, T, #{actor := Actor} = Proof, Meta, State)
         {ok,{ok,active,_}} when A =:= <<"C2G_DEL_FOR_ME">> -> {ok,P,[Actor]};
         {ok,{ok,active,_}} ->
             Members = maps:get({G,Epoch}, maps:get(group_members,State)),
-            Current = lists:sort([U || {U,#{status := active}} <- maps:to_list(Members), U =/= Actor]),
+            Current = lists:sort([U || {U,#{status := active}} <- maps:to_list(Members)]),
             {ok,P,Current};
         {{error,_} = Error,_} -> Error;
         _ -> {error,group_delivery_denied}
