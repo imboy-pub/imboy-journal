@@ -24,7 +24,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 17).
+-define(MACHINE_VERSION, 18).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
 -define(RTC_CALL_EVENTS_MAX, 257).
@@ -177,7 +177,9 @@ apply(#{machine_version := V}, {activate_group_cutover, _, _, _, _}, State) when
     {State, {error, invalid_group_cutover}};
 apply(#{machine_version := V} = Meta,
       {set_group_member, Group, Tenant, Epoch, Actor, Member}, State) when V >= 8 ->
-    control_result(Meta, imboy_journal_group_auth:set_member(Group, Tenant, Epoch, Actor, Member, State));
+    Updated = imboy_journal_group_auth:set_member(Group, Tenant, Epoch, Actor, Member, State),
+    control_result(Meta, imboy_journal_s2c_delete:member_transition(
+        Meta, Group, Tenant, Epoch, Actor, Member, State, Updated));
 apply(#{machine_version := V} = Meta,
       {leave_group, Group, Epoch, Version, Proof}, State) when V >= 8 ->
     control_result(Meta, imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State));
@@ -221,6 +223,31 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V} = Meta,
       {append_group, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 8 ->
     append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State);
+apply(#{machine_version := V} = Meta, {prepare_s2c_delete,A,S,T,E,Proof}, State) when V >= 18 ->
+    control_result(Meta,{State,imboy_journal_s2c_delete:prepare(A,S,T,E,Proof,Meta,State)});
+apply(#{machine_version := V} = Meta, {append_s2c_delete,A,S,T,E,Proof,Event}, State) when V >= 18 ->
+    case imboy_journal_s2c_delete:prepare(A,S,T,E,Proof,Meta,State) of
+        {ok,Event} ->
+            case validate_event(Event,State) of
+                ok ->
+                    Id = maps:get(event_id,Event),
+                    case maps:is_key(Id,maps:get(event_ids, State)) orelse
+                         maps:is_key(Id,maps:get(idempotency,State)) of
+                        true -> {State,{error,delete_identity_conflict}};
+                        false -> append_valid_event(Meta#{s2c_action => true},Event,State)
+                    end;
+                Error -> {State,Error}
+            end;
+        {ok,Changed} when is_map(Changed) -> {State,{error,delete_audience_changed}};
+        Other -> {State,Other}
+    end;
+apply(#{machine_version := V} = Meta, {check_s2c_group_recipient,G,E,I,#{actor := U,tenant := T}=Proof}, State)
+  when V >= 18 ->
+    Result = case imboy_journal_s2c_delete:recipient_status(G,T,E,I,U,State) of
+        {ok,true} -> imboy_journal_lease:check(session,Proof,Meta,State);
+        _ -> {error,group_delivery_denied}
+    end,
+    control_result(Meta,{State,Result});
 apply(#{machine_version := V} = Meta, {read_rtc_call, Tenant, Actor, Peer, CallKey}, State)
     when V >= 13, is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
          is_integer(Actor), Actor > 0, is_integer(Peer), Peer > 0, Actor =/= Peer,
@@ -296,7 +323,7 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
                                             append_event(Meta, Event, State);
                                         false ->
                                             case imboy_journal_lease:check(c2c_send, Proof, Meta, State) of
-                                                ok -> append_event(Meta, Event, State);
+                                                ok -> append_event(Meta#{delete_source => {Tenant,Epoch,Actor,Subject,{c2c,maps:get(device,Proof)}}}, Event, State);
                                                 {error, _} = LeaseError -> {State, LeaseError}
                                             end
                                     end
@@ -394,7 +421,7 @@ append_group_authorized(Meta, Group, Epoch, Version, Proof, Event, State) ->
     case imboy_journal_group_auth:check_send(Group, Epoch, Version, Proof, Meta, State) of
         ok ->
             case validate_event(Event, State) of
-                ok -> append_group_snapshot(Meta, Group, Epoch, Event, State);
+                ok -> append_group_snapshot(Meta#{delete_source => {maps:get(tenant,Proof),Epoch,maps:get(actor,Proof),Group,c2g}}, Group, Epoch, Event, State);
                 Error -> {State, Error}
             end;
         Error -> {State, Error}
@@ -559,12 +586,18 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
-    case reserved_leave_event(Event) of
+    case reserved_leave_event(Event) orelse (V >= 18 andalso reserved_s2c_event(Event)) of
         true -> {State, {error, authorization_required}};
         false -> append_valid_event(Meta, Event, State)
     end;
 append_event(Meta, Event, State) ->
     append_valid_event(Meta, Event, State).
+
+reserved_s2c_event(#{event_id := <<"s2cdel:",_/binary>>}) -> true;
+reserved_s2c_event(#{idempotency_key := <<"s2cdel:",_/binary>>}) -> true;
+reserved_s2c_event(#{partition_key := <<"s2cdel:",_/binary>>}) -> true;
+reserved_s2c_event(#{event_type := <<"message.s2c.delete.v1">>}) -> true;
+reserved_s2c_event(_) -> false.
 
 reserved_leave_event(#{event_id := <<"group-leave:", _/binary>>}) -> true;
 reserved_leave_event(#{idempotency_key := <<"group-leave:", _/binary>>}) -> true;
@@ -841,7 +874,7 @@ rtc_remove_metadata({_Seq, Id, Key, Position}, State) ->
         idempotency := maps:remove(Key, maps:get(idempotency, State))
     }.
 
-append_within_global_capacity(#{index := RaftIndex}, Event, Version, State) ->
+append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, State) ->
     PendingCount = maps:get(pending_count, State),
     PendingBytes = maps:get(pending_payload_bytes, State),
     MaxEvents = maps:get(max_events, State),
@@ -883,13 +916,18 @@ append_within_global_capacity(#{index := RaftIndex}, Event, Version, State) ->
             },
             Events = maps:put(EventId, Metadata, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
+            StoredFingerprint = case maps:get(s2c_action,Meta,false) of
+                true -> {guarded_delete_v18,EventHash};
+                false -> Fingerprint
+            end,
             UpdatedIdempotency = maps:put(
-                IdemKey, {EventId, Fingerprint, Partition, Seq}, Idempotency
+                IdemKey, {EventId, StoredFingerprint, Partition, Seq}, Idempotency
             ),
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
             UpdatedEntries = gb_trees:insert(Seq, {EventId, RaftIndex}, PartitionEntries),
-            State1 = State#{
+            Witnessed = imboy_journal_s2c_delete:remember(Meta, Seq, Event, Version, State),
+            State1 = Witnessed#{
                 pending_count => PendingCount + 1,
                 pending_payload_bytes => PendingBytes + PayloadBytes,
                 events => Events,
@@ -1011,6 +1049,10 @@ decode_append_commands(
     [{Seq, EventId} | Positions],
     Acc
 ) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Proof) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_s2c_delete,_,_,_,_,_,#{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
     [{append_group, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
