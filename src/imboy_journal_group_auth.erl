@@ -1,6 +1,6 @@
 -module(imboy_journal_group_auth).
 
--export([bootstrap/4, set_member/6, leave/6, leave_event/4, receipt_event/4, action_event/4, member_status/5, check_send/6, check_receive/6, send_context/5, recipients_match/4]).
+-export([bootstrap/4, set_member/6, leave/6, leave_event/4, receipt_event/4, action_event/4, action_recipients/4, member_status/5, check_send/6, check_receive/6, send_context/5, recipients_match/4]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
 -define(MAX_MEMBERS, 100000).
@@ -108,6 +108,23 @@ valid_action(read, <<>>, 0) -> true;
 valid_action(revoke, <<>>, 120000) -> true;
 valid_action(edit, Content, _) -> byte_size(Content) > 0;
 valid_action(_, _, _) -> false.
+
+%% Active membership of the acting generation, for fan-out and replay gating.
+%% Only an active member of the owned generation may enumerate it; the WAL
+%% machine has already verified the session lease. The list is not an authority
+%% for delivery — each recipient still passes check_receive on its own proof.
+action_recipients(Group, Epoch, #{actor := Actor, tenant := Tenant}, State) ->
+    case {owned_group(Group, Tenant, Epoch, State),
+          maps:get(Actor, group_members(Group, Epoch, State), undefined)} of
+        {true, #{status := active}} ->
+            {ok, active_recipients(Group, Epoch, State)};
+        {true, _} ->
+            {error, group_action_denied};
+        _ ->
+            {error, group_owner_mismatch}
+    end;
+action_recipients(_, _, _, _) ->
+    {error, invalid_lease_proof}.
 
 leave(Group, Epoch, Version, #{actor := Actor, tenant := Tenant} = Proof, Meta, State)
   when is_integer(Version), Version > 0, Version < ?MAX_INT ->

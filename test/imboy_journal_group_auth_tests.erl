@@ -322,3 +322,43 @@ send_action(Time, Group, Request, Proof, State) ->
 
 action_at(Time, Command, State) ->
     imboy_journal_wal_machine:apply(#{machine_version => 24, index => 24, system_time => Time}, Command, State).
+
+group_action_recipients_are_generation_scoped_test() ->
+    Tenant = <<"action-fanout">>,
+    Session = #{tenant => Tenant, actor => 101, device => <<"d">>, session => <<"s">>},
+    Empty = imboy_journal_wal_machine:init(#{name => action_fanout}),
+    {Owned, {ok, _}} = action_at(1000, {activate_group_cutover, 31, Tenant, 1, 42}, Empty),
+    {Fenced, {ok, Versions}} = action_at(1000, {ensure_lease_versions, session, Session}, Owned),
+    Proof = Session#{aud => session, issued_at_ms => 900, expires_at_ms => 2000, versions => Versions},
+    Active = #{version => 1, status => active, muted_until_ms => 0},
+    {M1, ok} = action_at(1000, {set_group_member, 31, Tenant, 1, 101, Active}, Fenced),
+    {M2, ok} = action_at(1000, {set_group_member, 31, Tenant, 1, 102, Active}, M1),
+    {M3, ok} = action_at(1000, {set_group_member, 31, Tenant, 1, 103, Active}, M2),
+    Query = {group_action_recipients, 31, 1, Proof},
+    {M3, {ok, [101, 102, 103]}} = v25_at(1000, Query, M3),
+    %% A member of the same generation that is already revoked cannot enumerate
+    %% the group, even with a lease issued while it was still active.
+    RevokedSession = Session#{actor => 103},
+    {M3b, {ok, RevokedVersions}} =
+        v25_at(1000, {ensure_lease_versions, session, RevokedSession}, M3),
+    RevokedProof = RevokedSession#{
+        aud => session, issued_at_ms => 900, expires_at_ms => 2000, versions => RevokedVersions
+    },
+    {M4, ok} =
+        v25_at(1000, {set_group_member, 31, Tenant, 1, 103, Active#{status => revoked, version => 2}}, M3b),
+    {M4, {ok, [101, 102]}} = v25_at(1000, Query, M4),
+    {M4, {error, group_action_denied}} =
+        v25_at(1000, {group_action_recipients, 31, 1, RevokedProof}, M4),
+    %% Another generation of the same group is not readable.
+    {M4, {error, group_owner_mismatch}} =
+        v25_at(1000, {group_action_recipients, 31, 2, Proof}, M4),
+    AskerM4 = M4,
+    %% The command did not exist before machine version 25.
+    V24 = #{machine_version => 24, index => 24, system_time => 1000},
+    ?assertEqual(
+        {AskerM4, {error, unsupported_command}},
+        imboy_journal_wal_machine:apply(V24, Query, AskerM4)
+    ).
+
+v25_at(Time, Command, State) ->
+    imboy_journal_wal_machine:apply(#{machine_version => 25, index => 25, system_time => Time}, Command, State).

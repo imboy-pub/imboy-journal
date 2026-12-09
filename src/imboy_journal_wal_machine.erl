@@ -24,7 +24,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 24).
+-define(MACHINE_VERSION, 25).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
@@ -240,6 +240,10 @@ apply(#{machine_version := V} = Meta, {group_replay_ranges, Proof}, State) when 
     Result = group_replay_ranges(Proof, Meta, State),
     control_result(Meta, {State, Result});
 apply(#{machine_version := V} = Meta,
+      {group_action_recipients, Group, Epoch, Proof}, State) when V >= 25 ->
+    Result = group_action_recipients(Group, Epoch, Proof, Meta, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
       {check_group_replay, Group, Epoch, Event, Proof}, State) when V >= 20 ->
     Result = case check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) of
         {ok, ConvSeq} -> group_replay_status(V, Group, Epoch, Event, Proof, ConvSeq, State);
@@ -408,6 +412,18 @@ group_replay_ranges(#{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
     end;
 group_replay_ranges(_, _, _) ->
     {error, invalid_lease_proof}.
+
+%% Active recipients of the acting generation. Read-only: the caller fans out a
+%% committed action with it and decides whether a replaying device may see the
+%% action log at all. Per-recipient authority is still check_receive.
+group_action_recipients(Group, Epoch, Proof, Meta, State)
+  when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok -> imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State);
+        Error -> Error
+    end;
+group_action_recipients(_, _, _, _, _) ->
+    {error, invalid_group_action}.
 
 group_replay_range(Group, Epoch, Actor, Tenant, State) ->
     case group_generation_floor(Group, Epoch, Actor, Tenant, State) of
