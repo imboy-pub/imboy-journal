@@ -31,7 +31,10 @@ exercise() ->
             <<"msg_id">>=>Id,<<"from_id">>=>U,<<"group_id">>=>G,<<"text">>=><<"fixture">>}))},
     {ok,{ok,committed,EvId,GPart,1},_} = imboy_journal:append_group(Source,G,E,1,Proof,5000),
     ck(GPart,1),
-    ?assertMatch({ok,{error,not_found},_},imboy_journal:get_event(EvId,5000)),
+    %% The message lane retains bodies for the offline replay window, so a
+    %% projector checkpoint no longer drops them here. c2c_flow/0 still proves a
+    %% witness outlives its source body: c2c partitions reclaim at the checkpoint.
+    ?assertMatch({ok,{ok,_},_},imboy_journal:get_event(EvId,5000)),
     {ok,Server} = imboy_journal:server_id(),
     {ok,{ok,Prepared},_} = ra:process_command(Server,{prepare_s2c_delete,Act,G,Id,E,Proof},5000),
     %% A user leaves and another joins between prepare and actual commit.
@@ -96,10 +99,14 @@ assert_retained_capacity(Proof) ->
     ?assertEqual(5,maps:get(max_dedup_entries,Before)),
     ?assertEqual(5,map_size(maps:get(idempotency,Before))),
     ?assertEqual(2,map_size(maps:get(delete_source_witnesses,Before))),
-    ?assertEqual(0,maps:get(pending_count,Before)),
-    ?assertEqual(0,maps:get(pending_payload_bytes,Before)),
-    ?assertEqual(#{},maps:get(events,Before)),
-    ?assertEqual(#{},maps:get(partition_index,Before)),
+    %% The dedup budget above must survive reclaim in full. Bodies are a
+    %% different matter: the message lane keeps them for the replay window, so
+    %% only the c2g source body is still resident. The `s2cdel:` and c2c
+    %% partitions reclaim at their checkpoint as before.
+    ?assertEqual(1,maps:get(pending_count,Before)),
+    ?assert(maps:get(pending_payload_bytes,Before) > 0),
+    ?assertEqual(1,map_size(maps:get(events,Before))),
+    ?assertEqual([<<"c2g:31">>],maps:keys(maps:get(partition_index,Before))),
     NewTarget = <<"overflow">>,
     NewId = <<"c2g:",(binary:encode_hex(crypto:hash(sha256,NewTarget)))/binary>>,
     NewSource = #{event_type => <<"message.c2g.accepted">>,schema_version => 1,

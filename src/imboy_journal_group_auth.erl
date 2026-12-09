@@ -1,6 +1,6 @@
 -module(imboy_journal_group_auth).
 
--export([bootstrap/4, set_member/6, leave/6, leave_event/4, member_status/5, check_send/6, check_receive/6, send_context/5, recipients_match/4]).
+-export([bootstrap/4, set_member/6, leave/6, leave_event/4, receipt_event/4, action_event/4, member_status/5, check_send/6, check_receive/6, send_context/5, recipients_match/4]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
 -define(MAX_MEMBERS, 100000).
@@ -58,6 +58,56 @@ leave_event(Group, Epoch, Version, #{actor := Actor})
            producer_id => integer_to_binary(Actor), payload => Body}};
 leave_event(_, _, _, _) ->
     {error, invalid_group_leave}.
+
+%% Identity is scoped to the device and the original committed WAL event.
+receipt_event(Group, Epoch, #{event_id := TargetId, partition_seq := TargetSeq},
+        #{actor := Actor, device := Device})
+  when is_integer(Group), Group > 0, Group =< ?MAX_INT,
+       is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_INT,
+       is_integer(Actor), Actor > 0, Actor =< ?MAX_INT,
+       is_integer(TargetSeq), TargetSeq > 0, TargetSeq =< ?MAX_INT,
+       is_binary(TargetId), byte_size(TargetId) > 0, byte_size(TargetId) =< 256,
+       is_binary(Device), byte_size(Device) > 0, byte_size(Device) =< 256 ->
+    Body = term_to_binary({Group, Epoch, Actor, Device, TargetId, TargetSeq}, [deterministic]),
+    Id = <<"group-device-ack:", (binary:encode_hex(crypto:hash(sha256, Body)))/binary>>,
+    {ok, #{event_id => Id, idempotency_key => Id,
+           partition_key => <<"c2gack:", (integer_to_binary(Group))/binary>>,
+           event_type => <<"sync.c2g_device_ack.v1">>, schema_version => 1,
+           producer_id => integer_to_binary(Actor), payload => Body}};
+receipt_event(_, _, _, _) ->
+    {error, invalid_group_device_ack}.
+
+%% The ID is scoped to the action request rather than its mutable content.
+%% Reusing the same ID with different content is an idempotency conflict.
+action_event(Group, Epoch, #{id := Id, target := Target, kind := Kind,
+        content := Content, window_ms := Window} = Request, #{actor := Actor})
+  when is_integer(Group), Group > 0, Group =< ?MAX_INT,
+       is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_INT,
+       is_integer(Actor), Actor > 0, Actor =< ?MAX_INT,
+       is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< 40,
+       is_binary(Target), byte_size(Target) > 0, byte_size(Target) =< 256,
+       is_binary(Content), byte_size(Content) =< 65535,
+       is_integer(Window), Window >= 0, Window =< ?MAX_INT,
+       map_size(Request) =:= 5 ->
+    case valid_action(Kind, Content, Window) of
+        true ->
+            Key = term_to_binary({Group, Epoch, Actor, Kind, Id}, [deterministic]),
+            EventId = <<"group-action:", (binary:encode_hex(crypto:hash(sha256, Key)))/binary>>,
+            Body = term_to_binary({Group, Epoch, Actor, Request}, [deterministic]),
+            {ok, #{event_id => EventId, idempotency_key => EventId,
+                partition_key => <<"c2gact:", (integer_to_binary(Group))/binary>>,
+                event_type => <<"message.c2g.action.v1">>, schema_version => 1,
+                producer_id => integer_to_binary(Actor), payload => Body}};
+        false ->
+            {error, invalid_group_action}
+    end;
+action_event(_, _, _, _) ->
+    {error, invalid_group_action}.
+
+valid_action(read, <<>>, 0) -> true;
+valid_action(revoke, <<>>, 120000) -> true;
+valid_action(edit, Content, _) -> byte_size(Content) > 0;
+valid_action(_, _, _) -> false.
 
 leave(Group, Epoch, Version, #{actor := Actor, tenant := Tenant} = Proof, Meta, State)
   when is_integer(Version), Version > 0, Version < ?MAX_INT ->

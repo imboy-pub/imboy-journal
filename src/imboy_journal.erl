@@ -1,7 +1,8 @@
 -module(imboy_journal).
 
 -export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
--export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, check_group_delivery/5, check_group_delivery_batch/5, append_group/6]).
+-export([append_group_device_ack/5]).
+-export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5]).
 
 -export([
     append/1,
@@ -295,6 +296,57 @@ check_group_delivery_batch(Group, Epoch, #{partition_seq := Seq} = Event, Proofs
     end;
 check_group_delivery_batch(_, _, _, _, _) ->
     {error, invalid_group_delivery_batch}.
+
+%% Discover replay ranges under the same ordered session fence as delivery.
+-spec group_replay_ranges(map(), timeout_ms()) -> term().
+group_replay_ranges(Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_replay_ranges, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% Replay is eligible only for the current generation and an unconfirmed device.
+-spec check_group_replay(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
+check_group_replay(Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
+  when is_integer(Seq), Seq > 0 ->
+    case {validate(maps:remove(partition_seq, Event)), imboy_journal_lease:valid_proof(session, Proof)} of
+        {ok, true} ->
+            wal_owner_command({check_group_replay, Group, Epoch, Event, Proof}, Timeout);
+        {{error, _} = Error, _} -> Error;
+        _ -> {error, invalid_lease_proof}
+    end;
+check_group_replay(_, _, _, _, _) ->
+    {error, invalid_group_delivery}.
+
+%% Atomically authorize a delivery receipt against the same Ra state
+%% that verifies the committed original message and appends this receipt.
+-spec append_group_device_ack(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
+append_group_device_ack(Group, Epoch, Target, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true ->
+            case imboy_journal_group_auth:receipt_event(Group, Epoch, Target, Proof) of
+                {ok, Event} ->
+                    append_command_for_server(
+                        {append_group_device_ack, Group, Epoch, Target, Proof, Event},
+                        Event, Timeout
+                    );
+                Error -> Error
+            end;
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% The group action and its authorization are decided by the same Ra command.
+-spec append_group_action(pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
+append_group_action(Group, Epoch, Request, Proof, Timeout) ->
+    case {imboy_journal_lease:valid_proof(session, Proof),
+          imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof)} of
+        {true, {ok, Event}} ->
+            append_command_for_server(
+                {append_group_action, Group, Epoch, Request, Proof, Event}, Event, Timeout
+            );
+        {false, _} -> {error, invalid_lease_proof};
+        {_, Error} -> Error
+    end.
 
 %% Recipient IDs must be the exact ordered membership snapshot. Ra verifies
 %% this together with the session proof before assigning a sequence.
