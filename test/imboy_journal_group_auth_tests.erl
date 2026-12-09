@@ -472,3 +472,103 @@ c2g_action_replay_survives_projection_checkpoint_test() ->
     ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(ActionId, Expired)),
     LiveReceiver = Receiver#{issued_at_ms => 1000 + 3600000, expires_at_ms => 1000 + 3603000},
     {Expired, {ok, []}} = v26_at(1000 + 3600001, {group_action_replay_ranges, LiveReceiver}, Expired).
+
+v27_at(Time, Command, State) ->
+    imboy_journal_wal_machine:apply(
+        #{machine_version => 27, index => 27, system_time => Time}, Command, State
+    ).
+
+v28_at(Time, Command, State) ->
+    imboy_journal_wal_machine:apply(
+        #{machine_version => 28, index => 28, system_time => Time}, Command, State
+    ).
+
+send_action_v28(Time, Group, Epoch, Request, Proof, State) ->
+    {ok, Event} = imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof),
+    v28_at(Time, {append_group_action, Group, Epoch, Request, Proof, Event}, State).
+
+event_conv_seq(Id, State) ->
+    {ok, Stored} = imboy_journal_wal_machine:query_event_metadata(Id, State),
+    maps:get(conv_seq, Stored).
+
+conv_seq_message(Id) ->
+    #{
+        event_id => Id,
+        idempotency_key => Id,
+        partition_key => <<"c2g:71">>,
+        schema_version => 1,
+        event_type => <<"message.c2g.accepted">>,
+        producer_id => <<"101">>,
+        payload => <<"body">>,
+        recipient_uids => [101, 102]
+    }.
+
+%% PG30-C2G-CONV-SEQ: one conversation counter per group is consumed by both the
+%% message lane and the action lane. Two allocators over the same conversation
+%% collide as soon as an action lands between two messages, which is exactly the
+%% position the client needs in order to apply the edit/revoke it replays.
+c2g_action_shares_the_conversation_sequence_test() ->
+    Group = 71,
+    Epoch = 1,
+    Tenant = <<"conv-seq">>,
+    HighWater = 42,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => conv_seq}),
+    {Owned, {ok, _}} = v28_at(
+        1000, {activate_group_baseline, Group, Tenant, Epoch, HighWater,
+            #{101 => Member, 102 => Member}}, Empty),
+    {SenderReady, Sender} = receipt_proof(Tenant, 101, <<"sender">>, Owned),
+    {Ready, Receiver} = receipt_proof(Tenant, 102, <<"receiver">>, SenderReady),
+    {M1, {ok, committed, _, _, 1}} =
+        v28_at(1000, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m1">>)}, Ready),
+    {M2, {ok, committed, _, _, 2}} =
+        v28_at(1000, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m2">>)}, M1),
+    ?assertEqual(HighWater + 1, event_conv_seq(<<"m1">>, M1)),
+    ?assertEqual(HighWater + 2, event_conv_seq(<<"m2">>, M2)),
+    Read =
+        #{kind => read, target => <<"m2">>, id => <<"read">>, window_ms => 0,
+            content => <<>>, target_msg_id => <<"m-2">>},
+    {A1, {ok, committed, ActionId, <<"c2gact:71">>, 1}} =
+        send_action_v28(1001, Group, Epoch, Read, Receiver, M2),
+    ?assertEqual(HighWater + 3, event_conv_seq(ActionId, A1)),
+    %% The message appended after the action must not reuse its position.
+    {M3, {ok, committed, _, _, 3}} =
+        v28_at(1002, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m3">>)}, A1),
+    ?assertEqual(HighWater + 4, event_conv_seq(<<"m3">>, M3)),
+    %% And the counter keeps moving for a second action.
+    Revoke =
+        #{kind => revoke, target => <<"m3">>, id => <<"revoke">>, window_ms => 120000,
+            content => <<>>, target_msg_id => <<"m-3">>},
+    {A2, {ok, committed, Action2, <<"c2gact:71">>, 2}} =
+        send_action_v28(1003, Group, Epoch, Revoke, Sender, M3),
+    ?assertEqual(HighWater + 5, event_conv_seq(Action2, A2)).
+
+%% An upgraded snapshot carries no counter. Rebuilding it from what the message
+%% lane already consumed is what stops the first post-upgrade action from
+%% reusing a position that a projected message already owns.
+c2g_conversation_counter_backfills_on_upgrade_test() ->
+    Group = 71,
+    Epoch = 1,
+    Tenant = <<"conv-seq-upgrade">>,
+    HighWater = 42,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => conv_seq_upgrade}),
+    {Owned, {ok, _}} = v27_at(
+        1000, {activate_group_baseline, Group, Tenant, Epoch, HighWater,
+            #{101 => Member, 102 => Member}}, Empty),
+    {SenderReady, Sender} = receipt_proof(Tenant, 101, <<"sender">>, Owned),
+    {Ready, Receiver} = receipt_proof(Tenant, 102, <<"receiver">>, SenderReady),
+    {M1, {ok, committed, _, _, 1}} =
+        v27_at(1000, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m1">>)}, Ready),
+    {M2, {ok, committed, _, _, 2}} =
+        v27_at(1000, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m2">>)}, M1),
+    %% v27 knew nothing about the counter, so the messages carry no position.
+    {ok, PreUpgrade} = imboy_journal_wal_machine:query_event_metadata(<<"m1">>, M2),
+    ?assertEqual(false, maps:is_key(conv_seq, PreUpgrade)),
+    {Upgraded, ok} = v28_at(1001, {machine_version, 27, 28}, M2),
+    Read =
+        #{kind => read, target => <<"m2">>, id => <<"read">>, window_ms => 0,
+            content => <<>>, target_msg_id => <<"m-2">>},
+    {A1, {ok, committed, ActionId, <<"c2gact:71">>, 1}} =
+        send_action_v28(1001, Group, Epoch, Read, Receiver, Upgraded),
+    ?assertEqual(HighWater + 3, event_conv_seq(ActionId, A1)).

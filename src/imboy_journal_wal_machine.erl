@@ -24,7 +24,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 27).
+-define(MACHINE_VERSION, 28).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
@@ -60,7 +60,8 @@ init(Conf) ->
         partition_index => #{},
         checkpoints => #{},
         reclaimed_through => #{},
-        partition_cutovers => #{}
+        partition_cutovers => #{},
+        group_conv_seq => #{}
     }.
 
 -spec init_aux(atom()) -> map().
@@ -95,6 +96,9 @@ apply(#{machine_version := V}, {machine_version, Old, V}, State)
     end;
 apply(#{machine_version := 24}, {machine_version, Old, 24}, State) when Old =:= 23 ->
     {backfill_group_action_targets(State), ok};
+apply(#{machine_version := 28}, {machine_version, Old, 28}, State)
+    when is_integer(Old), Old >= 0, Old < 28 ->
+    {backfill_group_conv_seq(State), ok};
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
     when is_integer(Old), Old >= 0, Old < V, V =< ?MACHINE_VERSION ->
     {State, ok};
@@ -1298,12 +1302,18 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             EventId = maps:get(event_id, Event),
             IdemKey = maps:get(idempotency_key, Event),
             {EventHash, Fingerprint} = new_fingerprint(Version, Event),
-            Metadata = (maps:without([payload], Event))#{
+            Metadata0 = (maps:without([payload], Event))#{
                 partition_seq => Seq,
                 raft_index => RaftIndex,
                 payload_bytes => PayloadBytes,
                 payload_sha256 => EventHash
             },
+            %% PG30-C2G-CONV-SEQ: one conversation counter per group, consumed by
+            %% both the message lane and the action lane. Two allocators over the
+            %% same conversation (the projector's `high_water + seq` and anything
+            %% the action lane invents) collide the moment an action lands between
+            %% two messages, so the machine becomes the single allocator.
+            {Metadata, ConvState} = declare_group_conv_seq(Version, Meta, Event, Metadata0, State),
             Stored = group_replay_metadata(Version, Meta, Metadata),
             Events = maps:put(EventId, Stored, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
@@ -1317,7 +1327,7 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             PartitionIndex = maps:get(partition_index, State),
             PartitionEntries = maps:get(Partition, PartitionIndex, gb_trees:empty()),
             UpdatedEntries = gb_trees:insert(Seq, {EventId, RaftIndex}, PartitionEntries),
-            Witnessed = imboy_journal_s2c_delete:remember(Meta, Seq, Event, Version, State),
+            Witnessed = imboy_journal_s2c_delete:remember(Meta, Seq, Event, Version, ConvState),
             State1 = Witnessed#{
                 pending_count => PendingCount + 1,
                 pending_payload_bytes => PendingBytes + PayloadBytes,
@@ -1349,6 +1359,96 @@ group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.a
     Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS};
 group_replay_metadata(_, _, Metadata) ->
     Metadata.
+
+%% PG30-C2G-CONV-SEQ: the conversation sequence a group hands to its next ordered
+%% event. The floor is the already-projected message lane top
+%% (`legacy_high_water_seq + c2g partition seq`), so a v27 snapshot and a v28
+%% machine agree on every message appended so far; the counter only moves ahead
+%% when an action lands between two messages.
+declare_group_conv_seq(Version, _Meta, _Event, Metadata, State) when Version < 28 ->
+    {Metadata, State};
+declare_group_conv_seq(Version, Meta, Event, Metadata, State) when Version >= 28 ->
+    case conv_group(Event) of
+        undefined ->
+            {Metadata, State};
+        Group ->
+            case group_conv_floor(Group, State) of
+                undefined ->
+                    %% No cutover mapping yet: there is no conversation space to
+                    %% allocate from, so the event stays position-less instead of
+                    %% inventing one.
+                    {Metadata, State};
+                Floor ->
+                    Counters = maps:get(group_conv_seq, State, #{}),
+                    Next = max(Floor, maps:get(Group, Counters, Floor)) + 1,
+                    %% A projected conversation row needs the trusted acceptance
+                    %% time too; the action event is built inside the machine, so
+                    %% this is the only place that can stamp it.
+                    Accepted = accepted_at_metadata(Meta, Metadata#{conv_seq => Next}),
+                    {Accepted,
+                     State#{group_conv_seq => maps:put(Group, Next, Counters)}}
+            end
+    end.
+
+accepted_at_metadata(#{system_time := Now}, Metadata)
+    when is_integer(Now), Now > 0 ->
+    case maps:is_key(accepted_at_ms, Metadata) of
+        true -> Metadata;
+        false -> Metadata#{accepted_at_ms => Now}
+    end;
+accepted_at_metadata(_Meta, Metadata) ->
+    Metadata.
+
+%% Only the two conversation-ordered lanes share the counter. Device receipts and
+%% delete witnesses keep their own sequence spaces.
+conv_group(#{event_type := <<"message.c2g.accepted">>, partition_key := <<"c2g:", Rest/binary>>}) ->
+    conv_group_id(Rest);
+conv_group(#{
+    event_type := <<"message.c2g.action.v1">>, partition_key := <<"c2gact:", Rest/binary>>
+}) ->
+    conv_group_id(Rest);
+conv_group(_) ->
+    undefined.
+
+conv_group_id(Bin) ->
+    try binary_to_integer(Bin) of
+        Group when Group > 0 -> Group;
+        _ -> undefined
+    catch
+        error:badarg -> undefined
+    end.
+
+group_conv_floor(Group, State) ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case maps:find(Partition, maps:get(partition_cutovers, State, #{})) of
+        {ok, #{legacy_high_water_seq := HighWater}} ->
+            HighWater + maps:get(Partition, maps:get(partition_seq, State, #{}), 0);
+        error ->
+            undefined
+    end.
+
+%% An upgraded snapshot has no counter yet; rebuild it from what the message lane
+%% has already consumed so the next append cannot reuse a projected position.
+backfill_group_conv_seq(State) ->
+    Cutovers = maps:get(partition_cutovers, State, #{}),
+    Seqs = maps:get(partition_seq, State, #{}),
+    Counters = maps:fold(
+        fun
+            (<<"c2g:", Rest/binary>>, #{legacy_high_water_seq := HighWater}, Acc) ->
+                Partition = <<"c2g:", Rest/binary>>,
+                case conv_group_id(Rest) of
+                    undefined ->
+                        Acc;
+                    Group ->
+                        maps:put(Group, HighWater + maps:get(Partition, Seqs, 0), Acc)
+                end;
+            (_, _, Acc) ->
+                Acc
+        end,
+        maps:get(group_conv_seq, State, #{}),
+        Cutovers
+    ),
+    State#{group_conv_seq => Counters}.
 
 maybe_release_cursor(RaftIndex, State, Reply) ->
     Interval = maps:get(snapshot_interval, State, 1000),
