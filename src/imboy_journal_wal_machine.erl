@@ -24,7 +24,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 25).
+-define(MACHINE_VERSION, 26).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
@@ -243,6 +243,15 @@ apply(#{machine_version := V} = Meta,
       {group_action_recipients, Group, Epoch, Proof}, State) when V >= 25 ->
     Result = group_action_recipients(Group, Epoch, Proof, Meta, State),
     control_result(Meta, {State, Result});
+%% PG30-C2G-ACTION-REPLAY: an offline device replays the action log of the
+%% generations it belongs to. Both commands are read-only owner commands, so they
+%% never mutate the replicated state.
+apply(#{machine_version := V} = Meta, {group_action_replay_ranges, Proof}, State) when V >= 26 ->
+    control_result(Meta, {State, group_action_replay_ranges(Proof, Meta, State)});
+apply(#{machine_version := V} = Meta,
+      {check_group_action_replay, Group, Epoch, Event, Proof}, State) when V >= 26 ->
+    Result = check_group_action_replay(V, Group, Epoch, Event, Proof, Meta, State),
+    control_result(Meta, {State, Result});
 apply(#{machine_version := V} = Meta,
       {check_group_replay, Group, Epoch, Event, Proof}, State) when V >= 20 ->
     Result = case check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) of
@@ -296,12 +305,11 @@ apply(Meta, {read_event, EventId, ReplyTo, Ref}, State) ->
 apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
       {reclaim_expired_group, <<"c2g:", _/binary>> = Partition}, State)
   when V >= 23, is_integer(Now), Now > 0 ->
-    {Pruned, Reclaimed} = reclaim_partition(Meta, Partition, State),
-    Next = schedule_group_reclaim(Partition, Pruned),
-    case Reclaimed of
-        true -> {Next, ok, [{release_cursor, Index, Next}]};
-        false -> {Next, ok}
-    end;
+    reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_group, <<"c2gact:", _/binary>> = Partition}, State)
+  when V >= 26, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
 apply(#{machine_version := V, system_time := Now} = Meta, {reclaim_expired_rtc, Partition}, State)
     when V >= 14, is_integer(Now), Now > 0 ->
     reclaim_expired_rtc(Meta, Partition, State);
@@ -423,6 +431,91 @@ group_action_recipients(Group, Epoch, Proof, Meta, State)
         Error -> Error
     end;
 group_action_recipients(_, _, _, _, _) ->
+    {error, invalid_group_action}.
+
+%% Ranges of the action log a reconnecting device may pull: exactly the
+%% generations in which it is an active member, and only the bodies still
+%% retained. The message lane cannot be reused here because a `c2gact:` position
+%% and a `c2g:` position are different counters, so comparing one against the
+%% other generation floor either denies fresh actions or admits stale ones.
+group_action_replay_ranges(#{actor := Actor} = Proof, Meta, State) ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            Ranges = maps:fold(
+                fun({Group, Epoch}, _Members, Acc) ->
+                    case action_replay_range(Group, Epoch, Actor, Proof, State) of
+                        none -> Acc;
+                        Range -> [Range | Acc]
+                    end
+                end,
+                [],
+                maps:get(group_members, State, #{})
+            ),
+            {ok, lists:sort(Ranges)};
+        Error ->
+            Error
+    end;
+group_action_replay_ranges(_, _, _) ->
+    {error, invalid_lease_proof}.
+
+action_replay_range(Group, Epoch, Actor, Proof, State) ->
+    case imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State) of
+        {ok, Recipients} ->
+            case lists:member(Actor, Recipients) of
+                true ->
+                    Partition = <<"c2gact:", (integer_to_binary(Group))/binary>>,
+                    Head = maps:get(Partition, maps:get(partition_seq, State), 0),
+                    Reclaimed = maps:get(Partition, maps:get(reclaimed_through, State, #{}), 0),
+                    case 1 + Reclaimed =< Head of
+                        true -> {Group, Epoch, 1 + Reclaimed, Head};
+                        false -> none
+                    end;
+                false ->
+                    none
+            end;
+        _ ->
+            none
+    end.
+
+%% A device confirms an action with the same receipt lane as a message: the
+%% receipt key is (reader, device, target event id), so an action confirmation and
+%% a message confirmation never collide, and replay knows when to stop resending.
+check_group_action_replay(V, Group, Epoch, Event, Proof, Meta, State)
+  when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            case action_replay_viewer(Group, Epoch, Event, Proof, State) of
+                ok ->
+                    group_replay_status(
+                        V, Group, Epoch, Event, Proof, maps:get(partition_seq, Event), State
+                    );
+                Error ->
+                    Error
+            end;
+        Error ->
+            Error
+    end;
+check_group_action_replay(_, _, _, _, _, _, _) ->
+    {error, invalid_group_action}.
+
+action_replay_viewer(Group, Epoch, #{partition_key := Partition, partition_seq := Seq}, Proof,
+        State)
+  when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0, is_integer(Seq), Seq > 0 ->
+    case Partition =:= <<"c2gact:", (integer_to_binary(Group))/binary>> of
+        false ->
+            {error, group_delivery_denied};
+        true ->
+            case imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State) of
+                {ok, Recipients} ->
+                    case lists:member(maps:get(actor, Proof), Recipients) of
+                        true -> ok;
+                        false -> {error, group_delivery_denied}
+                    end;
+                Error ->
+                    Error
+            end
+    end;
+action_replay_viewer(_, _, _, _, _) ->
     {error, invalid_group_action}.
 
 group_replay_range(Group, Epoch, Actor, Tenant, State) ->
@@ -556,7 +649,7 @@ append_group_device_ack(V, Meta, Group, Epoch, Target,
     case V >= 19 orelse
          imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State) =:= {ok, active, 1} of
         true ->
-            case check_group_delivery(V, Meta, Group, Epoch, Target, Proof, State) of
+            case receipt_target_authority(V, Meta, Group, Epoch, Target, Proof, State) of
                 {ok, _} -> append_checked_group_receipt(Meta, Group, Epoch, Target, Proof, Event, State);
                 Error -> {State, Error}
             end;
@@ -565,6 +658,19 @@ append_group_device_ack(V, Meta, Group, Epoch, Target,
     end;
 append_group_device_ack(_, _, _, _, _, _, _, State) ->
     {State, {error, invalid_group_device_ack}}.
+
+%% A device confirms an action through the same receipt lane as a message, but the
+%% authority comes from the action log: running a `c2gact:` target through
+%% `check_group_delivery` would compare its position against the `c2g:` generation
+%% floor and reject every action confirmation.
+receipt_target_authority(V, _Meta, Group, Epoch,
+        #{partition_key := <<"c2gact:", _/binary>>} = Target, Proof, State) when V >= 26 ->
+    case action_replay_viewer(Group, Epoch, Target, Proof, State) of
+        ok -> {ok, maps:get(partition_seq, Target)};
+        Error -> Error
+    end;
+receipt_target_authority(V, Meta, Group, Epoch, Target, Proof, State) ->
+    check_group_delivery(V, Meta, Group, Epoch, Target, Proof, State).
 
 append_checked_group_receipt(Meta, Group, Epoch, Target, Proof, Event, State) ->
     case imboy_journal_group_auth:receipt_event(Group, Epoch, Target, Proof) of
@@ -1234,6 +1340,13 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
 group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.accepted">>} = Metadata)
   when V >= 21, is_integer(Now) ->
     Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS};
+%% PG30-C2G-ACTION-REPLAY: a committed action is only useful to a device that was
+%% offline when it landed. Without this stamp the action lane falls through the
+%% reclaim fallback in `group_reclaim_limit/4` and loses its bodies the moment the
+%% projector acknowledges them, so the offline action page is permanently empty.
+group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.action.v1">>} = Metadata)
+  when V >= 26, is_integer(Now) ->
+    Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS};
 group_replay_metadata(_, _, Metadata) ->
     Metadata.
 
@@ -1415,6 +1528,16 @@ reclaim_partition(Meta, Partition, State) ->
     Through = group_reclaim_limit(Meta, Partition, SafeThrough, State),
     reclaim_through(Partition, Through, State).
 
+%% Shared by the message and the action lane: prune what every required consumer
+%% has projected and what the replay window has released, then keep the timer.
+reclaim_group_partition(Meta, Partition, Index, State) ->
+    {Pruned, Reclaimed} = reclaim_partition(Meta, Partition, State),
+    Next = schedule_group_reclaim(Partition, Pruned),
+    case Reclaimed of
+        true -> {Next, ok, [{release_cursor, Index, Next}]};
+        false -> {Next, ok}
+    end.
+
 projected_through(Partition, State) ->
     case maps:get(required_consumers, State) of
         [] -> 0;
@@ -1426,6 +1549,16 @@ projected_through(Partition, State) ->
 %% One deadline per eligible group. The leader tick need only inspect the
 %% earliest deadline; Ra still checks the live projection and clock on apply.
 schedule_group_reclaim(<<"c2g:", _/binary>> = Partition, State) ->
+    schedule_reclaim(Partition, State);
+%% Action bodies also expire on a timer, not only on the next projection
+%% checkpoint: a quiet group would otherwise keep them until another event lands
+%% on the same partition.
+schedule_group_reclaim(<<"c2gact:", _/binary>> = Partition, State) ->
+    schedule_reclaim(Partition, State);
+schedule_group_reclaim(_, State) ->
+    State.
+
+schedule_reclaim(Partition, State) ->
     Keys = maps:get(group_reclaim_keys, State, #{}),
     Queue = maps:get(group_reclaim_queue, State, gb_sets:empty()),
     {NextKeys, NextQueue} = case maps:take(Partition, Keys) of
@@ -1439,9 +1572,7 @@ schedule_group_reclaim(<<"c2g:", _/binary>> = Partition, State) ->
                 group_reclaim_queue => gb_sets:add(Key, NextQueue)};
         none ->
             State#{group_reclaim_keys => NextKeys, group_reclaim_queue => NextQueue}
-    end;
-schedule_group_reclaim(_, State) ->
-    State.
+    end.
 
 group_reclaim_deadline(Partition, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
@@ -1460,6 +1591,15 @@ group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2g:", _/bin
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     group_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State), Now, SafeThrough);
 group_reclaim_limit(#{machine_version := V}, <<"c2g:", _/binary>>, _, _) when V >= 21 ->
+    0;
+%% PG30-C2G-ACTION-REPLAY: the action lane keeps the same bounded retention as the
+%% message lane. Before v26 these partitions fell through to the last clause below
+%% and were pruned as soon as every required consumer had projected them.
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2gact:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 26, is_integer(Now) ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    group_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"c2gact:", _/binary>>, _, _) when V >= 26 ->
     0;
 group_reclaim_limit(_, _, SafeThrough, _) ->
     SafeThrough.

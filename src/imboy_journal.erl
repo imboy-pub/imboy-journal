@@ -2,7 +2,7 @@
 
 -export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
 -export([append_group_device_ack/5]).
--export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4]).
+-export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4, group_action_replay_ranges/2, check_group_action_replay/5]).
 
 -export([
     append/1,
@@ -356,6 +356,31 @@ group_action_recipients(Group, Epoch, Proof, Timeout) ->
         true -> wal_owner_command({group_action_recipients, Group, Epoch, Proof}, Timeout);
         false -> {error, invalid_lease_proof}
     end.
+
+%% The retained action log a reconnecting device may pull. Same session fence as
+%% the message replay ranges, but a separate range set: the action lane owns its
+%% own sequence.
+-spec group_action_replay_ranges(map(), timeout_ms()) -> term().
+group_action_replay_ranges(Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_action_replay_ranges, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% An action is replayed only to an active member of its own generation, and only
+%% until that device confirms it.
+-spec check_group_action_replay(pos_integer(), pos_integer(), event(), map(), timeout_ms()) ->
+    term().
+check_group_action_replay(Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
+  when is_integer(Seq), Seq > 0 ->
+    case {imboy_journal_lease:valid_proof(session, Proof), is_integer(Epoch), Epoch > 0} of
+        {true, true, true} ->
+            wal_owner_command({check_group_action_replay, Group, Epoch, Event, Proof}, Timeout);
+        {false, _, _} -> {error, invalid_lease_proof};
+        _ -> {error, invalid_group_action}
+    end;
+check_group_action_replay(_, _, _, _, _) ->
+    {error, invalid_group_action}.
 
 %% Recipient IDs must be the exact ordered membership snapshot. Ra verifies
 %% this together with the session proof before assigning a sequence.

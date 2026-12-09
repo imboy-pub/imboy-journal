@@ -365,3 +365,110 @@ group_action_recipients_are_generation_scoped_test() ->
 
 v25_at(Time, Command, State) ->
     imboy_journal_wal_machine:apply(#{machine_version => 25, index => 25, system_time => Time}, Command, State).
+
+v26_at(Time, Command, State) ->
+    imboy_journal_wal_machine:apply(#{machine_version => 26, index => 26, system_time => Time}, Command, State).
+
+%% The action lane owns its own sequence, so it needs its own replay ranges and
+%% its own replay gate. Reusing the message lane would compare a `c2gact:` position
+%% against a `c2g:` generation floor, which denies fresh actions as soon as the
+%% message log has moved on.
+c2g_action_replay_is_generation_scoped_test() ->
+    Group = 61,
+    Epoch = 1,
+    Tenant = <<"action-replay">>,
+    Partition = <<"c2gact:61">>,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => action_replay, required_consumers => [<<"pg">>]}),
+    {Owned, {ok, _}} = action_at(1000,
+        {activate_group_baseline, Group, Tenant, Epoch, 0, #{101 => Member, 102 => Member}}, Empty),
+    {SenderReady, Sender} = receipt_proof(Tenant, 101, <<"sender">>, Owned),
+    {Ready, Receiver} = receipt_proof(Tenant, 102, <<"receiver">>, SenderReady),
+    Original = #{event_id => <<"original">>, idempotency_key => <<"original">>,
+        partition_key => <<"c2g:61">>, schema_version => 1,
+        event_type => <<"message.c2g.accepted">>, producer_id => <<"101">>,
+        payload => <<"body">>, recipient_uids => [101, 102]},
+    {Sent, {ok, committed, _, <<"c2g:61">>, 1}} = action_at(1000,
+        {append_group, Group, Epoch, 1, Sender, Original}, Ready),
+    Read = #{kind => read, target => <<"original">>, id => <<"read">>, window_ms => 0,
+             content => <<>>, target_msg_id => <<"m-1">>},
+    %% Appended at v26 so the retention stamp applies: without it the body is
+    %% reclaimable as soon as the projector checkpoints, and the offline page can
+    %% never return the action.
+    {Seen, {ok, committed, ActionId, Partition, 1}} =
+        send_action_v26(1000, Group, Epoch, Read, Receiver, Sent),
+    {ok, Stored} = imboy_journal_wal_machine:query_event_metadata(ActionId, Seen),
+    ?assertEqual(1000 + 3600000, maps:get(group_replay_until_ms, Stored)),
+    Ranges = {group_action_replay_ranges, Receiver},
+    {Seen, {ok, [{Group, Epoch, 1, 1}]}} = v26_at(1001, Ranges, Seen),
+    Check = {check_group_action_replay, Group, Epoch, Stored, Receiver},
+    {Seen, {ok, pending, 1}} = v26_at(1001, Check, Seen),
+    %% Confirm the action from the replaying device, exactly like a message.
+    {ok, Receipt} = imboy_journal_group_auth:receipt_event(Group, Epoch, Stored, Receiver),
+    {Acked, {ok, committed, _, <<"c2gack:61">>, 1}} =
+        v26_at(1002, {append_group_device_ack, Group, Epoch, Stored, Receiver, Receipt}, Seen),
+    {Acked, {ok, acknowledged, 1}} = v26_at(1002, Check, Acked),
+    %% A non-member sees no action page, and its own replay of somebody else's
+    %% action is denied rather than silently empty.
+    {OutsiderReady, Outsider} = receipt_proof(Tenant, 103, <<"outsider">>, Acked),
+    {OutsiderReady, {ok, []}} = v26_at(1003, {group_action_replay_ranges, Outsider}, OutsiderReady),
+    {OutsiderReady, {error, group_action_denied}} =
+        v26_at(1003, {check_group_action_replay, Group, Epoch, Stored, Outsider}, OutsiderReady),
+    %% The generation is part of the gate: another epoch is not the same log.
+    {Acked, {error, group_owner_mismatch}} =
+        v26_at(1003, {check_group_action_replay, Group, 2, Stored, Receiver}, Acked),
+    %% A message event is not an action event.
+    {ok, MessageStored} = imboy_journal_wal_machine:query_event_metadata(<<"original">>, Acked),
+    {Acked, {error, group_delivery_denied}} =
+        v26_at(1003, {check_group_action_replay, Group, Epoch, MessageStored, Receiver}, Acked),
+    %% The commands did not exist before machine version 26.
+    V25 = #{machine_version => 25, index => 25, system_time => 1004},
+    ?assertEqual(
+        {Acked, {error, unsupported_command}},
+        imboy_journal_wal_machine:apply(V25, Ranges, Acked)
+    ).
+
+send_action_v26(Time, Group, Epoch, Request, Proof, State) ->
+    {ok, Event} = imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof),
+    v26_at(Time, {append_group_action, Group, Epoch, Request, Proof, Event}, State).
+
+%% Bounded retention is what makes the offline action page non-empty: a projected
+%% but unexpired action must survive reclamation, and be released afterwards.
+c2g_action_replay_survives_projection_checkpoint_test() ->
+    Group = 62,
+    Epoch = 1,
+    Tenant = <<"action-retention">>,
+    Partition = <<"c2gact:62">>,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => action_retention, required_consumers => [<<"pg">>]}),
+    {Owned, {ok, _}} = action_at(1000,
+        {activate_group_baseline, Group, Tenant, Epoch, 0, #{101 => Member, 102 => Member}}, Empty),
+    {SenderReady, Sender} = receipt_proof(Tenant, 101, <<"sender">>, Owned),
+    {Ready, Receiver} = receipt_proof(Tenant, 102, <<"receiver">>, SenderReady),
+    Original = #{event_id => <<"original">>, idempotency_key => <<"original">>,
+        partition_key => <<"c2g:62">>, schema_version => 1,
+        event_type => <<"message.c2g.accepted">>, producer_id => <<"101">>,
+        payload => <<"body">>, recipient_uids => [101, 102]},
+    {Sent, {ok, committed, _, _, 1}} =
+        action_at(1000, {append_group, Group, Epoch, 1, Sender, Original}, Ready),
+    Read = #{kind => read, target => <<"original">>, id => <<"read">>, window_ms => 0,
+             content => <<>>, target_msg_id => <<"m-1">>},
+    {Seen, {ok, committed, ActionId, Partition, 1}} =
+        send_action_v26(1000, Group, Epoch, Read, Receiver, Sent),
+    %% The projector acknowledges the action: reclamation is now driven by the
+    %% retention stamp instead of the checkpoint alone.
+    {Projected, {ok, checkpointed, 1}, []} =
+        v26_at(1001, {checkpoint, <<"pg">>, Partition, 1}, Seen),
+    ?assertMatch({ok, _}, imboy_journal_wal_machine:query_event_metadata(ActionId, Projected)),
+    ?assertEqual([], imboy_journal_wal_machine:tick(1800000, Projected)),
+    {Held, ok} = v26_at(1800000, {reclaim_expired_group, Partition}, Projected),
+    ?assertMatch({ok, _}, imboy_journal_wal_machine:query_event_metadata(ActionId, Held)),
+    %% Past the window the body is released and the range collapses.
+    ?assertEqual(
+        [{append, {reclaim_expired_group, Partition}, noreply}],
+        imboy_journal_wal_machine:tick(1000 + 3600000, Held)
+    ),
+    {Expired, ok, _} = v26_at(1000 + 3600000, {reclaim_expired_group, Partition}, Held),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(ActionId, Expired)),
+    LiveReceiver = Receiver#{issued_at_ms => 1000 + 3600000, expires_at_ms => 1000 + 3603000},
+    {Expired, {ok, []}} = v26_at(1000 + 3600001, {group_action_replay_ranges, LiveReceiver}, Expired).
