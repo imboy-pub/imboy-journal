@@ -49,10 +49,17 @@ exercise() ->
     {ok,ok,_} = imboy_journal:verify_s2c_delete(Stored,5000),
     ?assertMatch({ok,{error,untrusted_delete_event},_},imboy_journal:verify_s2c_delete(
         Stored#{payload => <<"altered">>},5000)),
-    #{recipients := [B],source_partition := GPart,source_seq := 1,source_index := I} =
+    %% Everyone includes the author's other devices, but neither the removed
+    %% original member nor the later join can enter this source's audience.
+    #{recipients := [U,B],source_partition := GPart,source_seq := 1,source_index := I} =
         binary_to_term(maps:get(payload,Stored),[safe]),
+    {ok,{ok,true},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,U,5000),
     {ok,{ok,true},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,B,5000),
-    {ok,{ok,committed,_,DP,2},_} = imboy_journal:append_s2c_delete(Me,G,Id,E,BP,5000),
+    {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,C,5000),
+    {ok,{ok,committed,PrivateId,DP,2},_} = imboy_journal:append_s2c_delete(Me,G,Id,E,BP,5000),
+    {ok,{ok,#{payload := PrivatePayload}},_} = imboy_journal:get_event(PrivateId,5000),
+    #{recipients := [B],source_partition := GPart,source_seq := 1} =
+        binary_to_term(PrivatePayload,[safe]),
     {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,14,5000),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>2,status=>revoked},5000),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>3},5000),
@@ -149,7 +156,7 @@ c2c_flow() ->
     ?assertMatch({ok,{error,delete_unauthorized},_},imboy_journal:append_s2c_delete(A,11,<<"src">>,1,Other,5000)),
     {ok,{ok,committed,Id,DP,1},_} = imboy_journal:append_s2c_delete(A,12,<<"src">>,1,Proof,5000),
     {ok,{ok,#{payload := Pay}},_} = imboy_journal:get_event(Id,5000),
-    #{recipients := [12],source_seq := 1} = binary_to_term(Pay,[safe]),
+    #{recipients := [11,12],source_partition := P,source_seq := 1} = binary_to_term(Pay,[safe]),
     ck(DP,1),
     {ok,{ok,duplicate,Id,DP,1},_} = imboy_journal:append_s2c_delete(A,12,<<"src">>,1,Proof,5000),
     {ok,ok,_} = imboy_journal:set_lease_fence({relation,T,11,12},2,revoked,5000),
