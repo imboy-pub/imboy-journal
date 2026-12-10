@@ -259,6 +259,49 @@ pending_payload_byte_budget_is_enforced_test() ->
     {S1, {error, {capacity_exceeded, payload_bytes}}} =
         imboy_journal_wal_machine:apply(#{index => 2}, {append, E2}, S1).
 
+c2c_replay_retention_requires_time_and_all_checkpoints_test() ->
+    Partition = <<"c2c:10:20">>,
+    Event = (event(<<"c2c-retained">>, <<"c2c-retained-key">>, Partition, <<"body">>))#{
+        event_type => <<"message.c2c.accepted">>
+    },
+    Apply = fun(Version, Index, Time, Command, State) ->
+        imboy_journal_wal_machine:apply(
+            #{machine_version => Version, index => Index, system_time => Time}, Command, State
+        )
+    end,
+    S0 = imboy_journal_wal_machine:init(#{
+        name => test, required_consumers => [<<"pg">>, <<"search">>], max_events => 1
+    }),
+    Start = 1000,
+    End = Start + 3600000,
+    Pg = {checkpoint, <<"pg">>, Partition, 1},
+    Search = {checkpoint, <<"search">>, Partition, 1},
+    Sweep = {reclaim_expired_c2c, Partition},
+    {Old, {ok, committed, _, _, 1}} = Apply(28, 1, Start, {append, Event}, S0),
+    {OldPg, {ok, checkpointed, 1}, []} = Apply(28, 2, Start + 1, Pg, Old),
+    {OldDone, {ok, checkpointed, 1}, _} = Apply(28, 3, Start + 2, Search, OldPg),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(OldDone)),
+    {OldDone, ok} = Apply(29, 4, Start + 3, {machine_version, 28, 29}, OldDone),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(OldDone)),
+
+    {New, {ok, committed, _, _, 1}} = Apply(29, 1, Start, {append, Event}, S0),
+    {NewPg, {ok, checkpointed, 1}, []} = Apply(29, 2, Start + 1, Pg, New),
+    {NewPg, ok} = Apply(29, 3, End, Sweep, NewPg),
+    ?assertEqual([], imboy_journal_wal_machine:tick(End, NewPg)),
+    {Held, {ok, checkpointed, 1}, []} = Apply(29, 4, Start + 2, Search, NewPg),
+    ?assertEqual([1], imboy_journal_wal_machine:live_indexes(Held)),
+    {ok, #{c2c_replay_until_ms := End}} =
+        imboy_journal_wal_machine:query_event_metadata(<<"c2c-retained">>, Held),
+    Extra = Event#{event_id => <<"c2c-other">>, idempotency_key => <<"c2c-other-key">>},
+    {Held, {error, {capacity_exceeded, event_count}}} = Apply(29, 5, End - 1, {append, Extra}, Held),
+    {Held, ok} = Apply(29, 6, End - 1, Sweep, Held),
+    ?assertEqual([], imboy_journal_wal_machine:tick(End - 1, Held)),
+    ?assertEqual([{append, Sweep, noreply}], imboy_journal_wal_machine:tick(End, Held)),
+    {Reclaimed, ok, [{release_cursor, 7, Reclaimed}]} = Apply(29, 7, End, Sweep, Held),
+    ?assertEqual([], imboy_journal_wal_machine:live_indexes(Reclaimed)),
+    {Reclaimed, {ok, duplicate, _, _, 1}} = Apply(29, 8, End + 1, {append, Event}, Reclaimed),
+    {_, {ok, committed, _, _, 2}} = Apply(29, 9, End + 1, {append, Extra}, Reclaimed).
+
 event(Id, Key, Partition, Payload) ->
     #{
         event_id => Id,
