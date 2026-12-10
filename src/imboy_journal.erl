@@ -1,6 +1,6 @@
 -module(imboy_journal).
 
--export([append_group_device_ack/5]).
+-export([append_group_device_ack/5, c2c_replay_refs/4, append_c2c_device_ack/3, append_c2c_message_ack/3]).
 -export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
 -export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4, group_action_replay_ranges/2, check_group_action_replay/5]).
 
@@ -296,6 +296,65 @@ check_group_delivery_batch(Group, Epoch, #{partition_seq := Seq} = Event, Proofs
     end;
 check_group_delivery_batch(_, _, _, _, _) ->
     {error, invalid_group_delivery_batch}.
+
+%% An exact target event ID is required. A client message ID or a conversation
+%% sequence alone cannot prove which message this device applied.
+-spec append_c2c_device_ack(binary(), map(), timeout_ms()) -> term().
+append_c2c_device_ack(TargetId, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true ->
+            case imboy_journal_c2c_receipt:event(TargetId, Proof) of
+                {ok, Event} ->
+                    append_command_for_server({append_c2c_device_ack, TargetId, Proof, Event}, Event, Timeout);
+                Error -> Error
+            end;
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% Resolve an existing client's wire ID, then recheck the binding in the
+%% ordered append so an intervening conflicting message cannot be confirmed.
+-spec append_c2c_message_ack(binary(), map(), timeout_ms()) -> term().
+append_c2c_message_ack(MsgId, Proof, Timeout)
+  when is_binary(MsgId), byte_size(MsgId) > 0, byte_size(MsgId) =< 40,
+       (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> append_resolved_c2c_ack(MsgId, Proof, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+append_c2c_message_ack(_, _, _) ->
+    {error, invalid_c2c_device_ack}.
+
+append_resolved_c2c_ack(MsgId, Proof, Timeout) ->
+    Started = erlang:monotonic_time(millisecond),
+    case wal_owner_command({c2c_ack_target, MsgId, Proof}, Timeout) of
+        {ok, {ok, Target}, _} ->
+            case imboy_journal_c2c_receipt:event(Target, Proof) of
+                {ok, Event} ->
+                    Command = {append_c2c_message_ack, MsgId, Target, Proof, Event},
+                    case Timeout of
+                        infinity -> append_command_for_server(Command, Event, infinity);
+                        _ ->
+                            Remaining = Timeout - (erlang:monotonic_time(millisecond) - Started),
+                            case Remaining > 0 of
+                                true -> append_command_for_server(Command, Event, Remaining);
+                                false -> {error, timeout}
+                            end
+                    end;
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+%% Return references and the requesting device's confirmation state.
+-spec c2c_replay_refs(map(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+c2c_replay_refs(Proof, After, Limit, Timeout)
+  when is_integer(After), After >= 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({c2c_replay_refs, Proof, After, Limit}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+c2c_replay_refs(_, _, _, _) ->
+    {error, invalid_c2c_replay_request}.
 
 %% Discover replay ranges under the same ordered session fence as delivery.
 -spec group_replay_ranges(map(), timeout_ms()) -> term().

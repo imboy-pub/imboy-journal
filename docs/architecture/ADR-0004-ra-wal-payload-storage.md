@@ -39,6 +39,18 @@ New directories receive a fixed WAL format marker. Previous WAL-marked directori
 - 达到硬容量上限时拒绝新 durable append，不得回收未确认正文。
 - Owner、Lease 和 C2C Cutover 与消息事件共用 Ra 复制状态。
 
+状态机 v29 激活后，新接受的 C2C 消息正文从 Ra 接纳时起保留至少 60 分钟。正文到期且所有必要消费者的 checkpoint 均已越过该消息后，才可回收。空闲分区也参与到期扫描。保留期间正文继续计入容量预算。已被旧版回收的正文无法恢复，v29 激活前的消息沿用原回收规则。
+
+Once machine v29 is active, newly accepted C2C payloads are retained for at least 60 minutes from Ra admission. Reclamation requires both expiry and progress past the message by all required consumers. The expiry sweep includes idle partitions. Retained payloads continue to count against capacity. Payloads already reclaimed by older versions cannot be restored, and messages admitted before v29 keep their previous reclamation rules.
+
+C2C 离线补拉按租户和收件人发现正文引用。索引只记录 v29 下通过有租约的所有权写入，每条在库正文最多一条索引。分页按 Ra 日志位置排序并校验当前会话租约，单页最多 64 条。正文回收时同时移除引用，快照保留仍可重放的引用。
+
+C2C replay discovers payload references by tenant and recipient. Only v29 appends guarded by ownership and a lease enter the index. It holds at most one reference per retained event, pages by Ra log position, checks the current session lease, and returns at most 64 references. Reclamation removes the reference with the body. Snapshots preserve the references still available for replay.
+
+C2C 回执以租户、收件人、设备和原 WAL 事件 ID 唯一标识。Ra 在同一命令中验证当前会话和原事件归属，再写入独立回执。同一设备重试返回原回执；其他设备仍可补拉。同一设备的补拉引用标明是否已确认。回执正文可在消费者追平后回收，去重记录继续保留并占用既有容量预算。
+
+C2C receipts identify a tenant, recipient, device, and exact source WAL event. One Ra command checks the current session and source ownership before appending a receipt. A retry on the same device returns the original receipt, and other devices remain eligible for replay. Replay references indicate confirmation for the requesting device. Consumer progress allows receipt payload reclamation while deduplication records remain within the existing capacity budget.
+
 ## 5. 不变量 / Invariants
 
 1. 一条逻辑消息只有一个 Journal durable append。

@@ -109,6 +109,18 @@ wal_payload_read_and_checkpoint_recovery() ->
         {ok, {ok, duplicate, <<"wal-event-1">>, <<"conversation-1">>, 1}, _} =
             ra:process_command(ServerId, {append, Event1}, 5000),
 
+        Direct = <<"c2c:21:22">>,
+        DirectId = <<"direct-replay">>,
+        DirectEvent = (event(DirectId, <<"direct-replay-key">>, Direct, <<"retained">>))#{
+            event_type => <<"message.c2c.accepted">>
+        },
+        {ok, {ok, committed, DirectId, Direct, 1}, _} =
+            ra:process_command(ServerId, {append, DirectEvent}, 5000),
+        {ok, {ok, checkpointed, 1}, _} =
+            ra:process_command(ServerId, {checkpoint, <<"pg_projector">>, Direct, 1}, 5000),
+        {ok, {ok, [#{event_id := DirectId, payload := <<"retained">>, partition_seq := 1}]}, _} =
+            read_partition_page(ServerId, Direct, 1, 1, 5000),
+
         ok = ra_system:stop(SystemName),
         {ok, _RaPid2} = ra_system:start(SystemConfig),
         {ok, [ServerId], []} =
@@ -128,7 +140,9 @@ wal_payload_read_and_checkpoint_recovery() ->
                 5000
             ),
         {ok, {ok, duplicate, <<"wal-event-2">>, <<"conversation-1">>, 2}, _} =
-            ra:process_command(ServerId, {append, Event2}, 5000)
+            ra:process_command(ServerId, {append, Event2}, 5000),
+        {ok, {ok, [#{event_id := DirectId, payload := <<"retained">>, partition_seq := 1}]}, _} =
+            read_partition_page(ServerId, Direct, 1, 1, 5000)
     after
         _ = try ra_system:stop(SystemName) catch _:_ -> ok end,
         _ = file:del_dir_r(DataDir)

@@ -24,7 +24,8 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 28).
+-define(MACHINE_VERSION, 29).
+-define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
@@ -96,8 +97,8 @@ apply(#{machine_version := V}, {machine_version, Old, V}, State)
     end;
 apply(#{machine_version := 24}, {machine_version, Old, 24}, State) when Old =:= 23 ->
     {backfill_group_action_targets(State), ok};
-apply(#{machine_version := 28}, {machine_version, Old, 28}, State)
-    when is_integer(Old), Old >= 0, Old < 28 ->
+apply(#{machine_version := V}, {machine_version, Old, V}, State)
+    when (V =:= 28 orelse V =:= 29), is_integer(Old), Old >= 0, Old < 28 ->
     {backfill_group_conv_seq(State), ok};
 apply(#{machine_version := V}, {machine_version, Old, V}, State)
     when is_integer(Old), Old >= 0, Old < V, V =< ?MACHINE_VERSION ->
@@ -240,6 +241,19 @@ apply(#{machine_version := V} = Meta,
         Error -> Error
     end,
     control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta, {c2c_ack_target, MsgId, Proof}, State) when V >= 29 ->
+    control_result(Meta, {State, c2c_ack_target(MsgId, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta, {append_c2c_message_ack, MsgId, Target, Proof, Event}, State)
+    when V >= 29 ->
+    case c2c_ack_target(MsgId, Proof, Meta, State) of
+        {ok, Target} -> append_c2c_device_ack(Target, Proof, Event, Meta, State);
+        {ok, _} -> {State, {error, c2c_ack_target_changed}};
+        Error -> {State, Error}
+    end;
+apply(#{machine_version := V} = Meta, {append_c2c_device_ack, Target, Proof, Event}, State) when V >= 29 ->
+    append_c2c_device_ack(Target, Proof, Event, Meta, State);
+apply(#{machine_version := V} = Meta, {c2c_replay_refs, Proof, After, Limit}, State) when V >= 29 ->
+    control_result(Meta, {State, c2c_replay_refs(Proof, After, Limit, Meta, State)});
 apply(#{machine_version := V} = Meta, {group_replay_ranges, Proof}, State) when V >= 22 ->
     Result = group_replay_ranges(Proof, Meta, State),
     control_result(Meta, {State, Result});
@@ -313,6 +327,10 @@ apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
 apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
       {reclaim_expired_group, <<"c2gact:", _/binary>> = Partition}, State)
   when V >= 26, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_c2c, <<"c2c:", _/binary>> = Partition}, State)
+  when V >= 29, is_integer(Now), Now > 0 ->
     reclaim_group_partition(Meta, Partition, Index, State);
 apply(#{machine_version := V, system_time := Now} = Meta, {reclaim_expired_rtc, Partition}, State)
     when V >= 14, is_integer(Now), Now > 0 ->
@@ -408,6 +426,112 @@ append_group(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Event, Stat
     end;
 append_group(_, _, _, _, _, _, State) ->
     {State, {error, invalid_group_append}}.
+
+%% Ra index orders all incoming messages for one recipient, independent of
+%% conversation sequence and without scanning unrelated partitions.
+c2c_replay_refs(#{tenant := Tenant, actor := Actor} = Proof, After, Limit, Meta, State)
+    when is_integer(After), After >= 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            Inbox = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
+            Iterator = gb_trees:iterator_from({Tenant, Actor, After + 1}, Inbox),
+            collect_c2c_refs(Iterator, Proof, Limit, maps:get(idempotency, State), []);
+        Error -> Error
+    end;
+c2c_replay_refs(_, _, _, _, _) ->
+    {error, invalid_c2c_replay_request}.
+
+collect_c2c_refs(Iterator, #{tenant := Tenant, actor := Actor} = Proof, Limit, Dedup, Acc) ->
+    case gb_trees:next(Iterator) of
+        {{Tenant, Actor, _}, _, _} when Limit =:= 0 ->
+            {ok, lists:reverse(Acc), true};
+        {{Tenant, Actor, Index}, #{event_id := Target} = Ref, Rest} ->
+            Id = imboy_journal_c2c_receipt:event_id(Target, Proof),
+            Confirmed = case maps:find(Id, Dedup) of
+                {ok, {Id, {guarded_c2c_ack_v29, _}, _, _}} -> true;
+                _ -> false
+            end,
+            collect_c2c_refs(Rest, Proof, Limit - 1, Dedup,
+                [Ref#{cursor => Index, acknowledged => Confirmed} | Acc]);
+        _ ->
+            {ok, lists:reverse(Acc), false}
+    end.
+
+c2c_ack_target(MsgId, #{tenant := Tenant, actor := Actor} = Proof, Meta, State)
+    when is_binary(MsgId), byte_size(MsgId) > 0, byte_size(MsgId) =< 40 ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            case maps:find({Tenant, Actor, MsgId}, maps:get(c2c_wire_ack_targets, State, #{})) of
+                {ok, ambiguous} -> {error, ambiguous_c2c_ack_target};
+                {ok, Target} -> {ok, Target};
+                error -> {error, c2c_ack_target_unavailable}
+            end;
+        Error -> Error
+    end;
+c2c_ack_target(_, _, _, _) ->
+    {error, invalid_c2c_device_ack}.
+
+%% Keep ambiguity after payload reclamation. There is at most one alias key
+%% per source event already charged to the Journal deduplication budget.
+remember_c2c_wire_target(#{delete_source := {Tenant, _, Sender, Recipient, {c2c, Did}}},
+        #{c2c_inbox_key := {Tenant, Recipient, _}, event_id := Target}, Event, State) ->
+    case imboy_journal_c2c_receipt:wire_message_id(Event, Sender, Recipient, Did) of
+        {ok, MsgId} ->
+            Key = {Tenant, Recipient, MsgId},
+            Targets = maps:get(c2c_wire_ack_targets, State, #{}),
+            Binding = case maps:get(Key, Targets, Target) of
+                Target -> Target;
+                _ -> ambiguous
+            end,
+            State#{c2c_wire_ack_targets => Targets#{Key => Binding}};
+        error -> State
+    end;
+remember_c2c_wire_target(_, _, _, State) ->
+    State.
+
+append_c2c_device_ack(Target, Proof, Event, Meta, State) ->
+    case imboy_journal_c2c_receipt:event(Target, Proof) of
+        {ok, #{event_id := Id, partition_key := Partition} = Event} ->
+            case imboy_journal_lease:check(session, Proof, Meta, State) of
+                ok -> check_c2c_receipt_target(Target, Proof, Event, Id, Partition, Meta, State);
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_c2c_device_ack}}
+    end.
+
+check_c2c_receipt_target(Target, #{tenant := Tenant, actor := Actor}, Event, Id, Partition, Meta, State) ->
+    case maps:find(Id, maps:get(idempotency, State)) of
+        {ok, {Id, {guarded_c2c_ack_v29, Hash}, Partition, Seq}} ->
+            {State, compare_fingerprint(29, Event, {canonical_etf_v1, Hash},
+                {ok, duplicate, Id, Partition, Seq})};
+        {ok, _} ->
+            {State, {error, c2c_receipt_conflict}};
+        error ->
+            case maps:find(Target, maps:get(events, State)) of
+                {ok, #{c2c_inbox_key := {Tenant, Actor, Index}}} ->
+                    append_indexed_c2c_receipt({Tenant, Actor, Index}, Target, Event, Meta, State);
+                _ -> {State, {error, c2c_delivery_denied}}
+            end
+    end.
+
+append_indexed_c2c_receipt(Key, Target, Event, Meta, State) ->
+    Inbox = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
+    case gb_trees:lookup(Key, Inbox) of
+        {value, #{event_id := Target}} ->
+            case validate_event(Event, State) of
+                ok -> append_valid_event(Meta#{c2c_receipt => true}, Event, State);
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, c2c_delivery_denied}}
+    end.
+
+remember_c2c_replay(#{c2c_inbox_key := Key, event_id := Id, partition_key := Partition,
+                     partition_seq := Seq}, State) ->
+    Inbox = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
+    Ref = #{event_id => Id, partition_key => Partition, partition_seq => Seq},
+    State#{c2c_replay_inbox => gb_trees:insert(Key, Ref, Inbox)};
+remember_c2c_replay(_, State) ->
+    State.
 
 group_replay_ranges(#{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
     case imboy_journal_lease:check(session, Proof, Meta, State) of
@@ -953,7 +1077,8 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
     case (reserved_leave_event(Event) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
           (V >= 24 andalso reserved_group_action(Event)) orelse
-          (V >= 27 andalso reserved_s2c_event(Event))) of
+          (V >= 27 andalso reserved_s2c_event(Event)) orelse
+          (V >= 29 andalso imboy_journal_c2c_receipt:reserved(Event))) of
         true -> {State, {error, authorization_required}};
         false -> append_valid_event(Meta, Event, State)
     end;
@@ -1191,10 +1316,15 @@ group_reclaim_tick(Now, State) ->
         false ->
             case gb_sets:smallest(Queue) of
                 {Until, Partition} when Until =< Now ->
-                    [{append, {reclaim_expired_group, Partition}, noreply}];
+                    [{append, reclaim_expired_command(Partition), noreply}];
                 _ -> []
             end
     end.
+
+reclaim_expired_command(<<"c2c:", _/binary>> = Partition) ->
+    {reclaim_expired_c2c, Partition};
+reclaim_expired_command(Partition) ->
+    {reclaim_expired_group, Partition}.
 
 rtc_reclaim_tick(Now, State) ->
     Tracked = maps:get(rtc_retention, State, #{}),
@@ -1314,13 +1444,14 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             %% the action lane invents) collide the moment an action lands between
             %% two messages, so the machine becomes the single allocator.
             {Metadata, ConvState} = declare_group_conv_seq(Version, Meta, Event, Metadata0, State),
-            Stored = group_replay_metadata(Version, Meta, Metadata),
+            ReplayMetadata = case Version >= 29 of
+                true -> maps:remove(c2c_inbox_key, Metadata);
+                false -> Metadata
+            end,
+            Stored = group_replay_metadata(Version, Meta, ReplayMetadata),
             Events = maps:put(EventId, Stored, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
-            StoredFingerprint = case maps:get(s2c_action,Meta,false) of
-                true -> {guarded_delete_v27,EventHash};
-                false -> Fingerprint
-            end,
+            StoredFingerprint = stored_fingerprint(Meta, EventHash, Fingerprint),
             UpdatedIdempotency = maps:put(
                 IdemKey, {EventId, StoredFingerprint, Partition, Seq}, Idempotency
             ),
@@ -1337,16 +1468,35 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
                 partition_seq => maps:put(Partition, Seq, Seqs),
                 partition_index => maps:put(Partition, UpdatedEntries, PartitionIndex)
             },
-            State2 = case Version >= 24 of
-                true -> record_group_action_target(Stored, prior_group_accepted_at(Stored), State1);
+            Indexed = case Version >= 29 of
+                true -> remember_c2c_wire_target(Meta, Stored, Event, remember_c2c_replay(Stored, State1));
                 false -> State1
+            end,
+            State2 = case Version >= 24 of
+                true -> record_group_action_target(Stored, prior_group_accepted_at(Stored), Indexed);
+                false -> Indexed
             end,
             maybe_release_cursor(
                 RaftIndex, State2, {ok, committed, EventId, Partition, Seq}
             )
     end.
 
+stored_fingerprint(#{s2c_action := true}, Hash, _) -> {guarded_delete_v27, Hash};
+stored_fingerprint(#{c2c_receipt := true}, Hash, _) -> {guarded_c2c_ack_v29, Hash};
+stored_fingerprint(_, _, Fingerprint) -> Fingerprint.
+
+%% Only the guarded C2C append can create a recipient index entry.
+group_replay_metadata(V, #{system_time := Now, index := Index,
+                          delete_source := {Tenant, _, _, Recipient, {c2c, _}}},
+        #{event_type := <<"message.c2c.accepted">>, partition_key := <<"c2c:", _/binary>>} = Metadata)
+  when V >= 29, is_integer(Now), Now > 0 ->
+    Metadata#{c2c_replay_until_ms => Now + ?C2C_REPLAY_WINDOW_MS,
+              c2c_inbox_key => {Tenant, Recipient, Index}};
 %% Retention starts at ordered Ra admission, independent of client timestamps.
+group_replay_metadata(V, #{system_time := Now},
+        #{event_type := <<"message.c2c.accepted">>, partition_key := <<"c2c:", _/binary>>} = Metadata)
+  when V >= 29, is_integer(Now), Now > 0 ->
+    Metadata#{c2c_replay_until_ms => Now + ?C2C_REPLAY_WINDOW_MS};
 group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.accepted">>} = Metadata)
   when V >= 21, is_integer(Now) ->
     Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS};
@@ -1576,6 +1726,14 @@ decode_append_commands(
 ) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
+    [{append_c2c_message_ack, _MsgId, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_c2c_device_ack, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
     [{append_group_device_ack, _Group, _Epoch, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
     Acc
@@ -1609,10 +1767,7 @@ checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State)
                     ),
                     State1 = State#{checkpoints => Checkpoints},
                     {Pruned, Reclaimed} = reclaim_partition(Meta, Partition, State1),
-                    State2 = case maps:get(machine_version, Meta, 0) >= 23 of
-                        true -> schedule_group_reclaim(Partition, Pruned);
-                        false -> Pruned
-                    end,
+                    State2 = schedule_checkpoint_reclaim(Meta, Partition, Pruned),
                     Effects = case Reclaimed of
                         true -> [{release_cursor, maps:get(index, Meta), State2}];
                         false -> []
@@ -1632,7 +1787,7 @@ reclaim_partition(Meta, Partition, State) ->
 %% has projected and what the replay window has released, then keep the timer.
 reclaim_group_partition(Meta, Partition, Index, State) ->
     {Pruned, Reclaimed} = reclaim_partition(Meta, Partition, State),
-    Next = schedule_group_reclaim(Partition, Pruned),
+    Next = schedule_checkpoint_reclaim(Meta, Partition, Pruned),
     case Reclaimed of
         true -> {Next, ok, [{release_cursor, Index, Next}]};
         false -> {Next, ok}
@@ -1645,6 +1800,14 @@ projected_through(Partition, State) ->
             Checkpoints = maps:get(checkpoints, State),
             lists:min([maps:get({Consumer, Partition}, Checkpoints, 0) || Consumer <- Required])
     end.
+
+schedule_checkpoint_reclaim(#{machine_version := V}, <<"c2c:", _/binary>> = Partition, State)
+    when V >= 29 ->
+    schedule_reclaim(Partition, State);
+schedule_checkpoint_reclaim(#{machine_version := V}, Partition, State) when V >= 23 ->
+    schedule_group_reclaim(Partition, State);
+schedule_checkpoint_reclaim(_, _, State) ->
+    State.
 
 %% One deadline per eligible group. The leader tick need only inspect the
 %% earliest deadline; Ra still checks the live projection and clock on apply.
@@ -1681,15 +1844,23 @@ group_reclaim_deadline(Partition, State) ->
         false ->
             {Seq, {Id, _}} = gb_trees:smallest(Index),
             case Seq =< projected_through(Partition, State) of
-                true -> {ok, maps:get(group_replay_until_ms, maps:get(Id, maps:get(events, State)), 0)};
+                true -> {ok, maps:get(replay_deadline_key(Partition), maps:get(Id, maps:get(events, State)), 0)};
                 false -> none
             end
     end.
 
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2c:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 29, is_integer(Now), Now > 0 ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"c2c:", _/binary>>, _, _) when V >= 29 ->
+    0;
 group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2g:", _/binary>> = Partition,
         SafeThrough, State) when V >= 21, is_integer(Now) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
-    group_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State), Now, SafeThrough);
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
 group_reclaim_limit(#{machine_version := V}, <<"c2g:", _/binary>>, _, _) when V >= 21 ->
     0;
 %% PG30-C2G-ACTION-REPLAY: the action lane keeps the same bounded retention as the
@@ -1698,30 +1869,41 @@ group_reclaim_limit(#{machine_version := V}, <<"c2g:", _/binary>>, _, _) when V 
 group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2gact:", _/binary>> = Partition,
         SafeThrough, State) when V >= 26, is_integer(Now) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
-    group_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State), Now, SafeThrough);
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
 group_reclaim_limit(#{machine_version := V}, <<"c2gact:", _/binary>>, _, _) when V >= 26 ->
     0;
 group_reclaim_limit(_, _, SafeThrough, _) ->
     SafeThrough.
 
-group_reclaim_prefix(Iterator, Events, Now, SafeThrough) ->
+replay_reclaim_prefix(Iterator, Events, DeadlineKey, Now, SafeThrough) ->
     case gb_trees:next(Iterator) of
         {Seq, {Id, _}, Rest} when Seq =< SafeThrough ->
-            case maps:get(group_replay_until_ms, maps:get(Id, Events), 0) > Now of
+            case maps:get(DeadlineKey, maps:get(Id, Events), 0) > Now of
                 true -> Seq - 1;
-                false -> group_reclaim_prefix(Rest, Events, Now, SafeThrough)
+                false -> replay_reclaim_prefix(Rest, Events, DeadlineKey, Now, SafeThrough)
             end;
         _ ->
             SafeThrough
     end.
+
+replay_deadline_key(<<"c2c:", _/binary>>) ->
+    c2c_replay_until_ms;
+replay_deadline_key(_) ->
+    group_replay_until_ms.
 
 reclaim_through(_Partition, 0, State) ->
     {State, false};
 reclaim_through(Partition, ThroughSeq, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events0 = maps:get(events, State),
-    {Index1, Events1, CountRemoved, BytesRemoved} =
-        reclaim_index_through(ThroughSeq, Index, Events0, 0, 0),
+    Inbox0 = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
+    {Index1, Events1, Inbox1, CountRemoved, BytesRemoved} =
+        reclaim_index_through(ThroughSeq, Index, Events0, Inbox0, 0, 0),
+    Next = case Inbox1 =:= Inbox0 of
+        true -> State;
+        false -> State#{c2c_replay_inbox => Inbox1}
+    end,
     PartitionIndex0 = maps:get(partition_index, State),
     PartitionIndex1 = case gb_trees:is_empty(Index1) of
         true -> maps:remove(Partition, PartitionIndex0);
@@ -1732,7 +1914,7 @@ reclaim_through(Partition, ThroughSeq, State) ->
         Partition, fun(Current) -> erlang:max(Current, ThroughSeq) end,
         ThroughSeq, Reclaimed0
     ),
-    {State#{
+    {Next#{
         events => Events1,
         partition_index => PartitionIndex1,
         reclaimed_through => Reclaimed1,
@@ -1740,15 +1922,15 @@ reclaim_through(Partition, ThroughSeq, State) ->
         pending_payload_bytes => maps:get(pending_payload_bytes, State) - BytesRemoved
     }, CountRemoved > 0}.
 
-reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
+reclaim_index_through(ThroughSeq, Index, Events, Inbox, Count, Bytes) ->
     case gb_trees:is_empty(Index) of
         true ->
-            {Index, Events, Count, Bytes};
+            {Index, Events, Inbox, Count, Bytes};
         false ->
             {SmallestSeq, _} = gb_trees:smallest(Index),
             case SmallestSeq =< ThroughSeq of
                 false ->
-                    {Index, Events, Count, Bytes};
+                    {Index, Events, Inbox, Count, Bytes};
                 true ->
                     {_Seq, {EventId, _RaIndex}, Index1} = gb_trees:take_smallest(Index),
                     case maps:take(EventId, Events) of
@@ -1757,14 +1939,23 @@ reclaim_index_through(ThroughSeq, Index, Events, Count, Bytes) ->
                                 ThroughSeq,
                                 Index1,
                                 Events1,
+                                remove_c2c_replay(Metadata, Inbox),
                                 Count + 1,
                                 Bytes + maps:get(payload_bytes, Metadata)
                             );
                         error ->
-                            reclaim_index_through(ThroughSeq, Index1, Events, Count, Bytes)
+                            reclaim_index_through(ThroughSeq, Index1, Events, Inbox, Count, Bytes)
                     end
             end
     end.
+
+remove_c2c_replay(#{c2c_inbox_key := Key, event_id := Id}, Inbox) ->
+    case gb_trees:lookup(Key, Inbox) of
+        {value, #{event_id := Id}} -> gb_trees:delete(Key, Inbox);
+        _ -> Inbox
+    end;
+remove_c2c_replay(_, Inbox) ->
+    Inbox.
 
 -spec query_event_metadata(binary(), map()) -> {ok, map()} | error.
 query_event_metadata(EventId, State) ->

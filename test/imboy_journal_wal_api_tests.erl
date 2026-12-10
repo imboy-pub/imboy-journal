@@ -52,6 +52,7 @@ wal_machine_is_available_through_public_api() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         lease_append_uses_ra_admission_time(),
+        {Target, AckProof, AckId, AckPartition} = c2c_receipt_before_restart(),
         Rtc = rtc_append_before_restart(),
         owner_before_restart(),
         stop_supervisor(Sup1),
@@ -63,6 +64,11 @@ wal_machine_is_available_through_public_api() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         owner_after_restart(),
+        {ok, {ok, [#{event_id := Target, acknowledged := true}], false}, _} =
+            imboy_journal:c2c_replay_refs(AckProof, 0, 8, 5000),
+        {ok, {ok, duplicate, AckId, AckPartition, 1}, _} =
+            imboy_journal:append_c2c_device_ack(Target, AckProof, 5000),
+        c2c_wire_id_collision(AckProof, Target),
         {ok, {ok, Rtc}, _} = imboy_journal:get_event(<<"rtc-api-signal">>),
         stop_supervisor(Sup2),
         ok = ra_system:stop(SystemName),
@@ -159,8 +165,8 @@ lease_append_uses_ra_admission_time() ->
     Now = erlang:system_time(millisecond),
     Proof = Identity#{aud => c2c_send, versions => Versions,
                       issued_at_ms => Now, expires_at_ms => Now + 60000},
-    Event = (event(<<"leased">>, <<"leased">>))#{partition_key => P, producer_id => <<"101">>,
-                                                 event_type => <<"message.c2c.accepted">>},
+    Target = <<"c2c:101:2:D1:6:leased">>,
+    Event = c2c_wire_event(Target, D, P),
     %% None of the public payload write paths may bypass leader admission.
     ok = application:set_env(imboy_journal, disk_guard_enabled, true),
     try
@@ -168,19 +174,19 @@ lease_append_uses_ra_admission_time() ->
         ?assertEqual({error, disk_guard_unavailable}, imboy_journal:append_if_owner(Event, 1, 5000)),
         ?assertEqual({error, disk_guard_unavailable},
                      imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000)),
-        {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased">>)
+        {ok, {error, not_found}, _} = imboy_journal:get_event(Target)
     after
         ok = application:set_env(imboy_journal, disk_guard_enabled, false)
     end,
-    {ok, {ok, committed, <<"leased">>, P, 1}, _} =
+    {ok, {ok, committed, Target, P, 1}, _} =
         imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
     %% Lost response / same idempotency key returns the original committed receipt.
-    {ok, {ok, duplicate, <<"leased">>, P, 1}, _} =
+    {ok, {ok, duplicate, Target, P, 1}, _} =
         imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
     %% A later revocation is ordered after the committed append. It cannot
     %% erase that receipt, but it fences any new message using the stale proof.
     {ok, ok, _} = imboy_journal:set_lease_fence({relation,T,101,202}, 2, revoked, 5000),
-    {ok, {ok, duplicate, <<"leased">>, P, 1}, _} =
+    {ok, {ok, duplicate, Target, P, 1}, _} =
         imboy_journal:append_if_owner_and_lease(Event, 1, Proof, 5000),
     NewEvent = Event#{event_id => <<"leased-after-revoke">>,
                       idempotency_key => <<"leased-after-revoke">>},
@@ -193,8 +199,75 @@ lease_append_uses_ra_admission_time() ->
         imboy_journal:append_if_owner_and_lease(ExpiredEvent, 1, ExpiredProof, 5000),
     {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased-after-revoke">>),
     {ok, {error, not_found}, _} = imboy_journal:get_event(<<"leased-expired">>),
-    {ok, {ok, [#{event_id := <<"leased">>, partition_seq := 1}]}, _} =
+    {ok, {ok, [#{event_id := Target, partition_seq := 1}]}, _} =
         imboy_journal:read_partition_page(P, 1, 10, 5000).
+
+c2c_receipt_before_restart() ->
+    T = <<"tenant-A">>, Target = <<"c2c:101:2:D1:6:leased">>,
+    First = session_proof(T, 202, <<"phone">>),
+    Second = session_proof(T, 202, <<"desktop">>),
+    Sender = session_proof(T, 101, <<"D1">>),
+    OtherTenant = session_proof(<<"other">>, 202, <<"phone">>),
+    {ok, {error, c2c_delivery_denied}, _} =
+        imboy_journal:append_c2c_device_ack(Target, Sender, 5000),
+    {ok, {error, c2c_delivery_denied}, _} =
+        imboy_journal:append_c2c_device_ack(Target, OtherTenant, 5000),
+    {ok, {error, c2c_delivery_denied}, _} =
+        imboy_journal:append_c2c_device_ack(<<"unknown">>, First, 5000),
+    Now = erlang:system_time(millisecond),
+    Expired = First#{issued_at_ms := Now - 60000, expires_at_ms := Now - 1},
+    {ok, {error, lease_expired}, _} =
+        imboy_journal:append_c2c_device_ack(Target, Expired, 5000),
+    {ok, #{event_id := Id, partition_key := ReceiptPartition} = Event} =
+        imboy_journal_c2c_receipt:event(Target, First),
+    {ok, {error, authorization_required}, _} = imboy_journal:append(Event, 5000),
+    {ok, {error, c2c_ack_target_unavailable}, _} =
+        imboy_journal:append_c2c_message_ack(<<"unknown">>, First, 5000),
+    {ok, {ok, committed, Id, ReceiptPartition, 1}, _} =
+        imboy_journal:append_c2c_message_ack(<<"leased">>, First, 5000),
+    {ok, {ok, duplicate, Id, ReceiptPartition, 1}, _} =
+        imboy_journal:append_c2c_message_ack(<<"leased">>, First, 5000),
+    {ok, {ok, #{partition_seq := 1, event_type := <<"sync.c2c_device_ack.v1">>}}, _} =
+        imboy_journal:get_event(Id, 5000),
+    {ok, {ok, checkpointed, 1}, _} =
+        imboy_journal:checkpoint(<<"pg_projector">>, ReceiptPartition, 1, 5000),
+    {ok, {error, not_found}, _} = imboy_journal:get_event(Id, 5000),
+    {ok, {ok, [#{event_id := Target, acknowledged := false}], false}, _} =
+        imboy_journal:c2c_replay_refs(Second, 0, 8, 5000),
+    {ok, ok, _} =
+        imboy_journal:set_lease_fence({device, T, 202, <<"desktop">>}, 2, revoked, 5000),
+    {ok, {error, lease_fence_mismatch}, _} =
+        imboy_journal:append_c2c_device_ack(Target, Second, 5000),
+    {Target, First, Id, ReceiptPartition}.
+
+c2c_wire_id_collision(#{tenant := T} = Recipient, Original) ->
+    P = <<"c2c:101:202">>,
+    {ok, ok, _} = imboy_journal:set_lease_fence({relation,T,101,202}, 3, active, 5000),
+    Id = <<"c2c:101:2:D2:6:leased">>,
+    Identity = #{tenant => T, actor => 101, subject => 202, device => <<"D2">>, session => <<"S1">>},
+    {ok, {ok, Versions}, _} = imboy_journal:ensure_lease_versions(c2c_send, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Send = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000},
+    {ok, {ok, committed, Id, P, 2}, _} =
+        imboy_journal:append_if_owner_and_lease(c2c_wire_event(Id, <<"D2">>, P), 1, Send, 5000),
+    {ok, {error, ambiguous_c2c_ack_target}, _} =
+        imboy_journal:append_c2c_message_ack(<<"leased">>, Recipient, 5000),
+    {ok, Server} = imboy_journal:server_id(),
+    {ok, Receipt} = imboy_journal_c2c_receipt:event(Original, Recipient),
+    {ok, {error, ambiguous_c2c_ack_target}, _} = ra:process_command(Server,
+        {append_c2c_message_ack, <<"leased">>, Original, Recipient, Receipt}, 5000).
+
+c2c_wire_event(Id, Device, Partition) ->
+    (event(Id, Id))#{partition_key => Partition, producer_id => <<"101">>,
+        event_type => <<"message.c2c.accepted">>, payload => iolist_to_binary(json:encode(
+            #{<<"from_id">> => 101, <<"to_id">> => 202, <<"sender_did">> => Device,
+              <<"msg_id">> => <<"leased">>}))}.
+
+session_proof(Tenant, Actor, Device) ->
+    Identity = #{tenant => Tenant, actor => Actor, device => Device, session => <<"S1">>},
+    {ok, {ok, Versions}, _} = imboy_journal:ensure_lease_versions(session, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Identity#{aud => session, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000}.
 
 owner_before_restart() ->
     P = <<"owned">>,
