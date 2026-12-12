@@ -325,3 +325,124 @@ rtc_retained_event(Id, Part, Key, At, Expiry) ->
             <<"action">> => <<"offer">>, <<"digest">> => binary:copy(<<"D">>, 64),
             <<"transition_at">> => At, <<"call_expires_at">> => Expiry
         }))}.
+
+enterprise_c2c_authority_and_append_are_atomic_test() ->
+    Meta = #{machine_version => 50, index => 15, system_time => 1000},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    {S1, ok} = Apply({enterprise_nonce_cutover, ?T, {begin_import, 1, 0}}, new_state()),
+    {S2, ok} = Apply({enterprise_nonce_cutover, ?T, {ready, 1}}, S1),
+    Key = <<"grant">>,
+    Grant = <<"encrypted">>,
+    Fence = <<"enterprise-source-authority:application:1">>,
+    {S3, ok} = Apply({expiring_grant, ?T, {put, Key, missing, 1900, Grant}}, S2),
+    {S4, ok} = Apply({revision_fence, ?T, {prepare, Fence, 1, <<>>}}, S3),
+    {S5, ok} = Apply({revision_fence, ?T, {resolve, Fence, 1, <<1>>}}, S4),
+    Credential = <<"enterprise-credential-authority:application:2">>,
+    {S6, ok} = Apply({revision_fence, ?T, {prepare, Credential, 1, <<>>}}, S5),
+    {S7, ok} = Apply({revision_fence, ?T, {resolve, Credential, 1, <<1>>}}, S6),
+    Org = <<"organization-lifecycle:3">>,
+    {S8, ok} = Apply({revision_fence, ?T, {prepare, Org, 1, <<>>}}, S7),
+    {S9, ok} = Apply({revision_fence, ?T, {resolve, Org, 1, <<"active">>}}, S8),
+    Directory = <<"enterprise-application-directory:1">>,
+    {S10, ok} = Apply({revision_fence, ?T, {prepare, Directory, 1, <<>>}}, S9),
+    {NoReceiptEpoch, ok} = Apply({revision_fence, ?T, {resolve, Directory, 1, <<"mapping-v1">>}}, S10),
+    Response = #{resource_id => null, response_code => 200, response_body => <<"original-response">>},
+    Receipt = #{key => <<"enterprise-message-idempotency:v1:", 3:256>>, digest => <<4:256>>,
+        ttl_ms => 86400000, response => Response},
+    Authority = #{credential_domain => application, organization_id => 3, organization_selection => explicit, receipt => Receipt, receipt_epoch => 7, nonce_epoch => 1, grant_key => Key, grant_digest => crypto:hash(sha256, Grant),
+        nonce_key => <<"enterprise-nonce:v1:", 1:256>>, signed_at_ms => 1000,
+        authority_revisions => [{Fence, 1, <<1>>}, {Credential, 1, <<1>>}, {Org, 1, <<"active">>}, {Directory, 1, <<"mapping-v1">>}]},
+    Command = {append_enterprise_c2c, 99, proof(), Authority, ?E},
+    {NoReceiptEpoch, {error, enterprise_receipt_not_ready}} = Apply(Command, NoReceiptEpoch),
+    {Importing, ok} = Apply({enterprise_receipt_cutover, ?T, {begin_import, 7, 0, <<0:256>>}}, NoReceiptEpoch),
+    {Importing, {error, enterprise_receipt_not_ready}} = Apply(Command, Importing),
+    {Ready, ok} = Apply({enterprise_receipt_cutover, ?T, {ready, 7}}, Importing),
+    {Ready, {error, enterprise_receipt_not_ready}} =
+        Apply({append_enterprise_c2c, 99, proof(), Authority#{receipt_epoch := 8}, ?E}, Ready),
+    {Ready, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 49}, Command, Ready),
+    {Ready, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 51}, Command, Ready),
+    {Ready, {error, unsupported_command}} =
+        Apply({append_enterprise_c2c_bound, 99, proof(), Authority, ?E}, Ready),
+    Partial = Authority#{authority_revisions := [{Fence, 1, <<1>>}]},
+    {Ready, {error, invalid_enterprise_authority}} =
+        Apply({append_enterprise_c2c, 99, proof(), Partial, ?E}, Ready),
+    TooEarly = Authority#{signed_at_ms := 301001},
+    {_, {error, invalid_credential}} =
+        Apply({append_enterprise_c2c, 99, proof(), TooEarly, ?E}, Ready),
+    {Rejected, {error, partition_owner_mismatch}} =
+        Apply({append_enterprise_c2c, 98, proof(), Authority, ?E}, Ready),
+    {Rejected, {error, nonce_replayed}} = Apply(Command, Rejected),
+    RetryRejected = Authority#{nonce_key := <<"enterprise-nonce:v1:", 9:256>>},
+    {_, {ok, committed, Response, {<<"e1">>, ?P, 1}}} =
+        Apply({append_enterprise_c2c, 99, proof(), RetryRejected, ?E}, Rejected),
+    Implicit = Authority#{organization_selection := implicit},
+    {Ready, {error, invalid_enterprise_authority}} =
+        Apply({append_enterprise_c2c, 99, proof(), Implicit, ?E}, Ready),
+    GlobalKey = <<"enterprise-directory-organization-availability">>,
+    {GlobalPending, ok} = Apply({revision_fence, ?T, {prepare, GlobalKey, 1, <<>>}}, Ready),
+    {GlobalReady, ok} = Apply({revision_fence, ?T, {resolve, GlobalKey, 1, <<"organization-availability-v1">>}}, GlobalPending),
+    ImplicitWitness = Implicit#{authority_revisions := maps:get(authority_revisions, Authority) ++
+        [{GlobalKey, 1, <<"organization-availability-v1">>}]},
+    {ImplicitCommitted, {ok, committed, Response, {<<"e1">>, ?P, 1}}} =
+        Apply({append_enterprise_c2c, 99, proof(), ImplicitWitness, ?E}, GlobalReady),
+    {AvailabilityChanging, ok} = Apply({revision_fence, ?T, {prepare, GlobalKey, 2, <<>>}}, ImplicitCommitted),
+    {AvailabilityChanging, {error, enterprise_authority_stale}} = Apply(
+        {append_enterprise_c2c, 99, proof(), ImplicitWitness#{nonce_key := <<"enterprise-nonce:v1:", 11:256>>}, ?E},
+        AvailabilityChanging),
+    {Committed, {ok, committed, Response, {<<"e1">>, ?P, 1}}} = Apply(Command, Ready),
+    Original = ?E,
+    Other = Original#{event_id := <<"e2">>, idempotency_key := <<"m2">>},
+    {Committed, {error, nonce_replayed}} =
+        Apply({append_enterprise_c2c, 99, proof(), Authority, Other}, Committed),
+    NewNonce = Authority#{nonce_key := <<"enterprise-nonce:v1:", 2:256>>},
+    {Retried, {ok, duplicate, Response}} =
+        Apply({append_enterprise_c2c, 99, proof(), NewNonce, ?E}, Committed),
+    {Revoking, ok} = Apply({revision_fence, ?T, {prepare, Fence, 2, <<>>}}, Ready),
+    {Revoking, {error, enterprise_authority_stale}} = Apply(Command, Revoking),
+    Conflicting = NewNonce#{nonce_key := <<"enterprise-nonce:v1:", 3:256>>,
+        receipt := Receipt#{digest := <<5:256>>}},
+    {AfterConflict, {error, idempotency_conflict}} =
+        Apply({append_enterprise_c2c, 99, proof(), Conflicting, Other}, Retried),
+    WrongOwner = NewNonce#{nonce_key := <<"enterprise-nonce:v1:", 4:256>>},
+    {AfterWrongOwner, {error, partition_owner_mismatch}} =
+        Apply({append_enterprise_c2c, 98, proof(), WrongOwner, ?E}, AfterConflict),
+    ExpiredLease = (proof())#{expires_at_ms := 1000},
+    FreshNonce = NewNonce#{nonce_key := <<"enterprise-nonce:v1:", 5:256>>},
+    {AfterExpiredLease, {error, lease_expired}} =
+        Apply({append_enterprise_c2c, 99, ExpiredLease, FreshNonce, ?E}, AfterWrongOwner),
+    {CommittedRevoking, ok} = Apply({revision_fence, ?T, {prepare, Fence, 2, <<>>}}, AfterExpiredLease),
+    {CommittedRevoking, {error, enterprise_authority_stale}} = Apply(Command, CommittedRevoking),
+    {OrgPending, ok} = Apply({revision_fence, ?T, {prepare, Org, 2, <<>>}}, Committed),
+    {OrgInactive, ok} = Apply({revision_fence, ?T, {resolve, Org, 2, <<"inactive">>}}, OrgPending),
+    {NewDirectory, ok} = Apply({revision_fence, ?T, {prepare, Directory, 2, <<>>}}, Committed),
+    {NewDirectory, {error, enterprise_authority_stale}} =
+        Apply({append_enterprise_c2c, 99, proof(), NewNonce, ?E}, NewDirectory),
+    {OrgInactive, {error, enterprise_authority_stale}} =
+        Apply({append_enterprise_c2c, 99, proof(), NewNonce, ?E}, OrgInactive),
+    Short = Authority#{receipt := Receipt#{ttl_ms := 1}},
+    {ShortCommitted, {ok, committed, Response, {<<"e1">>, ?P, 1}}} =
+        Apply({append_enterprise_c2c, 99, proof(), Short, ?E}, Ready),
+    Later = Meta#{system_time := 1002, index := 16},
+    LaterAuthority = NewNonce#{receipt := Receipt#{digest := <<6:256>>}},
+    {_, {ok, committed, Response, {<<"e2">>, ?P, 2}}} =
+        imboy_journal_wal_machine:apply(Later,
+            {append_enterprise_c2c, 99, proof(), LaterAuthority, Other}, ShortCommitted).
+
+enterprise_long_lease_is_versioned_and_keeps_revocation_test() ->
+    Identity = (identity())#{device := <<"enterprise-http:v1">>},
+    {State, {ok, Versions}} = imboy_journal_lease:ensure_versions(c2c_send, Identity, initial()),
+    Issued = 1000,
+    Lease = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Issued,
+        expires_at_ms => Issued + 3600000},
+    Meta = #{machine_version => 51, enterprise_bound_lease => true, system_time => Issued + 3000000},
+    ?assertEqual(ok, imboy_journal_lease:check(c2c_send, Lease, Meta, State)),
+    ?assertEqual({error, invalid_lease_proof}, imboy_journal_lease:check(
+        c2c_send, Lease, Meta#{machine_version := 50}, State)),
+    ?assertEqual({error, invalid_lease_proof}, imboy_journal_lease:check(
+        c2c_send, Lease, maps:remove(enterprise_bound_lease, Meta), State)),
+    ?assertEqual({error, lease_expired}, imboy_journal_lease:check(
+        c2c_send, Lease, Meta#{system_time := Issued + 3600000}, State)),
+    {Revoked, ok} = imboy_journal_lease:publish({user, ?T, 101}, maps:get(actor, Versions) + 1, revoked, State),
+    ?assertEqual({error, lease_fence_mismatch}, imboy_journal_lease:check(c2c_send, Lease, Meta, Revoked)).

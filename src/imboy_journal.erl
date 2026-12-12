@@ -1,15 +1,20 @@
 -module(imboy_journal).
+-export([cs_legacy_reservation/4, cs_conversation_replay/3, cs_response_state/4, cs_conversation_response/3]).
+-export([append_cs_widget_event/3, cs_widget_receipt/3, cs_widget_replay/3, cs_widget_response/3]).
+-export([append_cs_device_ack/3, verify_cs_device_ack/2]).
 -export([peer_leave_status/8]).
--export([append_fenced_event/3, fenced_event_id/4, fenced_event_partition/2, verify_fenced_event/2]).
+-export([append_fenced_event/3, fenced_event_receipt/3, fenced_event_id/4, fenced_event_id_for_request/2, fenced_event_partition/2, verify_fenced_event/2]).
 
 -export([rejoin_group/9, group_rejoin_context/5, check_group_replay_tenure/5]).
 -export([group_control_ready/1, append_group_alias/6, record_personal_group_scope/4, personal_group_scope_ready/4, check_group_alias_notice/8, group_alias_member_context/3]).
 -export([hold_group_parent_authority/6, publish_group_parent_authority/7, check_group_parent_authority/5, revoke_group_parent_member/8, group_parent_departure_snapshot/7, group_parent_departure_ready/5]).
 -export([supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
--export([append_group_with_sequence/6]).
+-export([append_enterprise_channel/4, channel_audience/3]).
+-export([append_group_with_sequence/6, append_enterprise_group/7, enterprise_group_send_context/4]).
 -export([append_group_role_change/4, group_role_receipt/4, check_group_role_notice/5, bind_parent_group_moderation_roles/5, bind_channel_group_moderation_roles/5, parent_group_moderation_roles_ready/5]).
 -export([append_group_mute/5, append_authorized_group_mute/4, check_group_mute_notice/8, bind_group_moderation_roles/5]).
--export([revision_fence/3, append_c2c_mutation/4, verify_c2c_mutation/2, c2c_read_source_positions/2, c2c_mutation_accepted_at/2, c2c_mutation_replay_refs/4]).
+-export([expiring_grant/3, publish_enterprise_resource/3, reserve_enterprise_nonce/4, enterprise_nonce_cutover/3, enterprise_receipt_cutover/3, claim_external_enterprise_receipt/4, settle_external_enterprise_receipt/4]).
+-export([revision_fence/3, append_c2c_mutation/4, verify_c2c_mutation/2, c2c_read_source_positions/2, c2c_projected_read_source_positions/2, c2c_mutation_accepted_at/2, c2c_mutation_replay_refs/4]).
 -export([due_recipient_hints/2, complete_recipient_hint/3, scheduled_recipient_mutation/6, scheduled_recipient_holds/4]).
 -export([append_recipient/5, append_recipient_at/6, cancel_scheduled_recipient/4, recipient_replay_refs/4, s2c_replay_refs/4, verify_recipient/2]).
 -export([confirmed_c2c_devices/5, append_group_device_ack/5, c2c_replay_refs/4, append_c2c_device_ack/3, append_c2c_message_ack/3]).
@@ -28,6 +33,7 @@
     read_rtc_call/3,
     reclaim_expired_rtc/2,
     append_if_owner_and_lease/4,
+    append_enterprise_c2c/5,
     transition_partition_owner/4,
     partition_owner/2,
     activate_partition_cutover/7,
@@ -50,6 +56,7 @@
     checkpoint_position/2,
     list_partitions/0,
     partition_head/2,
+    fenced_partition_progress/3,
     overview/0,
     health/0,
     health/1,
@@ -134,17 +141,19 @@ append_command_for_server(_Command, _Event, _Timeout) ->
 %% Only a complete retained WAL event equal to the request proves a duplicate.
 append_command(ServerId, Command, Event, Timeout) ->
     Deadline = deadline(Timeout),
+    case admitted_command(ServerId, Command, Deadline, Timeout) of
+        {ok, {error, legacy_idempotency_unverified}, _} = Result ->
+            verify_historical_retry(ServerId, Event, Deadline, Result);
+        Result -> Result
+    end.
+
+admitted_command(ServerId, Command, Deadline, Timeout) ->
     Bytes = erlang:external_size(Command),
     case safe_call(fun() -> ra:consistent_aux(ServerId, {admit, Bytes}, Timeout) end) of
         {ok, ok, Leader} ->
             Remaining = remaining(Deadline),
             case Remaining > 0 of
-                true ->
-                    case safe_call(fun() -> ra:process_command(Leader, Command, Remaining) end) of
-                        {ok, {error, legacy_idempotency_unverified}, _} = Result ->
-                            verify_historical_retry(ServerId, Event, Deadline, Result);
-                        Result -> Result
-                    end;
+                true -> safe_call(fun() -> ra:process_command(Leader, Command, Remaining) end);
                 false -> {timeout, ServerId}
             end;
         {ok, {error, _} = Error, _Leader} -> Error;
@@ -186,6 +195,20 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
         {_, false} -> {error, invalid_lease_proof}
     end;
 append_if_owner_and_lease(_, _, _, _) ->
+    {error, invalid_owner_lease_append}.
+
+%% Authority is constructed by the trusted caller from the verified signed
+%% request and all required resource fences. The device lease is independent.
+-spec append_enterprise_c2c(event(), pos_integer(), map(), map(), timeout_ms()) -> term().
+append_enterprise_c2c(Event, Epoch, Lease, Authority, Timeout)
+    when is_integer(Epoch), Epoch > 0, is_map(Lease), is_map(Authority) ->
+    case {validate(Event), imboy_journal_lease:valid_enterprise_proof(Lease)} of
+        {ok, true} ->
+            append_command_for_server({append_enterprise_c2c_bound, Epoch, Lease, Authority, Event}, Event, Timeout);
+        {{error, _} = Error, _} -> Error;
+        {_, false} -> {error, invalid_lease_proof}
+    end;
+append_enterprise_c2c(_, _, _, _, _) ->
     {error, invalid_owner_lease_append}.
 
 %% Ownership is a routing fence. A minority or an older machine must never
@@ -522,11 +545,18 @@ group_send_context(Group, Epoch, Proof, Timeout) ->
         false -> {error, invalid_lease_proof}
     end.
 
+-spec enterprise_group_send_context(pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+enterprise_group_send_context(Group, Epoch, Proof, Timeout) ->
+    case imboy_journal_lease:valid_enterprise_group_proof(Proof) of
+        true -> wal_owner_command({enterprise_group_send_context, Group, Epoch, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
 %% Authorize delivery of this exact committed event and return its conversation sequence.
 -spec check_group_delivery(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
 check_group_delivery(Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
   when is_integer(Seq), Seq > 0 ->
-    case {validate(maps:remove(partition_seq, Event)), imboy_journal_lease:valid_proof(session, Proof)} of
+    case {validate(maps:without([partition_seq, enterprise_admitted], Event)), imboy_journal_lease:valid_proof(session, Proof)} of
         {ok, true} ->
             wal_owner_command({check_group_delivery, Group, Epoch, Event, Proof}, Timeout);
         {{error, _} = Error, _} -> Error;
@@ -540,7 +570,7 @@ check_group_delivery(_, _, _, _, _) ->
 -spec check_group_delivery_batch(pos_integer(), pos_integer(), event(), [map()], timeout_ms()) -> term().
 check_group_delivery_batch(Group, Epoch, #{partition_seq := Seq} = Event, Proofs, Timeout)
   when is_integer(Seq), Seq > 0, is_list(Proofs), Proofs =/= [], length(Proofs) =< 256 ->
-    case {validate(maps:remove(partition_seq, Event)),
+    case {validate(maps:without([partition_seq, enterprise_admitted], Event)),
           lists:all(fun(P) -> imboy_journal_lease:valid_proof(session, P) end, Proofs)} of
         {ok, true} ->
             wal_owner_command({check_group_delivery_batch, Group, Epoch, Event, Proofs}, Timeout);
@@ -629,7 +659,7 @@ check_group_replay_tenure(Group, Epoch, Event, Proof, Timeout) ->
 
 group_replay_command(Command, Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
   when is_integer(Seq), Seq > 0 ->
-    case {validate(maps:remove(partition_seq, Event)), imboy_journal_lease:valid_proof(session, Proof)} of
+    case {validate(maps:without([partition_seq, enterprise_admitted], Event)), imboy_journal_lease:valid_proof(session, Proof)} of
         {ok, true} -> wal_owner_command({Command, Group, Epoch, Event, Proof}, Timeout);
         {{error, _} = Error, _} -> Error;
         _ -> {error, invalid_lease_proof}
@@ -655,12 +685,200 @@ append_group_device_ack(Group, Epoch, Target, Proof, Timeout) ->
     end.
 
 -spec append_fenced_event(map(), map(), timeout_ms()) -> term().
+append_fenced_event(#{idempotency_profile := cs_conversation_v1} = Request, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> append_cs_conversation_event(Request, Proof, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+append_fenced_event(#{idempotency_profile := _}, _, _) ->
+    {error, invalid_idempotency_profile};
+append_fenced_event(#{scope := <<"cs-conversation:", _/binary>>}, _, _) ->
+    {error, invalid_idempotency_profile};
 append_fenced_event(Request, Proof, Timeout) ->
     case {imboy_journal_lease:valid_proof(session, Proof), imboy_journal_fenced_append:event(Request, Proof)} of
-        {true, {ok, Event}} -> append_command_for_server({append_fenced_event, Request, Proof, Event}, Event, Timeout);
+        {true, {ok, Event}} ->
+            case maps:find(receipt, Request) of
+                error -> append_command_for_server({append_fenced_event, Request, Proof, Event}, Event, Timeout);
+                {ok, Receipt} ->
+                    case imboy_journal_fenced_append:valid_receipt(Receipt) of
+                        true -> append_command_for_server(
+                            {append_fenced_event_with_receipt, Request, Proof, Event}, Event, Timeout);
+                        false -> {error, invalid_fenced_receipt}
+                    end
+            end;
         {false, _} -> {error, invalid_lease_proof};
         {_, Error} -> Error
     end.
+
+append_cs_conversation_event(#{receipt := Receipt} = Request, Proof, Timeout) ->
+    case {imboy_journal_fenced_append:cs_event(Request, Proof),
+          imboy_journal_fenced_append:valid_receipt(Receipt)} of
+        {{ok, Event}, true} ->
+            append_command_for_server({append_cs_conversation_event_v56, Request, Proof, Event}, Event, Timeout);
+        {{error, _} = Error, _} -> Error;
+        {_, false} -> {error, invalid_fenced_receipt}
+    end;
+append_cs_conversation_event(_, _, _) ->
+    {error, invalid_fenced_receipt}.
+
+%% Use the current lease and fences even when the source payload has been reclaimed.
+-spec fenced_event_receipt(map(), map(), timeout_ms()) -> term().
+fenced_event_receipt(#{idempotency_profile := cs_conversation_v1} = Request, Proof, Timeout) ->
+    query_fenced_receipt(cs_conversation_event_receipt_v56, Request, Proof, Timeout);
+fenced_event_receipt(#{idempotency_profile := _}, _, _) ->
+    {error, invalid_idempotency_profile};
+fenced_event_receipt(#{scope := <<"cs-conversation:", _/binary>>}, _, _) ->
+    {error, invalid_idempotency_profile};
+fenced_event_receipt(Request, Proof, Timeout) when is_map(Request) ->
+    query_fenced_receipt(fenced_event_receipt, Request, Proof, Timeout);
+fenced_event_receipt(_, _, _) ->
+    {error, invalid_fenced_event_request}.
+
+query_fenced_receipt(Command, Request, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({Command, Request, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+%% User replay is authorized by the same Ra command that captures the page.
+-spec cs_conversation_replay(map(), map(), timeout_ms()) -> term().
+cs_conversation_replay(Request, Proof, Timeout) when is_map(Request) ->
+    Page = maps:with([scope, expected_revisions, after_seq, limit, through_seq], Request),
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true ->
+            with_server(fun(Server) ->
+                wal_read_command(Server, fun(Ref) ->
+                    {cs_conversation_replay, Page, Proof, self(), Ref}
+                end, Timeout)
+            end);
+        false -> {error, invalid_lease_proof}
+    end;
+cs_conversation_replay(_, _, _) ->
+    {error, invalid_page_request}.
+
+%% Seed while the exact enrolled conversation assignment remains closed.
+-spec cs_response_state(binary(), binary(), {seed, map()}, timeout_ms()) -> term().
+cs_response_state(Tenant, Scope, {seed, Seed}, Timeout)
+    when is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+         (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    case imboy_journal_fenced_append:valid_cs_scope(Scope)
+            andalso imboy_journal_cs_response:validate_seed(Seed) of
+        true ->
+            Command = {cs_response_seed, Tenant, Scope, Seed},
+            with_server(fun(Server) -> admitted_command(Server, Command, deadline(Timeout), Timeout) end);
+        false -> {error, invalid_cs_response_seed}
+    end;
+cs_response_state(_, _, _, _) ->
+    {error, invalid_cs_response_seed}.
+
+-spec cs_conversation_response(map(), map(), timeout_ms()) -> term().
+cs_conversation_response(Request, Proof, Timeout) when is_map(Request) ->
+    Snapshot = maps:with([scope, session_id, expected_revisions], Request),
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({cs_response_state, Snapshot, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+cs_conversation_response(_, _, _) ->
+    {error, invalid_fenced_event_request}.
+
+%% The DID is bound by the native session proof, never by the ACK payload.
+-spec append_cs_device_ack(map(), map(), timeout_ms()) -> term().
+append_cs_device_ack(Request, Proof, Timeout) when is_map(Request) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true ->
+            case imboy_journal_cs_device_ack:event(Request, Proof) of
+                {ok, Event} ->
+                    Ack = maps:with([scope, session_id, expected_revisions, target_event_id,
+                                     target_partition_seq, target_message_id, legacy_target], Request),
+                    case valid_cs_ack_target_witness(Ack) of
+                        true -> append_command_for_server({append_cs_device_ack, Ack, Proof, Event}, Event, Timeout);
+                        false -> {error, invalid_cs_device_ack}
+                    end;
+                Error -> Error
+            end;
+        false -> {error, invalid_lease_proof}
+    end;
+append_cs_device_ack(_, _, _) ->
+    {error, invalid_cs_device_ack}.
+
+valid_cs_ack_target_witness(#{legacy_target := #{payload := Payload} = Target}) ->
+    is_binary(Payload) andalso byte_size(Payload) =< 132000 andalso erlang:external_size(Target) =< 134000;
+valid_cs_ack_target_witness(#{legacy_target := _}) -> false;
+valid_cs_ack_target_witness(_) -> true.
+
+-spec verify_cs_device_ack(map(), timeout_ms()) -> term().
+verify_cs_device_ack(#{event_id := Id, idempotency_key := Id, partition_key := Partition,
+                       partition_seq := Seq, accepted_at_ms := Accepted} = Event, Timeout) ->
+    Original = maps:without([partition_seq, accepted_at_ms], Event),
+    Digest = crypto:hash(sha256, term_to_binary(Original, [deterministic, {minor_version, 2}])),
+    wal_owner_command({verify_cs_device_ack, Id, Partition, Seq, Accepted, Digest}, Timeout);
+verify_cs_device_ack(_, _) ->
+    {error, invalid_cs_device_ack}.
+
+%% Widget proofs are distinct from native session proofs. The shared secret
+%% never reaches Ra; only its digest locates the installed token revision.
+-spec append_cs_widget_event(map(), map(), timeout_ms()) -> term().
+append_cs_widget_event(#{asset_ids := [_ | _]}, _, _) ->
+    {error, cs_journal_asset_reservation_unavailable};
+append_cs_widget_event(#{payload := Payload, receipt := Receipt} = Request, Proof, Timeout)
+    when is_binary(Payload), byte_size(Payload) > 0, byte_size(Payload) =< 132000,
+         (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    case {imboy_journal_cs_widget:valid_proof(Proof), imboy_journal_fenced_append:valid_receipt(Receipt)} of
+        {true, true} ->
+            Append = maps:with([scope, session_id, expected_revisions, request_id, expected_head, payload, receipt], Request),
+            Command = {append_cs_widget_event, Append, Proof},
+            with_server(fun(Server) -> admitted_command(Server, Command, deadline(Timeout), Timeout) end);
+        {false, _} -> {error, invalid_widget_proof};
+        {_, false} -> {error, invalid_fenced_receipt}
+    end;
+append_cs_widget_event(_, _, _) ->
+    {error, invalid_cs_widget_payload}.
+
+-spec cs_widget_receipt(map(), map(), timeout_ms()) -> term().
+cs_widget_receipt(Request, Proof, Timeout) when is_map(Request) ->
+    widget_command(cs_widget_receipt, [request_id, request_sha256], Request, Proof, Timeout);
+cs_widget_receipt(_, _, _) ->
+    {error, invalid_cs_widget_payload}.
+
+-spec cs_widget_response(map(), map(), timeout_ms()) -> term().
+cs_widget_response(Request, Proof, Timeout) when is_map(Request) ->
+    widget_command(cs_widget_response, [], Request, Proof, Timeout);
+cs_widget_response(_, _, _) ->
+    {error, invalid_cs_widget_payload}.
+
+widget_command(Command, Keys, Request, Proof, Timeout) ->
+    case imboy_journal_cs_widget:valid_proof(Proof) of
+        true ->
+            Safe = maps:with([scope, session_id, expected_revisions | Keys], Request),
+            wal_owner_command({Command, Safe, Proof}, Timeout);
+        false -> {error, invalid_widget_proof}
+    end.
+
+-spec cs_widget_replay(map(), map(), timeout_ms()) -> term().
+cs_widget_replay(Request, Proof, Timeout) when is_map(Request) ->
+    case imboy_journal_cs_widget:valid_proof(Proof) of
+        true ->
+            Page = maps:with([scope, session_id, expected_revisions, after_seq, limit, through_seq], Request),
+            with_server(fun(Server) ->
+                wal_read_command(Server, fun(Ref) ->
+                    {cs_widget_replay, Page, Proof, self(), Ref}
+                end, Timeout)
+            end);
+        false -> {error, invalid_widget_proof}
+    end;
+cs_widget_replay(_, _, _) ->
+    {error, invalid_page_request}.
+
+-spec append_enterprise_channel(map(), map(), map(), timeout_ms()) -> term().
+append_enterprise_channel(Request, Proof, Authority, Timeout) when is_map(Authority) ->
+    case {imboy_journal_lease:valid_enterprise_group_proof(Proof), imboy_journal_fenced_append:event(Request, Proof)} of
+        {true, {ok, Event}} ->
+            append_command_for_server({append_enterprise_channel, Request, Proof, Authority, Event}, Event, Timeout);
+        {false, _} -> {error, invalid_lease_proof};
+        {_, Error} -> Error
+    end;
+append_enterprise_channel(_, _, _, _) ->
+    {error, invalid_enterprise_authority}.
 
 -spec fenced_event_id(binary(), binary(), pos_integer(), binary()) -> {ok, binary()} | {error, term()}.
 fenced_event_id(Tenant, Scope, Actor, RequestId) ->
@@ -670,6 +888,16 @@ fenced_event_id(Tenant, Scope, Actor, RequestId) ->
         {error, _} = Error -> Error
     end.
 
+%% Derivation is intentionally independent of the Ra cluster version.
+-spec fenced_event_id_for_request(map(), map()) -> {ok, binary()} | {error, term()}.
+fenced_event_id_for_request(#{idempotency_profile := cs_conversation_v1} = Request, Proof) ->
+    case imboy_journal_fenced_append:cs_event(Request#{payload => <<0>>}, Proof) of
+        {ok, #{event_id := Id}} -> {ok, Id};
+        Error -> Error
+    end;
+fenced_event_id_for_request(_, _) ->
+    {error, invalid_idempotency_profile}.
+
 -spec fenced_event_partition(binary(), binary()) -> binary().
 fenced_event_partition(Tenant, Scope) ->
     imboy_journal_fenced_append:partition(Tenant, Scope).
@@ -677,9 +905,13 @@ fenced_event_partition(Tenant, Scope) ->
 -spec verify_fenced_event(map(), timeout_ms()) -> term().
 verify_fenced_event(#{event_id := Id, partition_key := Partition, partition_seq := Seq,
                       accepted_at_ms := Stamp} = Event, Timeout) ->
-    Original = maps:without([partition_seq, accepted_at_ms], Event),
+    Original = maps:without([partition_seq, accepted_at_ms, enterprise_admitted], Event),
     Hash = crypto:hash(sha256, term_to_binary(Original, [deterministic, {minor_version, 2}])),
-    wal_owner_command({verify_fenced_event, Id, Partition, Seq, Stamp, Hash}, Timeout);
+    Command = case maps:get(enterprise_admitted, Event, false) of
+        true -> {verify_enterprise_channel, Id, Partition, Seq, Stamp, Hash};
+        false -> {verify_fenced_event, Id, Partition, Seq, Stamp, Hash}
+    end,
+    wal_owner_command(Command, Timeout);
 verify_fenced_event(_, _) ->
     {error, invalid_fenced_event}.
 
@@ -718,6 +950,17 @@ c2c_read_source_positions(Event, Timeout)
     end);
 c2c_read_source_positions(_, _) ->
     {error, invalid_c2c_mutation}.
+
+%% Trusted projector query. Historical source position, not device authorization.
+-spec c2c_projected_read_source_positions(map(), timeout_ms()) -> term().
+c2c_projected_read_source_positions(Event, Timeout)
+  when is_map(Event), (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_c2c_mutation, projected_read_source_positions, [Event]}, Timeout)
+        end)
+    end);
+c2c_projected_read_source_positions(_, _) -> {error, invalid_c2c_mutation}.
 
 -spec c2c_mutation_accepted_at(binary(), timeout_ms()) -> term().
 c2c_mutation_accepted_at(<<"c2cmut:", Digest:64/binary>> = Id, Timeout)
@@ -784,6 +1027,17 @@ append_group(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
 
 append_group_with_sequence(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
     append_group_command(append_group_with_sequence, Event, Group, Epoch, MemberVersion, Proof, Timeout).
+
+-spec append_enterprise_group(event(), pos_integer(), pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
+append_enterprise_group(Event, Group, Epoch, MemberVersion, Proof, Authority, Timeout) when is_map(Authority) ->
+    case {validate(Event), imboy_journal_lease:valid_enterprise_group_proof(Proof)} of
+        {ok, true} ->
+            Command = {append_enterprise_group, Group, Epoch, MemberVersion, Proof, Authority, Event},
+            append_command_for_server(Command, Event, Timeout);
+        {{error, _} = Error, _} -> Error;
+        _ -> {error, invalid_lease_proof}
+    end;
+append_enterprise_group(_, _, _, _, _, _, _) -> {error, invalid_enterprise_authority}.
 
 append_group_command(Command, Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
     case {validate(Event), imboy_journal_lease:valid_proof(session, Proof)} of
@@ -1074,9 +1328,103 @@ check_lease(Aud, Proof, Timeout) ->
         false -> {error, invalid_lease_proof}
     end.
 
+-spec channel_audience(binary(), tuple(), timeout_ms()) -> term().
+channel_audience(Tenant, {put, _, _, _} = Operation, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {channel_audience, Tenant, Operation},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+channel_audience(Tenant, {read, _} = Operation, Timeout) ->
+    wal_owner_command({channel_audience, Tenant, Operation}, Timeout);
+channel_audience(_, _, _) ->
+    {error, invalid_channel_audience}.
+
 -spec revision_fence(binary(), tuple(), timeout_ms()) -> term().
 revision_fence(Tenant, Operation, Timeout) ->
     wal_owner_command({revision_fence, Tenant, Operation}, Timeout).
+
+%% Only for short-lived, already-authorized admission grants. The caller
+%% still has to bind and verify the actual lease on every message append.
+-spec expiring_grant(binary(), imboy_journal_expiring_grant:operation(), timeout_ms()) ->
+    {ok, imboy_journal_expiring_grant:reply(), server_id()} | {error, term()} | {timeout, server_id()}.
+expiring_grant(Tenant, {put, _, _, _, _} = Operation, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {expiring_grant, Tenant, Operation},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+expiring_grant(Tenant, Operation, Timeout) ->
+    wal_owner_command({expiring_grant, Tenant, Operation}, Timeout).
+
+%% Atomically check the source and resource revisions before replacing a reusable grant.
+-spec publish_enterprise_resource(binary(), map(), timeout_ms()) -> term().
+publish_enterprise_resource(Tenant, Request, Timeout) when is_map(Request),
+        (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    Command = {publish_enterprise_resource, Tenant, Request},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+publish_enterprise_resource(_, _, _) -> {error, invalid_enterprise_resource}.
+
+%% The request signature must already be verified. Ra, not the caller's
+%% local clock, enforces the timestamp window at the nonce write.
+-spec reserve_enterprise_nonce(binary(), binary(), pos_integer(), timeout_ms()) ->
+    {ok, ok | {error, atom()}, server_id()} | {error, term()} | {timeout, server_id()}.
+reserve_enterprise_nonce(Tenant, Key, SignedAt, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {reserve_enterprise_nonce, Tenant, Key, SignedAt},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+reserve_enterprise_nonce(_, _, _, _) ->
+    {error, invalid_timeout}.
+
+-spec enterprise_nonce_cutover(binary(), term(), timeout_ms()) ->
+    {ok, term(), server_id()} | {error, term()} | {timeout, server_id()}.
+enterprise_nonce_cutover(Tenant, status, Timeout) ->
+    wal_owner_command({enterprise_nonce_cutover, Tenant, status}, Timeout);
+enterprise_nonce_cutover(Tenant, Operation, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {enterprise_nonce_cutover, Tenant, Operation},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+enterprise_nonce_cutover(_, _, _) ->
+    {error, invalid_timeout}.
+
+-spec enterprise_receipt_cutover(binary(), term(), timeout_ms()) ->
+    {ok, term(), server_id()} | {error, term()} | {timeout, server_id()}.
+enterprise_receipt_cutover(Tenant, status, Timeout) ->
+    wal_owner_command({enterprise_receipt_cutover, Tenant, status}, Timeout);
+enterprise_receipt_cutover(Tenant, Operation, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {enterprise_receipt_cutover, Tenant, Operation},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+enterprise_receipt_cutover(_, _, _) ->
+    {error, invalid_timeout}.
+
+%% Privileged cutover control. The caller must fence the legacy producer before seeding.
+-spec cs_legacy_reservation(binary(), binary(), term(), timeout_ms()) -> term().
+cs_legacy_reservation(Tenant, Scope, Operation, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    case imboy_journal_cs_legacy:prepare(Tenant, Scope, Operation) of
+        {ok, status} -> wal_owner_command({cs_legacy_reservation, Tenant, Scope, status}, Timeout);
+        {ok, Prepared} ->
+            Command = {cs_legacy_reservation, Tenant, Scope, Prepared},
+            with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+        Error -> Error
+    end;
+cs_legacy_reservation(_, _, _, _) ->
+    {error, invalid_timeout}.
+
+-spec claim_external_enterprise_receipt(binary(), pos_integer(), map(), timeout_ms()) ->
+    {ok, term(), server_id()} | {error, term()} | {timeout, server_id()}.
+claim_external_enterprise_receipt(Tenant, Epoch, Request, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {claim_external_enterprise_receipt, Tenant, Epoch, Request},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+claim_external_enterprise_receipt(_, _, _, _) ->
+    {error, invalid_timeout}.
+
+-spec settle_external_enterprise_receipt(binary(), pos_integer(), map(), timeout_ms()) ->
+    {ok, term(), server_id()} | {error, term()} | {timeout, server_id()}.
+settle_external_enterprise_receipt(Tenant, Epoch, Request, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Command = {settle_external_enterprise_receipt, Tenant, Epoch, Request},
+    with_server(fun(ServerId) -> admitted_command(ServerId, Command, deadline(Timeout), Timeout) end);
+settle_external_enterprise_receipt(_, _, _, _) ->
+    {error, invalid_timeout}.
 
 wal_owner_command(Command, Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     with_server(fun(ServerId) ->
@@ -1173,6 +1521,33 @@ partition_head(Partition, Timeout) when is_binary(Partition), byte_size(Partitio
 partition_head(_, _) ->
     {error, invalid_partition_head_request}.
 
+%% Observe the commit and consumer watermarks at the same Ra linearization point.
+-spec fenced_partition_progress(binary(), binary(), timeout_ms()) -> term().
+fenced_partition_progress(Consumer, <<"fenced:", _:64/binary>> = Partition, Timeout)
+    when is_binary(Consumer), byte_size(Consumer) > 0,
+         (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    Deadline = deadline(Timeout),
+    with_server(fun(Server) ->
+        safe_call(fun() -> query_fenced_partition_progress(Server, Consumer, Partition, Deadline) end)
+    end);
+fenced_partition_progress(_, _, _) ->
+    {error, invalid_fenced_partition_progress_request}.
+
+query_fenced_partition_progress(Server, Consumer, Partition, Deadline) ->
+    %% A pre-v52 leader lacks the new query callback. Require an effective
+    %% cluster version, not just the local release version, before using it.
+    case ra:member_overview(Server, remaining(Deadline)) of
+        {ok, #{effective_machine_version := Version}, _} when Version >= 52 ->
+            case remaining(Deadline) of
+                0 -> {timeout, Server};
+                Budget ->
+                    ra:consistent_query(Server,
+                        {imboy_journal_wal_machine, query_partition_progress, [Consumer, Partition]}, Budget)
+            end;
+        {ok, _, _} -> {error, unsupported_machine_version};
+        Error -> Error
+    end.
+
 -spec list_partitions() -> term().
 list_partitions() ->
     with_server(fun(ServerId) ->
@@ -1238,7 +1613,8 @@ with_server(Fun) ->
 
 validate(Event) when is_map(Event) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],
-    case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) of
+    case maps:is_key(partition_seq, Event) orelse maps:is_key(raft_index, Event) orelse
+         maps:is_key(enterprise_admitted, Event) of
         true ->
             {error, reserved_field};
         false ->

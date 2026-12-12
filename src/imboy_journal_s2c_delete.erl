@@ -82,6 +82,10 @@ source_witness(#{machine_version := V, system_time := AcceptedAt}, {c2c,_}, Acto
 source_witness(_, _, Actor, Seq, Index) ->
     {Actor,Seq,Index}.
 
+canonical({c2c, <<>>}, EId, Actor, Scope, T,
+          #{<<"to_id">> := Scope, <<"sender_did">> := <<>>, <<"enterprise_attribution">> := Attribution})
+    when is_map(Attribution) ->
+    EId =:= iolist_to_binary([<<"c2c:">>,integer_to_binary(Actor),<<":0::">>,integer_to_binary(byte_size(T)),$:,T]);
 canonical({c2c,D}, EId, Actor, Scope, T, #{<<"to_id">> := Scope, <<"sender_did">> := D})
   when is_binary(D), byte_size(D) > 0 ->
     EId =:= iolist_to_binary([<<"c2c:">>,integer_to_binary(Actor),$:,

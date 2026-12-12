@@ -1,6 +1,6 @@
 -module(imboy_journal_c2c_mutation).
 -moduledoc "Canonical envelopes and WAL source authorization for direct message mutations.".
--export([event/3, authorize/6, reserved/1, verify/6, accepted_at/2, read_source_positions/2, source_partition/2, owns_source/4]).
+-export([event/3, authorize/6, reserved/1, verify/6, accepted_at/2, read_source_positions/2, projected_read_source_positions/2, source_partition/2, owns_source/4]).
 
 -define(TYPE, <<"message.c2c.mutation.v1">>).
 
@@ -140,21 +140,29 @@ accepted_at(Id, State) ->
 
 %% Resolve only sources named by a committed read. Callers must authorize the
 %% requesting device before exposing the corresponding WAL bodies.
+read_source_positions(Event, State) ->
+    read_source_positions(Event, live, State).
+
+%% Historical projection may inspect the originally authenticated epoch after
+%% a partition changes owner. Live device replay still requires current ownership.
+projected_read_source_positions(Event, State) ->
+    read_source_positions(Event, projection, State).
+
 read_source_positions(#{event_id := Id, partition_key := Partition, partition_seq := Seq,
-                        accepted_at_ms := Accepted, payload := Payload} = Event, State) ->
+                        accepted_at_ms := Accepted, payload := Payload} = Event, Mode, State) ->
     Digest = crypto:hash(sha256, encode(maps:without([partition_seq, accepted_at_ms], Event))),
     case verify(Id, Partition, Seq, Accepted, Digest, State) of
-        ok -> read_source_positions_payload(Payload, State);
+        ok -> read_source_positions_payload(Payload, Mode, State);
         Error -> Error
     end;
-read_source_positions(_, _) ->
+read_source_positions(_, _, _) ->
     {error, invalid_c2c_mutation}.
 
-read_source_positions_payload(Payload, State) ->
+read_source_positions_payload(Payload, Mode, State) ->
     case binary_to_term(Payload, [safe]) of
         {{Tenant, Epoch, Reader, Sender, read, Targets, _}, _} ->
             Source = source_partition(Reader, Sender),
-            case owns_source(Source, Tenant, Epoch, State) of
+            case Mode =:= projection orelse owns_source(Source, Tenant, Epoch, State) of
                 true ->
                     Witnesses = maps:get(delete_source_witnesses, State, #{}),
                     {ok, Source, [{Target, source_position(

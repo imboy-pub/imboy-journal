@@ -1,12 +1,13 @@
 %% Replicated control versions for a single WAL Ra group. Authentication,
 %% signatures and permission evaluation are owned by the trusted caller.
 -module(imboy_journal_lease).
--export([valid_control/3, valid_binding/2, valid_proof/2, valid_identity/2, current_versions/3, ensure_versions/3, advance_fence/3,
+-export([valid_control/3, valid_binding/2, valid_proof/2, valid_enterprise_proof/1, valid_enterprise_group_proof/1, valid_for_command/3, valid_identity/2, current_versions/3, ensure_versions/3, advance_fence/3,
          protect/3, publish/4, check/4, protected/2, rtc_partition/3, rtc_partitions/0]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
 -define(MAX_EPOCH, ?MAX_INT).
 -define(MAX_LEASE_MS, 1800000).
+-define(MAX_ENTERPRISE_LEASE_MS, 36000000).
 %% Fixed in machine version 2; divergent per-node limits would break replay.
 -define(MAX_SCOPES, 1000000).
 -define(MAX_PARTITIONS, 100000).
@@ -27,13 +28,33 @@ valid_key(_) -> false.
 valid_binding(Partition, Tenant) -> identifier(Partition, 256) andalso identifier(Tenant, 128).
 
 -spec valid_proof(session | c2c_send, term()) -> boolean().
+valid_proof(Aud, Proof) ->
+    valid_proof(Aud, Proof, ?MAX_LEASE_MS).
+
+valid_enterprise_proof(#{device := <<"enterprise-http:v1">>} = Proof) ->
+    valid_proof(c2c_send, Proof, ?MAX_ENTERPRISE_LEASE_MS);
+valid_enterprise_proof(Proof) ->
+    valid_proof(c2c_send, Proof).
+
+valid_enterprise_group_proof(#{device := <<"enterprise-http:v1">>} = Proof) ->
+    valid_proof(session, Proof, ?MAX_ENTERPRISE_LEASE_MS);
+valid_enterprise_group_proof(Proof) ->
+    valid_proof(session, Proof).
+
+valid_for_command(session, Proof, #{machine_version := V, enterprise_bound_group_lease := true}) when V >= 51 ->
+    valid_enterprise_group_proof(Proof);
+valid_for_command(c2c_send, Proof, #{machine_version := V, enterprise_bound_lease := true}) when V >= 51 ->
+    valid_enterprise_proof(Proof);
+valid_for_command(Aud, Proof, _) ->
+    valid_proof(Aud, Proof).
+
 valid_proof(Aud, #{aud := Aud, tenant := T, actor := U, device := D, session := S,
-                   issued_at_ms := Issued, expires_at_ms := Expires, versions := Versions} = Proof)
+                   issued_at_ms := Issued, expires_at_ms := Expires, versions := Versions} = Proof, Limit)
     when is_map(Versions) ->
     identifier(T, 128) andalso positive(U) andalso identifier(D, 256) andalso identifier(S, 256)
         andalso positive(Issued) andalso positive(Expires) andalso Expires > Issued
-        andalso Expires - Issued =< ?MAX_LEASE_MS andalso valid_shape(Aud, Proof, Versions);
-valid_proof(_, _) -> false.
+        andalso Expires - Issued =< Limit andalso valid_shape(Aud, Proof, Versions);
+valid_proof(_, _, _) -> false.
 
 valid_shape(session, Proof, #{actor := A, device := D, session := S} = V) ->
     map_size(Proof) =:= 8 andalso map_size(V) =:= 3 andalso lists:all(fun positive/1, [A,D,S]);
@@ -93,7 +114,7 @@ publish(Key, Version, Status, State) ->
 %% system_time comes from the replicated Ra command, not from a local clock.
 -spec check(session | c2c_send, term(), map(), map()) -> ok | {error, atom()}.
 check(Aud, Proof, Meta, State) ->
-    case valid_proof(Aud, Proof) of
+    case valid_for_command(Aud, Proof, Meta) of
         false -> {error, invalid_lease_proof};
         true ->
             case maps:get(system_time, Meta, undefined) of

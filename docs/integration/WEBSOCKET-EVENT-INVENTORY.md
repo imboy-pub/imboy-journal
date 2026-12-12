@@ -1,12 +1,30 @@
 # WebSocket 业务事件清单 / WebSocket Business Event Inventory
 
+## PG30 本地候选 / PG30 local candidate · 2026-12-12
+
+本节记录本地验收范围。以下 MVP03 表格和 §5 是历史收据。当前可靠写入由 WAL
+受理，禁止以业务开关切回旧写入路径。协议 Ping/Pong 仅保活，不能用来证明业务心跳或租约续期。
+
+| 范围 | 当前证据与边界 |
+|---|---|
+| C2C、C2G | 双向单聊、群正文与已读、编辑、撤回有协议短停证据。裁剪、慢设备、真实终端及旧租约仍需在统一窗口对账。 |
+| ACK、NACK | 已验证按设备持久回执。NACK 表示拒绝，不计入成功。提交、投递、客户端确认、可见性和投影分别取证。 |
+| C2S | 停库时依赖 PG 的同步请求可关联到可重试错误。拒绝结果不能计作同步成功。 |
+| S2C | 小米断线后自动应用单聊及群聊全员删除，设备确认与恢复后投影已逐条匹配。其他持久通知按 action 独立核销。 |
+| RTC | 小米与 macOS 双向 relay 实测覆盖停库至少 20.148 秒，不能推及冷呼叫、全部终态或 1800 秒窗口。 |
+| 授权 | 已签发且有效的设备租约支持重连。新登录、缺可信授权、过期和撤权分别验证，禁止绕过签名或密钥检查。 |
+
+Evidence is scoped to short isolated runs. WebSocket liveness, durable acceptance,
+device acknowledgement and final visibility are separate checks. See Backend
+`docs/engineering/pg30-status.json` for candidate fingerprints and per-run results.
+The original pilot records below do not describe the current routing policy.
+
 ## 中文
 
-### 1. 状态与范围
+### 1. MVP03 试点历史范围
 
 本清单对应 MVP 0.3 的显式启用、已有连接、有效授权租约、C2C 普通文本试点，不代表全部 WebSocket 业务已经迁移。实测证据以 Backend 的 `docs/architecture/imboy-journal-integration-contract.md` 和 PR 锁定提交为准。**（2026-12-07 状态回填：30 分钟演练结果与 M08A 设备 ACK 通道见文末「§5 状态回填」；表中状态对应 MVP03 试点。扩展范围的验收状态见文末说明。）**
 
-新入口 `message_router_logic:route/6` 在开关启用时将 C2C/C2G 交给 `chat_journal_logic:route/5`。当前仅允许无 action、无引用、无阅后即焚的 C2C `text`/`e2ee`；其他 C2C/C2G 操作明确拒绝。开关关闭时继续使用原有 `route/5`。C2S、S2C、RTC 仍走原有路径。
 
 服务端支持不透明加密载荷，不等于 Flutter 加密发送已通过停库验收：客户端逐次发送的设备目录/密钥检查仍依赖 PostgreSQL，禁止绕过这些安全检查。
 
@@ -50,11 +68,10 @@
 
 ## English
 
-### 1. Status and scope
+### 1. Historical MVP03 pilot scope
 
 This inventory describes the opt-in MVP 0.3 ordinary-C2C-text pilot on existing connections with valid authorization leases. It does not claim that every WebSocket business action has migrated. Measured evidence is recorded in Backend's `docs/architecture/imboy-journal-integration-contract.md` and the commits pinned by the PRs. **(2026-12-07 status backfill: the 30-minute drill results and the M08A device-ACK channel are documented in "§5 Status backfill" at the end of this file; table statuses reflect the MVP03 pilot. Acceptance status of the extended scope is described in the closing notes.)**
 
-When enabled, the new `message_router_logic:route/6` sends C2C/C2G to `chat_journal_logic:route/5`. Only C2C `text`/`e2ee` without an action, quote, or burn-after-reading setting is allowed. Other C2C/C2G operations are explicitly rejected. With the feature disabled, the original `route/5` remains active. C2S, S2C, and RTC retain their previous paths.
 
 Server-side opaque encrypted-payload support does not establish Flutter encrypted-send outage availability: per-send device-directory/key checks still require PostgreSQL. Bypassing those security checks is prohibited.
 
@@ -126,3 +143,22 @@ Backend main `364f419f9`（M08A，C-04 方案A）已激活设备游标 ACK 通�
 以 Backend 接力工作树的 `docs/engineering/pg30-t0-inventory.md` 与
 `docs/engineering/pg30-status.json` 为准，逐项绑定当前候选和故障证据。
 授权无法安全判定时保留明确拒绝，并在可用性验收中记录受影响的操作。
+
+### PG30 v51 接力候选
+
+第八轮停库样本覆盖个人及企业的单聊、群聊和频道正文，各三条，共 18 条。
+逐条复核提交、投递、设备确认、最终可见及恢复投影。C2S 归档同步在停库时明确返回可重试错误。
+同窗小米和 macOS 通过双端 relay 音视频样本。该样本覆盖一次呼叫，完整信令状态矩阵另验。
+仍按 Backend 的逐 action 矩阵核销未覆盖的 ACK 和 Action。第八轮原始驱动退出码与独立时钟区间复核
+均见 Backend `docs/engineering/pg30-status.json`，记录键为 `pg30_native20x8_evidence_20261213`。
+
+第九轮原始驱动退出 0。隔离 PostgreSQL 停机 1815.270 秒，业务全绿观测下界
+1810.031 秒。已有有效设备租约的客户端可重连；同窗另验了真实撤权和到期拒绝。
+首次登录与缺少预授权的新会话仍需 PostgreSQL。
+
+C2C 峰值补拉修复的第四轮在 PostgreSQL 恢复前补齐 7,780 条，余 120 条在恢复后补齐。
+第五轮保留已确认历史，清空旧待补积压后，在隔离 PostgreSQL 停机约 346 秒期间，小米
+自动补齐本轮 7,900 条。恢复后正文与本设备 ACK 逐条投影一致。正式发布候选的
+全消息统一窗口仍待验收。见 Backend `docs/engineering/pg30-status.json` 中
+`pg30_t1_scan512_r4_projected_r5_started_20261213` 和
+`pg30_t1_scan512_r5_exact_pass_20261213`。

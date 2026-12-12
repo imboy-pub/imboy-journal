@@ -1,5 +1,6 @@
 -module(imboy_journal_cluster_mode_tests).
 -include_lib("eunit/include/eunit.hrl").
+-export([local_audience/3]).
 
 cluster_mode_bootstraps_and_keeps_quorum_test_() ->
     {timeout, 120, fun cluster_mode_bootstraps_and_keeps_quorum/0}.
@@ -43,6 +44,9 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         ok = wait_for_leader(ServerId, {ClusterName, LeaderNode}, 15000),
         {ok, _, {ClusterName, LeaderNode}} = imboy_journal:health(),
         verify_remote_leader_disk_guard(ServerId, LeaderNode),
+        {Tenant, AudienceKey, FirstRows, FirstDigest} = seed_channel_audience(),
+        {ok, {ok, {AudienceKey, 1, FirstDigest}, FirstRows}, _} =
+            rpc:call(LeaderNode, imboy_journal, channel_audience, [Tenant, {read, 17}, 10000], 15000),
         assert_history_and_retry([Event1]),
         BeforeCrash = event(<<"before-crash">>, <<"before-crash-key">>),
         {ok, {ok, committed, <<"before-crash">>, <<"conversation-1">>, 2}, _} =
@@ -56,6 +60,16 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         {ok, _MembersAfterElection, NewLeader} =
             wait_for_new_leader(ServerId, {ClusterName, LeaderNode}, 15000),
         ?assertNotEqual({ClusterName, LeaderNode}, NewLeader),
+        {ok, {ok, {AudienceKey, 1, FirstDigest}, FirstRows}, _} =
+            imboy_journal:channel_audience(Tenant, {read, 17}, 10000),
+        SecondRows = [#{<<"user_id">> => 42, <<"activation_version">> => 2, <<"valid_until_ms">> => null}],
+        SecondDigest = audience_digest(2),
+        {ok, ok, _} = imboy_journal:revision_fence(Tenant, {prepare, AudienceKey, 2, <<>>}, 10000),
+        {ok, missing, _} = imboy_journal:channel_audience(Tenant, {read, 17}, 10000),
+        {ok, {error, revision_precondition_failed}, _} =
+            imboy_journal:channel_audience(Tenant, {put, 17, 1, FirstRows}, 10000),
+        {ok, ok, _} = imboy_journal:revision_fence(Tenant, {resolve, AudienceKey, 2, SecondDigest}, 10000),
+        {ok, ok, _} = imboy_journal:channel_audience(Tenant, {put, 17, 2, SecondRows}, 10000),
         assert_history_and_retry([Event1, BeforeCrash]),
         Event2 = event(<<"app-cluster-event-2">>, <<"app-cluster-key-2">>),
         {ok, {ok, committed, <<"app-cluster-event-2">>, <<"conversation-1">>, 3}, _Leader2} =
@@ -70,7 +84,12 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
             ?assertEqual([{<<"conversation-1">>, 3}], Partitions),
             {ok, {ok, Stored}, _} = rpc:call(LeaderNode, imboy_journal, get_event,
                                               [maps:get(event_id, Event2), 10000], 15000),
-            ?assertEqual(Event2#{partition_seq => 3}, Stored)
+            ?assertEqual(Event2#{partition_seq => 3}, Stored),
+            {ok, {_, {ok, {AudienceKey, 2, SecondDigest}, SecondRows}}, _} =
+                ra:local_query({ClusterName, LeaderNode}, {?MODULE, local_audience, [Tenant, 17]},
+                    #{condition => {applied, Position}, timeout => 15000}),
+            {ok, missing, _} =
+                rpc:call(LeaderNode, imboy_journal, channel_audience, [<<"another-tenant">>, {read, 17}, 10000], 15000)
         after
             peer:stop(Rejoined)
         end,
@@ -88,6 +107,26 @@ cluster_mode_bootstraps_and_keeps_quorum() ->
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir)
     end.
+
+local_audience(Tenant, Channel, State) ->
+    {_, Result} = imboy_journal_fenced_append:channel_audience(Tenant, {read, Channel}, State),
+    Result.
+
+seed_channel_audience() ->
+    Tenant = <<"channel-audience-fixture">>,
+    Owner = <<"channel-feed-owner:17">>,
+    Audience = <<"channel-feed-audience:17">>,
+    Rows = [#{<<"user_id">> => 42, <<"activation_version">> => 1, <<"valid_until_ms">> => null}],
+    Digest = audience_digest(1),
+    lists:foreach(fun({Key, Value}) ->
+        {ok, ok, _} = imboy_journal:revision_fence(Tenant, {prepare, Key, 1, <<>>}, 10000),
+        {ok, ok, _} = imboy_journal:revision_fence(Tenant, {resolve, Key, 1, Value}, 10000)
+    end, [{Owner, <<"owned">>}, {Audience, Digest}]),
+    {ok, ok, _} = imboy_journal:channel_audience(Tenant, {put, 17, 1, Rows}, 10000),
+    {Tenant, Audience, Rows, Digest}.
+
+audience_digest(Version) ->
+    crypto:hash(sha256, term_to_binary([{42, Version, null}], [deterministic, {minor_version, 2}])).
 
 assert_history_and_retry([First | _] = Events) ->
     Expected = [E#{partition_seq => Seq} || {E, Seq} <- lists:zip(Events, lists:seq(1, length(Events)))],

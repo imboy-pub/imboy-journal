@@ -1172,3 +1172,162 @@ assert_transfer_fences_pending_leave(Meta, Proof, Ready, Committed) ->
     {Unbound, {error, group_role_authority_unavailable}} = Apply(Leave, Unbound),
     {_, {ok, revoked, 2}} = imboy_journal_wal_machine:apply(Meta#{index := 26}, Leave, Committed),
     ok.
+
+enterprise_group_uses_shared_sequence_and_receipt_test() ->
+    Tenant = <<"enterprise-group">>,
+    Partition = <<"c2g:19">>,
+    Now = 3001000,
+    Meta = #{machine_version => 51, index => 11, system_time => Now},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Initial = imboy_journal_wal_machine:init(#{name => enterprise_group, required_consumers => [<<"pg">>]}),
+    {Owned, {ok, _}} = Apply({activate_group_cutover, 19, Tenant, 1, 42}, Initial),
+    Identity = #{tenant => Tenant, actor => 101, device => <<"enterprise-http:v1">>, session => <<"s">>},
+    {Sessions, {ok, Versions}} = Apply({ensure_lease_versions, session, Identity}, Owned),
+    Proof = Identity#{aud => session, issued_at_ms => 1000, expires_at_ms => 3601000, versions => Versions},
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    {Members, ok} = Apply({set_group_member, 19, Tenant, 1, 101, Member}, Sessions),
+    {NonceImport, ok} = Apply({enterprise_nonce_cutover, Tenant, {begin_import, 1, 0}}, Members),
+    {NonceReady, ok} = Apply({enterprise_nonce_cutover, Tenant, {ready, 1}}, NonceImport),
+    {ReceiptImport, ok} = Apply({enterprise_receipt_cutover, Tenant, {begin_import, 7, 0, <<0:256>>}}, NonceReady),
+    {Ready, ok} = Apply({enterprise_receipt_cutover, Tenant, {ready, 7}}, ReceiptImport),
+    Key = <<"enterprise-test-credential">>,
+    Value = <<"fixture-grant">>,
+    {WithCredential, ok} = Apply({expiring_grant, Tenant, {put, Key, missing, Now + 900, Value}}, Ready),
+    Org = <<"organization-lifecycle:3">>,
+    IdentityRules = [{<<"enterprise-source-authority:application:1">>, 1, <<1>>},
+        {<<"enterprise-credential-authority:application:2">>, 1, <<1>>},
+        {<<"enterprise-application-directory:1">>, 1, <<"mapping-v1">>},
+        {Org, 1, <<"active">>}],
+    WithRules = lists:foldl(fun({Fence, 1, Fact}, State) ->
+        {Pending, ok} = Apply({revision_fence, Tenant, {prepare, Fence, 1, <<>>}}, State),
+        {Resolved, ok} = Apply({revision_fence, Tenant, {resolve, Fence, 1, Fact}}, Pending),
+        Resolved
+    end, WithCredential, IdentityRules),
+    Response = #{resource_id => 77, response_code => 200, response_body => <<"receipt">>},
+    Receipt = #{key => <<"enterprise-message-idempotency:v1:", 6:256>>, digest => <<7:256>>,
+        ttl_ms => 86400000, response => Response},
+    Authority = #{organization_id => 3, credential_domain => application, organization_selection => explicit,
+        grant_key => Key, grant_digest => crypto:hash(sha256, Value), authority_revisions => IdentityRules,
+        receipt => Receipt, receipt_epoch => 7, nonce_epoch => 1, signed_at_ms => Now,
+        nonce_key => <<"enterprise-nonce:v1:", 1:256>>, resource_revisions => [{Org, 1, <<"active">>}],
+        message_fingerprint => <<2:256>>},
+    MsgId = <<"enterprise-group-1">>,
+    EventId = <<"c2g:", (binary:encode_hex(crypto:hash(sha256, MsgId)))/binary>>,
+    Body = #{<<"group_id">> => 19, <<"from_id">> => 101, <<"sender_did">> => <<"enterprise-http:v1">>,
+        <<"msg_id">> => MsgId, <<"created_at">> => Now, <<"text">> => <<"group text">>,
+        <<"enterprise_attribution">> => #{<<"organization_id">> => 3, <<"source_id">> => 1, <<"row_id">> => 77,
+            <<"source_kind">> => <<"application">>, <<"sender_kind">> => <<"human">>}},
+    Event = #{event_id => EventId, idempotency_key => EventId, partition_key => Partition, accepted_at_ms => Now,
+        schema_version => 1, event_type => <<"message.c2g.accepted">>, producer_id => <<"101">>,
+        recipient_uids => [101], payload => iolist_to_binary(json:encode(Body))},
+    {ok, ResourceKey, ResourceDigest} = imboy_journal_expiring_grant:enterprise_resource_binding(Authority, Event),
+    {WithResource, ok} = Apply({expiring_grant, Tenant, {put, ResourceKey, missing, Now + 800, ResourceDigest}}, WithRules),
+    Bound = Authority#{resource_grant_key => ResourceKey},
+    Command = {append_enterprise_group, 19, 1, 1, Proof, Bound, Event},
+    {WithResource, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 50}, Command, WithResource),
+    {WithResource, {error, invalid_lease_proof}} =
+        Apply({append_group_with_sequence, 19, 1, 1, Proof, Event}, WithResource),
+    ?assertEqual({error, lease_expired}, imboy_journal_group_auth:check_send(19, 1, 1, Proof,
+        Meta#{enterprise_bound_group_lease => true, system_time := 3601000}, WithResource)),
+    {_, {ok, #{member_version := 1, recipient_uids := [101]}}} =
+        Apply({enterprise_group_send_context, 19, 1, Proof}, WithResource),
+    {_, {error, invalid_lease_proof}} =
+        Apply({group_send_context, 19, 1, Proof}, WithResource),
+    {Committed, {ok, committed, Response, {EventId, Partition, 1, 43}}} = Apply(Command, WithResource),
+    {_, {ok, [{Now, EventId, Tenant, {wal_group, [101]}}]}} =
+        Apply({due_recipient_hints, 8}, Committed),
+    {HintConsumed, ok} = Apply({complete_recipient_hint, Now, EventId}, Committed),
+    ReadEvent = Event#{enterprise_admitted => true, partition_seq => 1, conv_seq => 43},
+    Phone = Identity#{device := <<"phone">>, session := <<"phone-session">>},
+    {WithPhone, {ok, PhoneVersions}} = Apply({ensure_lease_versions, session, Phone}, Committed),
+    PhoneProof = Phone#{aud => session, issued_at_ms => Now - 100, expires_at_ms => Now + 100,
+        versions => PhoneVersions},
+    {_, {ok, pending, 43, 1}} = Apply({check_group_replay_tenure, 19, 1, ReadEvent, PhoneProof}, WithPhone),
+    {_, {error, group_delivery_denied}} =
+        Apply({check_group_replay_tenure, 19, 1, maps:remove(enterprise_admitted, ReadEvent), PhoneProof}, WithPhone),
+    {ok, Ack} = imboy_journal_group_auth:receipt_event(19, 1, ReadEvent, PhoneProof),
+    {Acked, {ok, committed, _, _, _}} =
+        Apply({append_group_device_ack, 19, 1, ReadEvent, PhoneProof, Ack}, WithPhone),
+    {_, {ok, acknowledged, 43}} = Apply({check_group_replay_tenure, 19, 1, ReadEvent, PhoneProof}, Acked),
+    {Projected, {ok, checkpointed, 1}, _} = Apply({checkpoint, <<"pg">>, Partition, 1}, Acked),
+    Until = Now + 3600000,
+    Later = fun(LaterCommand, State) ->
+        imboy_journal_wal_machine:apply(Meta#{system_time := Until}, LaterCommand, State)
+    end,
+    {Reclaimed, ok, _} = Later({reclaim_expired_group, Partition}, Projected),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(EventId, Reclaimed)),
+    FreshProof = PhoneProof#{issued_at_ms := Until - 1, expires_at_ms := Until + 100},
+    {_, {ok, 43}} = Later({check_group_delivery, 19, 1, ReadEvent, FreshProof}, Reclaimed),
+    {_, {error, group_delivery_denied}} =
+        Later({check_group_delivery, 19, 1, maps:remove(enterprise_admitted, ReadEvent), FreshProof}, Reclaimed),
+    Second = Bound#{nonce_key := <<"enterprise-nonce:v1:", 2:256>>},
+    WrongEvent = Event#{producer_id := <<"102">>},
+    {ok, WrongKey, WrongDigest} = imboy_journal_expiring_grant:enterprise_resource_binding(Second, WrongEvent),
+    {WithWrongResource, ok} = Apply({expiring_grant, Tenant, {put, WrongKey, missing, Now + 800, WrongDigest}}, Committed),
+    WrongCommand = setelement(7, setelement(6, Command, Second#{resource_grant_key := WrongKey}), WrongEvent),
+    {_, {error, invalid_enterprise_source}} = Apply(WrongCommand, WithWrongResource),
+    Attribution = maps:get(<<"enterprise_attribution">>, Body),
+    lists:foreach(fun(EditedBody) ->
+        ChangedEvent = Event#{payload := iolist_to_binary(json:encode(EditedBody))},
+        {ok, ChangedKey, ChangedDigest} =
+            imboy_journal_expiring_grant:enterprise_resource_binding(Second, ChangedEvent),
+        {ChangedResource, ok} =
+            Apply({expiring_grant, Tenant, {put, ChangedKey, missing, Now + 800, ChangedDigest}}, Committed),
+        ChangedCommand = setelement(7, setelement(6, Command, Second#{resource_grant_key := ChangedKey}), ChangedEvent),
+        {_, {error, invalid_enterprise_source}} = Apply(ChangedCommand, ChangedResource)
+    end, [
+        maps:remove(<<"text">>, Body),
+        Body#{<<"enterprise_attribution">> := Attribution#{<<"source_id">> := 2}},
+        Body#{<<"enterprise_attribution">> := Attribution#{<<"row_id">> := 78}}
+    ]),
+    {AfterReplay, {ok, duplicate, Response}} = Apply(setelement(6, Command, Second), HintConsumed),
+    {_, {ok, []}} = Apply({due_recipient_hints, 8}, AfterReplay),
+    {Revoked, ok} = Apply({set_group_member, 19, Tenant, 1, 101, Member#{version := 2, status := revoked}}, AfterReplay),
+    Third = Bound#{nonce_key := <<"enterprise-nonce:v1:", 3:256>>},
+    {_, {error, group_member_version_mismatch}} = Apply(setelement(6, Command, Third), Revoked),
+    check_enterprise_channel_commit(Apply, WithRules, Tenant, Now, Proof, Authority, Response).
+
+check_enterprise_channel_commit(Apply, Initial, Tenant, Now, Proof, Authority, Response) ->
+    Audience = [#{<<"user_id">> => 101, <<"activation_version">> => 5, <<"valid_until_ms">> => null}],
+    Hash = crypto:hash(sha256, term_to_binary([{101, 5, null}], [deterministic, {minor_version, 2}])),
+    Fences = [{<<"channel-feed-owner:17">>, 1, <<"owned">>},
+        {<<"channel-feed-status:17">>, 1, <<"active:workspace:organization:", 3:64, 21:64>>},
+        {<<"channel-feed-audience:17">>, 1, Hash}],
+    Ready = lists:foldl(fun({Fence, 1, Value}, State) ->
+        {Pending, ok} = Apply({revision_fence, Tenant, {prepare, Fence, 1, <<>>}}, State),
+        {Resolved, ok} = Apply({revision_fence, Tenant, {resolve, Fence, 1, Value}}, Pending),
+        Resolved
+    end, Initial, Fences),
+    Payload = #{<<"domain">> => <<"channel_feed">>, <<"kind">> => <<"publish">>,
+        <<"actor_id">> => 101, <<"channel_id">> => 17, <<"message_id">> => 77,
+        <<"msg_type">> => <<"text">>, <<"content">> => <<"channel text">>, <<"recipients">> => Audience,
+        <<"message_payload">> => #{}, <<"author_name">> => <<>>, <<"author_avatar">> => <<>>,
+        <<"enterprise_attribution">> => #{<<"organization_id">> => 3, <<"source_kind">> => <<"application">>,
+            <<"source_id">> => 1, <<"sender_kind">> => <<"human">>, <<"msg_id">> => <<"channel-request">>}},
+    Request = #{scope => <<"channel:17">>, request_id => <<"channel-request">>, expected_head => 0,
+        expected_revisions => Fences, payload => iolist_to_binary(json:encode(Payload))},
+    {ok, #{event_id := Id, partition_key := Partition} = Event} = imboy_journal_fenced_append:event(Request, Proof),
+    {ok, Key, Digest} = imboy_journal_expiring_grant:enterprise_resource_binding(Authority, Event),
+    {WithResource, ok} = Apply({expiring_grant, Tenant, {put, Key, missing, Now + 500, Digest}}, Ready),
+    Bound = Authority#{resource_grant_key => Key},
+    {Committed, {ok, committed, Response, {Id, Partition, 1}}} =
+        Apply({append_enterprise_channel, Request, Proof, Bound, Event}, WithResource),
+    EventHash = crypto:hash(sha256, term_to_binary(Event, [deterministic, {minor_version, 2}])),
+    {_, ok} = Apply({verify_enterprise_channel, Id, Partition, 1, Now, EventHash}, Committed),
+    {_, {error, untrusted_fenced_event}} = Apply({verify_fenced_event, Id, Partition, 1, Now, EventHash}, Committed),
+    {Retried, {ok, duplicate, Response}} =
+        Apply({append_enterprise_channel, Request, Proof, Bound#{nonce_key := <<"enterprise-nonce:v1:", 8:256>>},
+            Event}, Committed),
+    {Projected, {ok, checkpointed, 1}, _} = Apply({checkpoint, <<"pg">>, Partition, 1}, Retried),
+    {Reclaimed, ok, _} = imboy_journal_wal_machine:apply(
+        #{machine_version => 51, index => 12, system_time => Now + 3600000},
+        {reclaim_expired_group, Partition}, Projected),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(Id, Reclaimed)),
+    {_, ok} = Apply({verify_enterprise_channel, Id, Partition, 1, Now, EventHash}, Reclaimed),
+    {_, {error, untrusted_fenced_event}} = Apply({verify_fenced_event, Id, Partition, 1, Now, EventHash}, Reclaimed),
+    {_, {error, untrusted_fenced_event}} = Apply({verify_enterprise_channel, Id, Partition, 1, Now, <<0:256>>}, Reclaimed),
+    {Held, ok} = Apply({revision_fence, Tenant, {prepare, <<"channel-feed-owner:17">>, 2, <<>>}}, Retried),
+    {_, {error, revision_precondition_failed}} =
+        Apply({append_enterprise_channel, Request, Proof, Bound#{nonce_key := <<"enterprise-nonce:v1:", 9:256>>},
+            Event}, Held).
