@@ -1,6 +1,7 @@
 -module(imboy_journal_s2c_delete).
 -moduledoc "Authorization and source witnesses for terminal S2C delete intents.".
 -export([event_id/6, prepare/7, remember/5, member_transition/8, recipient_status/6, verify_digest/5]).
+-export([receipt_event/2, receipt_partition/2, receipt_id/2, reserved_receipt/1, verify_receipt_digest/5]).
 
 -define(TYPE, <<"message.s2c.delete.v1">>).
 -spec event_id(binary(), pos_integer(), binary(), pos_integer(), pos_integer(), binary()) -> binary().
@@ -10,6 +11,45 @@ event_id(Tenant, Epoch, Action, Actor, Scope, Target) ->
 
 encode(Term) -> term_to_binary(Term, [deterministic, {minor_version,2}]).
 
+-spec receipt_event(binary(), map()) -> {ok, map()} | {error, invalid_s2c_device_ack}.
+receipt_event(Target,
+              #{tenant := Tenant, actor := Actor, device := Device} = Proof)
+  when byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+       is_integer(Actor), Actor > 0, Actor =< 16#7fffffffffffffff,
+       byte_size(Device) > 0, byte_size(Device) =< 256,
+       (is_binary(Target) andalso
+        (byte_size(Target) =:= 71 andalso
+         (binary_part(Target, 0, 7) =:= <<"s2cdel:">> orelse binary_part(Target, 0, 7) =:= <<"c2cmut:">>) orelse
+         byte_size(Target) =:= 74 andalso binary_part(Target, 0, 10) =:= <<"s2cnotice:">>)) ->
+    Payload = receipt_payload(Target, Proof),
+    Id = receipt_id(Target, Proof),
+    {ok, #{event_id => Id, idempotency_key => Id,
+           partition_key => receipt_partition(Tenant, Actor),
+           event_type => <<"sync.s2c_device_ack.v1">>, schema_version => 1,
+           producer_id => integer_to_binary(Actor), payload => Payload}};
+receipt_event(_, _) ->
+    {error, invalid_s2c_device_ack}.
+
+-spec receipt_partition(binary(), pos_integer()) -> binary().
+receipt_partition(Tenant, Actor) ->
+    Bucket = integer_to_binary(erlang:phash2({Tenant, Actor}, 64)),
+    <<"s2cack:", Bucket/binary>>.
+
+-spec receipt_id(binary(), map()) -> binary().
+receipt_id(Target, Proof) ->
+    Hash = crypto:hash(sha256, receipt_payload(Target, Proof)),
+    <<"s2c-device-ack:", (binary:encode_hex(Hash))/binary>>.
+
+receipt_payload(Target, #{tenant := Tenant, actor := Actor, device := Device}) ->
+    encode({Tenant, Actor, Device, Target}).
+
+-spec reserved_receipt(map()) -> boolean().
+reserved_receipt(#{event_id := <<"s2c-device-ack:", _/binary>>}) -> true;
+reserved_receipt(#{idempotency_key := <<"s2c-device-ack:", _/binary>>}) -> true;
+reserved_receipt(#{partition_key := <<"s2cack:", _/binary>>}) -> true;
+reserved_receipt(#{event_type := <<"sync.s2c_device_ack.v1">>}) -> true;
+reserved_receipt(_) -> false.
+
 %% Called only for new, guarded source appends. The witness is a fixed-size
 %% tuple per canonical source ID. No original payload or recipient list is retained.
 %% Do not manufacture a witness for noncanonical envelopes from older callers.
@@ -17,7 +57,7 @@ encode(Term) -> term_to_binary(Term, [deterministic, {minor_version,2}]).
 %% source tombstones survive checkpoint reclamation, bounding this map by the
 %% same max_dedup_entries limit throughout snapshot recovery.
 -spec remember(map(), pos_integer(), map(), pos_integer(), map()) -> map().
-remember(#{index := Index, machine_version := V, delete_source := {Tenant,Epoch,Actor,Scope,Kind}},
+remember(#{index := Index, machine_version := V, delete_source := {Tenant,Epoch,Actor,Scope,Kind}} = Meta,
          Seq, #{event_id := EId, partition_key := P, payload := Payload}, _Version, State) when V >= 27 ->
     try json:decode(Payload) of
         #{<<"msg_id">> := T, <<"from_id">> := Actor} = Body
@@ -26,13 +66,21 @@ remember(#{index := Index, machine_version := V, delete_source := {Tenant,Epoch,
                 true ->
                     K = {Tenant,Epoch,P,T},
                     All = maps:get(delete_source_witnesses, State, #{}),
-                    W = case maps:is_key(K, All) of true -> ambiguous; false -> {Actor,Seq,Index} end,
+                    W = case maps:is_key(K, All) of true -> ambiguous; false -> source_witness(Meta, Kind, Actor, Seq, Index) end,
                     State#{delete_source_witnesses => All#{K => W}};
                 false -> State
             end;
         _ -> State
     catch error:_ -> State end;
 remember(_, _, _, _, State) -> State.
+
+%% Preserve the v27 witness shape when replaying old entries. On v34 the
+%% ordered Ra admission clock remains available after the body is reclaimed.
+source_witness(#{machine_version := V, system_time := AcceptedAt}, {c2c,_}, Actor, Seq, Index)
+  when V >= 34, is_integer(AcceptedAt), AcceptedAt > 0 ->
+    {Actor,Seq,Index,AcceptedAt};
+source_witness(_, _, Actor, Seq, Index) ->
+    {Actor,Seq,Index}.
 
 canonical({c2c,D}, EId, Actor, Scope, T, #{<<"to_id">> := Scope, <<"sender_did">> := D})
   when is_binary(D), byte_size(D) > 0 ->
@@ -111,6 +159,8 @@ clean_partition(P,State) ->
 
 prepare_new(Action,Scope,Target,Epoch,Tenant,Actor,Source,Current,Id,P,State) ->
     case maps:get({Tenant,Epoch,Source,Target},maps:get(delete_source_witnesses,State,#{}),missing) of
+        {Owner,Seq,Index,_AcceptedAt} ->
+            build(Action,Scope,Target,Epoch,Tenant,Actor,Source,Current,Owner,Seq,Index,Id,P,State);
         {Owner,Seq,Index} ->
             build(Action,Scope,Target,Epoch,Tenant,Actor,Source,Current,Owner,Seq,Index,Id,P,State);
         ambiguous -> {error,ambiguous_delete_target};
@@ -167,6 +217,14 @@ build(Action,Scope,Target,Epoch,T,Actor,Source,Current,Owner,Seq,I,Id,P,State) -
 
 %% The tag belongs solely to a guarded commit. Earlier generic lookalikes do
 %% not acquire this capability even if every public envelope byte matches.
+-spec verify_receipt_digest(binary(), binary(), pos_integer(), binary(), map()) ->
+    ok | {error, untrusted_s2c_receipt}.
+verify_receipt_digest(Id, Partition, Seq, Digest, State) ->
+    case maps:find(Id, maps:get(idempotency, State)) of
+        {ok, {Id, {guarded_s2c_ack_v30, Digest}, Partition, Seq}} -> ok;
+        _ -> {error, untrusted_s2c_receipt}
+    end.
+
 -spec verify_digest(binary(),binary(),pos_integer(),binary(),map()) -> ok | {error,atom()}.
 verify_digest(Id,Partition,Seq,Digest,State) ->
     case maps:find(Id,maps:get(idempotency,State)) of

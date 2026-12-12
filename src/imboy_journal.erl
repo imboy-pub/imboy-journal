@@ -1,8 +1,20 @@
 -module(imboy_journal).
+-export([peer_leave_status/8]).
+-export([append_fenced_event/3, fenced_event_id/4, fenced_event_partition/2, verify_fenced_event/2]).
 
--export([append_group_device_ack/5, c2c_replay_refs/4, append_c2c_device_ack/3, append_c2c_message_ack/3]).
--export([verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
--export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4, group_action_replay_ranges/2, check_group_action_replay/5]).
+-export([rejoin_group/9, group_rejoin_context/5, check_group_replay_tenure/5]).
+-export([group_control_ready/1, append_group_alias/6, record_personal_group_scope/4, personal_group_scope_ready/4, check_group_alias_notice/8, group_alias_member_context/3]).
+-export([hold_group_parent_authority/6, publish_group_parent_authority/7, check_group_parent_authority/5, revoke_group_parent_member/8, group_parent_departure_snapshot/7, group_parent_departure_ready/5]).
+-export([supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
+-export([append_group_with_sequence/6]).
+-export([append_group_role_change/4, group_role_receipt/4, check_group_role_notice/5, bind_parent_group_moderation_roles/5, bind_channel_group_moderation_roles/5, parent_group_moderation_roles_ready/5]).
+-export([append_group_mute/5, append_authorized_group_mute/4, check_group_mute_notice/8, bind_group_moderation_roles/5]).
+-export([revision_fence/3, append_c2c_mutation/4, verify_c2c_mutation/2, c2c_read_source_positions/2, c2c_mutation_accepted_at/2, c2c_mutation_replay_refs/4]).
+-export([due_recipient_hints/2, complete_recipient_hint/3, scheduled_recipient_mutation/6, scheduled_recipient_holds/4]).
+-export([append_recipient/5, append_recipient_at/6, cancel_scheduled_recipient/4, recipient_replay_refs/4, s2c_replay_refs/4, verify_recipient/2]).
+-export([confirmed_c2c_devices/5, append_group_device_ack/5, c2c_replay_refs/4, append_c2c_device_ack/3, append_c2c_message_ack/3]).
+-export([append_s2c_device_ack/3, verify_s2c_device_ack/2, s2c_delete_replay_refs/4, verify_s2c_delete/2, append_s2c_delete/6, s2c_group_recipient_status/6, check_s2c_group_recipient/5]).
+-export([activate_group_cutover/5, activate_group_baseline/6, set_group_member/6, leave_group/5, dissolve_group/5, group_member_status/5, group_member_status_batch/4, check_group_send/5, group_send_context/4, group_replay_ranges/2, check_group_replay/5, check_group_delivery/5, check_group_delivery_batch/5, append_group/6, append_group_action/5, group_action_recipients/4, group_action_replay_ranges/2, check_group_action_replay/5]).
 
 -export([
     append/1,
@@ -37,6 +49,7 @@
     checkpoint/4,
     checkpoint_position/2,
     list_partitions/0,
+    partition_head/2,
     overview/0,
     health/0,
     health/1,
@@ -219,24 +232,264 @@ activate_group_baseline(Group, Tenant, Epoch, PGHighWater, Members, Timeout)
 activate_group_baseline(_, _, _, _, _, _) ->
     {error, invalid_group_baseline}.
 
+activate_parent_group_baseline(Group, Tenant, Epoch, PGHighWater, Members, Token, Timeout)
+    when is_map(Members), map_size(Members) > 0, map_size(Members) =< 5000 ->
+    wal_owner_command({activate_parent_group_baseline, Group, Tenant, Epoch, PGHighWater, Members, Token}, Timeout);
+activate_parent_group_baseline(_, _, _, _, _, _, _) ->
+    {error, invalid_group_baseline}.
+
+supports_channel_admission(Timeout) ->
+    wal_owner_command(supports_channel_admission, Timeout).
+
+%% The Backend must verify channel eligibility and reserve the exact Ra hold.
+admit_channel_group_member(Tenant, Group, Epoch, Actor, Capacity, Revision, Token, Timeout) ->
+    wal_owner_command({admit_channel_group_member, Tenant, Group, Epoch, Actor, Capacity, Revision, Token}, Timeout).
+
+%% Ordered probe for deployment admission. A local code version cannot prove
+%% that the Ra cluster has activated the corresponding command contract.
+-spec group_control_ready(timeout_ms()) -> term().
+group_control_ready(Timeout) ->
+    wal_owner_command(group_control_ready, Timeout).
+
+%% Trusted Backend caller; authorization must precede the command.
+-spec append_group_mute(binary(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
+append_group_mute(Tenant, Group, Epoch, Request, Timeout) ->
+    case imboy_journal_group_auth:mute_event(Tenant, Group, Epoch, Request) of
+        {ok, Event} ->
+            Deadline = deadline(Timeout),
+            case wal_owner_command({group_mute_context, Tenant, Group, Epoch}, remaining(Deadline)) of
+                {ok, {ok, Revision, Audience}, _} ->
+                    Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+                    Command = {append_group_mute, Tenant, Group, Epoch, Request, Event, Revision, Index},
+                    append_command_for_server(Command, Event, remaining(Deadline));
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+append_authorized_group_mute(Group, #{target := Target} = Input,
+        #{tenant := Tenant, actor := Actor} = Proof, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Deadline = deadline(Timeout),
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        false -> {error, invalid_lease_proof};
+        true ->
+            case wal_owner_command({authorized_group_mute_context, Group, Target, Proof}, remaining(Deadline)) of
+                {ok, {ok, Epoch, ActorVersion, TargetVersion, Revision, Audience}, _} ->
+                    Request = Input#{actor => Actor, actor_version => ActorVersion, target_version => TargetVersion},
+                    case imboy_journal_group_auth:mute_event(Tenant, Group, Epoch, Request) of
+                        {ok, Event} ->
+                            Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+                            Command = {append_group_mute, Tenant, Group, Epoch, Request, Event, Revision, Index},
+                            append_command_for_server({authorized_group_mute, Proof, Command}, Event, remaining(Deadline));
+                        Error -> Error
+                    end;
+                Error -> Error
+            end
+    end;
+append_authorized_group_mute(_, _, _, _) ->
+    {error, invalid_group_mute}.
+
+-spec append_group_role_change(pos_integer(), map(), map(), timeout_ms()) -> term().
+append_group_role_change(Group, #{target := Target} = Input,
+        #{tenant := Tenant, actor := Actor} = Proof, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Deadline = deadline(Timeout),
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        false -> {error, invalid_lease_proof};
+        true ->
+            Context = case wal_owner_command({group_role_request_context, Group, Input, Proof}, remaining(Deadline)) of
+                {ok, {error, unsupported_command}, _} ->
+                    wal_owner_command({group_role_change_context, Group, Target, Proof}, remaining(Deadline));
+                Other -> Other
+            end,
+            case Context of
+                {ok, {ok, Epoch, AV, TV, Revision, Audience}, _} ->
+                    Request = Input#{actor => Actor, actor_version => AV, target_version => TV},
+                    case imboy_journal_group_auth:role_change_event(Tenant, Group, Epoch, Request) of
+                        {ok, Event} ->
+                            Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+                            Command = {append_group_role_change, Group, Epoch, Request, Proof, Event, Revision, Index},
+                            append_command_for_server(Command, Event, remaining(Deadline));
+                        Error -> Error
+                    end;
+                Error -> Error
+            end
+    end;
+append_group_role_change(_, _, _, _) ->
+    {error, invalid_group_role_change}.
+
+-spec group_role_receipt(pos_integer(), map(), map(), timeout_ms()) -> term().
+group_role_receipt(Group, Input, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_role_receipt, Group, Input, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+-spec check_group_role_notice(binary(), pos_integer(), pos_integer(),
+    [{pos_integer(), pos_integer()}], timeout_ms()) -> term().
+check_group_role_notice(Tenant, Group, Epoch, Members, Timeout) ->
+    wal_owner_command({check_group_role_notice, Tenant, Group, Epoch, Members}, Timeout).
+
+check_group_mute_notice(Tenant, Group, Epoch, Target, TargetVersion, Recipient, RecipientVersion, Timeout) ->
+    wal_owner_command({check_group_mute_notice, Tenant, Group, Epoch, Target, TargetVersion,
+        Recipient, RecipientVersion}, Timeout).
+
+%% Trusted control plane: hold the next revision before mutating parent policy.
+hold_group_parent_authority(Tenant, Group, Epoch, Revision, Token, Timeout) ->
+    wal_owner_command({hold_group_parent_authority, Tenant, Group, Epoch, Revision, Token}, Timeout).
+
+publish_group_parent_authority(Tenant, Group, Epoch, Revision, Token, Grants, Timeout) ->
+    wal_owner_command({publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}, Timeout).
+
+supports_read_only_group_parent(Timeout) ->
+    wal_owner_command(supports_read_only_group_parent, Timeout).
+
+check_group_parent_authority(Tenant, Group, Epoch, Uid, Timeout) ->
+    wal_owner_command({check_group_parent_authority, Tenant, Group, Epoch, Uid}, Timeout).
+
+group_parent_departure_ready(Tenant, Group, Epoch, Token, Timeout) ->
+    wal_owner_command({group_parent_departure_ready, Tenant, Group, Epoch, Token}, Timeout).
+
+group_parent_departure_snapshot(Tenant, Group, Epoch, Revision, Token, Uid, Timeout) ->
+    wal_owner_command({group_parent_departure_snapshot, Tenant, Group, Epoch, Revision, Token, Uid}, Timeout).
+
+revoke_group_parent_member(Tenant, Group, Epoch, Uid, Version, Revision, Token, Timeout) ->
+    case imboy_journal_parent_auth:revocation_event(Group, Epoch, Uid, Version) of
+        {ok, Event} ->
+            Command = {revoke_group_parent_member, Tenant, Group, Epoch, Uid, Version, Revision, Token, Event},
+            append_command_for_server(Command, Event, Timeout);
+        Error -> Error
+    end.
+
+%% Only the trusted cutover path may publish the frozen role roster.
+parent_group_moderation_roles_ready(Tenant, Group, Epoch, Scope, Timeout) ->
+    wal_owner_command({parent_group_moderation_roles_ready, Tenant, Group, Epoch, Scope}, Timeout).
+
+bind_channel_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout) ->
+    wal_owner_command({bind_channel_group_moderation_roles, Tenant, Group, Epoch, Roles}, Timeout).
+
+bind_parent_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout) ->
+    wal_owner_command({bind_parent_group_moderation_roles, Tenant, Group, Epoch, Roles}, Timeout).
+
+bind_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout) ->
+    wal_owner_command({bind_group_moderation_roles, Tenant, Group, Epoch, Roles}, Timeout).
+
 %% Trusted control callers order membership changes on the same Ra log.
 -spec set_group_member(pos_integer(), binary(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
 set_group_member(Group, Tenant, Epoch, Actor, Member, Timeout) ->
     wal_owner_command({set_group_member, Group, Tenant, Epoch, Actor, Member}, Timeout).
 
+%% A trusted caller passes the group capacity checked by its admission policy.
+%% The machine compares the observed WAL position and checks capacity again
+%% against the ordered Ra membership, so concurrent joins cannot overbook.
+-spec rejoin_group(binary(), pos_integer(), pos_integer(), pos_integer(),
+                   pos_integer(), non_neg_integer(), pos_integer(), term(), timeout_ms()) -> term().
+rejoin_group(Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Timeout) ->
+    case imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, Actor, Version, Position) of
+        {ok, Event} ->
+            Command = {rejoin_group, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event},
+            append_command_for_server(Command, Event, Timeout);
+        Error -> Error
+    end.
+
+%% Trusted cutover caller records the group scope from the fenced PostgreSQL row.
+-spec record_personal_group_scope(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+record_personal_group_scope(Tenant, Group, Epoch, Timeout) ->
+    wal_owner_command({record_personal_group_scope, Tenant, Group, Epoch}, Timeout).
+
+-spec personal_group_scope_ready(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+personal_group_scope_ready(Tenant, Group, Epoch, Timeout) ->
+    wal_owner_command({personal_group_scope_ready, Tenant, Group, Epoch}, Timeout).
+
+-spec group_alias_member_context(pos_integer(), map(), timeout_ms()) -> term().
+group_alias_member_context(Group, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({group_alias_member_context, Group, Proof}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end.
+
+-spec check_group_alias_notice(binary(), pos_integer(), pos_integer(), pos_integer(),
+    pos_integer(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+check_group_alias_notice(Tenant, Group, Epoch, Actor, ActorVersion, Recipient, RecipientVersion, Timeout) ->
+    wal_owner_command({check_group_alias_notice, Tenant, Group, Epoch, Actor, ActorVersion,
+                       Recipient, RecipientVersion}, Timeout).
+
+-spec append_group_alias(pos_integer(), pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
+append_group_alias(Group, Epoch, Version, Request, #{actor := Actor, tenant := Tenant} = Proof, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Deadline = deadline(Timeout),
+    case {imboy_journal_lease:valid_proof(session, Proof),
+          imboy_journal_group_auth:alias_event(Tenant, Group, Epoch, Actor, Version, Request)} of
+        {true, {ok, Event}} ->
+            case wal_owner_command({group_alias_context, Group, Epoch, Version, Proof}, remaining(Deadline)) of
+                {ok, {ok, Revision, Audience}, _} ->
+                    Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+                    Command = {append_group_alias, Group, Epoch, Version, Proof, Request, Event, Revision, Index},
+                    append_command_for_server(Command, Event, remaining(Deadline));
+                Error -> Error
+            end;
+        _ -> {error, invalid_group_alias}
+    end;
+append_group_alias(_, _, _, _, _, _) -> {error, invalid_group_alias}.
+
+-spec group_rejoin_context(binary(), pos_integer(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+group_rejoin_context(Tenant, Group, Epoch, Actor, Timeout) ->
+    wal_owner_command({group_rejoin_context, Tenant, Group, Epoch, Actor}, Timeout).
+
 %% The actor is derived only from the signed session proof. ExpectedVersion
 %% makes a retried leave unable to revoke a later membership generation.
 -spec leave_group(pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
-leave_group(Group, Epoch, ExpectedVersion, Proof, Timeout) ->
+leave_group(Group, Epoch, ExpectedVersion, Proof, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    End = deadline(Timeout),
     case {imboy_journal_lease:valid_proof(session, Proof),
           imboy_journal_group_auth:leave_event(Group, Epoch, ExpectedVersion, Proof)} of
-        {true, {ok, Event}} ->
-            append_command_for_server(
-                {leave_group_and_append, Group, Epoch, ExpectedVersion, Proof, Event}, Event, Timeout
-            );
+        {true, {ok, OldEvent}} ->
+            case wal_owner_command({group_self_leave_audience, Group, Epoch, ExpectedVersion, Proof}, remaining(End)) of
+                {ok, {ok, Audience}, _} ->
+                    Event = OldEvent#{schema_version := 2},
+                    Notices = imboy_journal_group_auth:leave_notices(maps:get(tenant, Proof), Event, Audience),
+                    Index = imboy_journal_group_auth:group_notice_index(Notices),
+                    Command = {leave_group_with_notices, Group, Epoch, ExpectedVersion, Proof, Event, Index},
+                    case remaining(End) of
+                        0 -> {error, group_leave_timeout};
+                        Budget -> append_command_for_server(Command, Event, Budget)
+                    end;
+                Other -> Other
+            end;
         {false, _} -> {error, invalid_lease_proof};
         {true, Error} -> Error
-    end.
+    end;
+leave_group(_, _, _, _, _) ->
+    {error, invalid_timeout}.
+
+%% Trusted control caller; never accept this command from a user socket.
+-spec dissolve_group(binary(), pos_integer(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+dissolve_group(Tenant, Group, Epoch, Actor, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    End = deadline(Timeout),
+    case imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor) of
+        {ok, #{event_id := Source} = OldEvent} ->
+            case wal_owner_command({group_dissolution_audience, Tenant, Group, Epoch}, remaining(End)) of
+                {ok, {ok, Audience}, _} ->
+                    Notices = case Audience of
+                        retired -> [];
+                        _ -> imboy_journal_group_auth:dissolve_notices(Tenant, Group, Epoch, Actor, Source, Audience)
+                    end,
+                    Event = OldEvent#{schema_version := 2},
+                    Index = imboy_journal_group_auth:group_notice_index(Notices),
+                    Command = {dissolve_group_with_notices, Tenant, Group, Epoch, Actor, Event, Index},
+                    case remaining(End) of
+                        0 -> {error, group_dissolution_timeout};
+                        Budget -> append_command_for_server(Command, Event, Budget)
+                    end;
+                Other -> Other
+            end;
+        Error -> Error
+    end;
+dissolve_group(_, _, _, _, _) ->
+    {error, invalid_timeout}.
 
 %% Called by the trusted Backend after authenticating the requesting user.
 -spec group_member_status(pos_integer(), binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
@@ -366,15 +619,22 @@ group_replay_ranges(Proof, Timeout) ->
 
 %% Replay is eligible only for the current generation and an unconfirmed device.
 -spec check_group_replay(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
-check_group_replay(Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
+check_group_replay(Group, Epoch, Event, Proof, Timeout) ->
+    group_replay_command(check_group_replay, Group, Epoch, Event, Proof, Timeout).
+
+%% Include the authorized device owner's tenure from the same ordered read.
+-spec check_group_replay_tenure(pos_integer(), pos_integer(), event(), map(), timeout_ms()) -> term().
+check_group_replay_tenure(Group, Epoch, Event, Proof, Timeout) ->
+    group_replay_command(check_group_replay_tenure, Group, Epoch, Event, Proof, Timeout).
+
+group_replay_command(Command, Group, Epoch, #{partition_seq := Seq} = Event, Proof, Timeout)
   when is_integer(Seq), Seq > 0 ->
     case {validate(maps:remove(partition_seq, Event)), imboy_journal_lease:valid_proof(session, Proof)} of
-        {ok, true} ->
-            wal_owner_command({check_group_replay, Group, Epoch, Event, Proof}, Timeout);
+        {ok, true} -> wal_owner_command({Command, Group, Epoch, Event, Proof}, Timeout);
         {{error, _} = Error, _} -> Error;
         _ -> {error, invalid_lease_proof}
     end;
-check_group_replay(_, _, _, _, _) ->
+group_replay_command(_, _, _, _, _, _) ->
     {error, invalid_group_delivery}.
 
 %% Atomically authorize a delivery receipt against the same Ra state
@@ -393,6 +653,81 @@ append_group_device_ack(Group, Epoch, Target, Proof, Timeout) ->
             end;
         false -> {error, invalid_lease_proof}
     end.
+
+-spec append_fenced_event(map(), map(), timeout_ms()) -> term().
+append_fenced_event(Request, Proof, Timeout) ->
+    case {imboy_journal_lease:valid_proof(session, Proof), imboy_journal_fenced_append:event(Request, Proof)} of
+        {true, {ok, Event}} -> append_command_for_server({append_fenced_event, Request, Proof, Event}, Event, Timeout);
+        {false, _} -> {error, invalid_lease_proof};
+        {_, Error} -> Error
+    end.
+
+-spec fenced_event_id(binary(), binary(), pos_integer(), binary()) -> {ok, binary()} | {error, term()}.
+fenced_event_id(Tenant, Scope, Actor, RequestId) ->
+    Request = #{scope => Scope, request_id => RequestId, payload => <<0>>},
+    case imboy_journal_fenced_append:event(Request, #{tenant => Tenant, actor => Actor}) of
+        {ok, #{event_id := Id}} -> {ok, Id};
+        {error, _} = Error -> Error
+    end.
+
+-spec fenced_event_partition(binary(), binary()) -> binary().
+fenced_event_partition(Tenant, Scope) ->
+    imboy_journal_fenced_append:partition(Tenant, Scope).
+
+-spec verify_fenced_event(map(), timeout_ms()) -> term().
+verify_fenced_event(#{event_id := Id, partition_key := Partition, partition_seq := Seq,
+                      accepted_at_ms := Stamp} = Event, Timeout) ->
+    Original = maps:without([partition_seq, accepted_at_ms], Event),
+    Hash = crypto:hash(sha256, term_to_binary(Original, [deterministic, {minor_version, 2}])),
+    wal_owner_command({verify_fenced_event, Id, Partition, Seq, Stamp, Hash}, Timeout);
+verify_fenced_event(_, _) ->
+    {error, invalid_fenced_event}.
+
+-spec append_c2c_mutation(pos_integer(), map(), map(), timeout_ms()) -> term().
+append_c2c_mutation(Epoch, Request, Proof, Timeout) ->
+    case {imboy_journal_lease:valid_proof(c2c_send, Proof),
+          imboy_journal_c2c_mutation:event(Epoch, Request, Proof)} of
+        {true, {ok, Event}} ->
+            append_command_for_server({append_c2c_mutation, Epoch, Request, Proof, Event}, Event, Timeout);
+        {false, _} -> {error, invalid_lease_proof};
+        {_, Error} -> Error
+    end.
+
+-spec verify_c2c_mutation(map(), timeout_ms()) -> term().
+verify_c2c_mutation(#{event_id := Id, partition_key := Partition,
+                      partition_seq := Seq} = Event, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    AcceptedAt = maps:get(accepted_at_ms, Event, undefined),
+    Original = maps:without([partition_seq, accepted_at_ms], Event),
+    Digest = crypto:hash(sha256, term_to_binary(Original, [deterministic, {minor_version, 2}])),
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server,
+                {imboy_journal_c2c_mutation, verify, [Id, Partition, Seq, AcceptedAt, Digest]}, Timeout)
+        end)
+    end);
+verify_c2c_mutation(_, _) -> {error, invalid_c2c_mutation}.
+
+-spec c2c_read_source_positions(map(), timeout_ms()) -> term().
+c2c_read_source_positions(Event, Timeout)
+  when is_map(Event), (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_c2c_mutation, read_source_positions, [Event]}, Timeout)
+        end)
+    end);
+c2c_read_source_positions(_, _) ->
+    {error, invalid_c2c_mutation}.
+
+-spec c2c_mutation_accepted_at(binary(), timeout_ms()) -> term().
+c2c_mutation_accepted_at(<<"c2cmut:", Digest:64/binary>> = Id, Timeout)
+  when byte_size(Digest) =:= 64, (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_c2c_mutation, accepted_at, [Id]}, Timeout)
+        end)
+    end);
+c2c_mutation_accepted_at(_, _) -> {error, invalid_c2c_mutation}.
 
 %% The group action and its authorization are decided by the same Ra command.
 -spec append_group_action(pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
@@ -445,10 +780,16 @@ check_group_action_replay(_, _, _, _, _) ->
 %% this together with the session proof before assigning a sequence.
 -spec append_group(event(), pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
 append_group(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
+    append_group_command(append_group, Event, Group, Epoch, MemberVersion, Proof, Timeout).
+
+append_group_with_sequence(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
+    append_group_command(append_group_with_sequence, Event, Group, Epoch, MemberVersion, Proof, Timeout).
+
+append_group_command(Command, Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
     case {validate(Event), imboy_journal_lease:valid_proof(session, Proof)} of
         {ok, true} ->
             append_command_for_server(
-                {append_group, Group, Epoch, MemberVersion, Proof, Event}, Event, Timeout
+                {Command, Group, Epoch, MemberVersion, Proof, Event}, Event, Timeout
             );
         {{error, _} = Error, _} -> Error;
         _ -> {error, invalid_lease_proof}
@@ -496,6 +837,14 @@ verify_s2c_delete(#{event_id := Id, idempotency_key := Id, partition_key := P,
     s2c_query(verify_digest,[Id,P,Seq,Digest],Timeout);
 verify_s2c_delete(_,_) -> {error,invalid_s2c_delete}.
 
+-spec verify_s2c_device_ack(map(), timeout_ms()) -> term().
+verify_s2c_device_ack(#{event_id := Id, idempotency_key := Id, partition_key := Partition,
+                        partition_seq := Seq} = Event, Timeout) ->
+    Canonical = term_to_binary(maps:remove(partition_seq, Event), [deterministic, {minor_version, 2}]),
+    s2c_query(verify_receipt_digest, [Id, Partition, Seq, crypto:hash(sha256, Canonical)], Timeout);
+verify_s2c_device_ack(_, _) ->
+    {error, invalid_s2c_device_ack}.
+
 -spec s2c_group_recipient_status(pos_integer(),binary(),pos_integer(),pos_integer(),pos_integer(),timeout_ms()) -> term().
 s2c_group_recipient_status(G,Tenant,E,I,Uid,Timeout) ->
     s2c_query(recipient_status,[G,Tenant,E,I,Uid],Timeout).
@@ -505,6 +854,141 @@ s2c_query(F,Args,Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeou
         safe_call(fun() -> ra:consistent_query(Server,{imboy_journal_s2c_delete,F,Args},Timeout) end)
     end);
 s2c_query(_,_,_) -> {error,invalid_timeout}.
+
+-spec append_s2c_device_ack(binary(), map(), timeout_ms()) -> term().
+append_s2c_device_ack(Target, Proof, Timeout) ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true ->
+            case imboy_journal_s2c_delete:receipt_event(Target, Proof) of
+                {ok, Event} ->
+                    append_command_for_server({append_s2c_device_ack, Target, Proof, Event}, Event, Timeout);
+                Error -> Error
+            end;
+        false -> {error, invalid_lease_proof}
+    end.
+
+-spec s2c_delete_replay_refs(map(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+s2c_delete_replay_refs(Proof, After, Limit, Timeout)
+  when is_integer(After), After >= 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({s2c_delete_replay_refs, Proof, After, Limit}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+s2c_delete_replay_refs(_, _, _, _) ->
+    {error, invalid_s2c_replay_request}.
+
+%% Trusted producer only. Source identifies the committed business occurrence.
+-spec append_recipient(binary(), pos_integer(), binary(), binary(), timeout_ms()) -> term().
+append_recipient(Tenant, Recipient, Source, Payload, Timeout) ->
+    case imboy_journal_recipient:event(Tenant, Recipient, Source, Payload) of
+        {ok, Event} ->
+            append_command_for_server({append_recipient, Tenant, Recipient, Source, Event}, Event, Timeout);
+        Error -> Error
+    end.
+
+-spec append_recipient_at(binary(), pos_integer(), binary(), binary(), pos_integer(), timeout_ms()) -> term().
+append_recipient_at(Tenant, Recipient, Source, Payload, Due, Timeout) ->
+    case imboy_journal_recipient:event_at(Tenant, Recipient, Source, Payload, Due) of
+        {ok, Event} ->
+            append_command_for_server({append_recipient, Tenant, Recipient, Source, Event}, Event, Timeout);
+        Error -> Error
+    end.
+
+%% Trusted scheduler only. Cancellation is accepted until the ordered due time.
+-spec cancel_scheduled_recipient(binary(), pos_integer(), binary(), timeout_ms()) -> term().
+cancel_scheduled_recipient(Tenant, Recipient, Source, Timeout) ->
+    case imboy_journal_recipient:event(Tenant, Recipient, Source, <<>>) of
+        {ok, #{event_id := Id}} ->
+            wal_owner_command({cancel_scheduled_recipient, Tenant, Recipient, Id}, Timeout);
+        Error -> Error
+    end.
+
+%% Trusted scheduler. Only the mutation that installed a hold may resolve it.
+-spec scheduled_recipient_mutation(binary(), pos_integer(), binary(), hold | release | cancel,
+                                  binary(), timeout_ms()) -> term().
+scheduled_recipient_mutation(Tenant, Recipient, Source, Action, Token, Timeout)
+    when (Action =:= hold orelse Action =:= release orelse Action =:= cancel),
+         is_binary(Token), byte_size(Token) > 0, byte_size(Token) =< 64 ->
+    case imboy_journal_recipient:event(Tenant, Recipient, Source, <<>>) of
+        {ok, #{event_id := Id}} ->
+            wal_owner_command({scheduled_recipient_mutation, Tenant, Recipient, Id, Action, Token}, Timeout);
+        Error -> Error
+    end;
+scheduled_recipient_mutation(_, _, _, _, _, _) ->
+    {error, invalid_scheduled_recipient_mutation}.
+
+-spec scheduled_recipient_holds(binary(), binary(), pos_integer(), timeout_ms()) -> term().
+scheduled_recipient_holds(Tenant, After, Limit, Timeout)
+    when is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+         is_binary(After), byte_size(After) =< 74, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server,
+                {imboy_journal_wal_machine, query_scheduled_recipient_holds, [Tenant, After, Limit]}, Timeout)
+        end)
+    end);
+scheduled_recipient_holds(_, _, _, _) ->
+    {error, invalid_scheduled_recipient_holds_request}.
+
+-spec due_recipient_hints(pos_integer(), timeout_ms()) -> term().
+due_recipient_hints(Limit, Timeout) when is_integer(Limit), Limit > 0, Limit =< 64 ->
+    wal_owner_command({due_recipient_hints, Limit}, Timeout);
+due_recipient_hints(_, _) ->
+    {error, invalid_recipient_hint_limit}.
+
+-spec complete_recipient_hint(pos_integer(), binary(), timeout_ms()) -> term().
+complete_recipient_hint(Due, Id, Timeout) when is_integer(Due), Due > 0, is_binary(Id) ->
+    wal_owner_command({complete_recipient_hint, Due, Id}, Timeout);
+complete_recipient_hint(_, _, _) ->
+    {error, invalid_recipient_hint}.
+
+-spec peer_leave_status(binary(), binary(), pos_integer(), pos_integer(), pos_integer(),
+    pos_integer(), pos_integer(), timeout_ms()) -> term().
+peer_leave_status(Id, Tenant, Recipient, Group, Epoch, Actor, RevokedVersion, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Args = [Id, Tenant, Recipient, Group, Epoch, Actor, RevokedVersion],
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_recipient, peer_leave_status, Args}, Timeout)
+        end)
+    end);
+peer_leave_status(_, _, _, _, _, _, _, _) ->
+    {error, invalid_peer_leave}.
+
+-spec verify_recipient(map(), timeout_ms()) -> term().
+verify_recipient(#{event_id := Id, idempotency_key := Id, partition_key := Partition,
+                   partition_seq := Seq} = Event, Timeout)
+  when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    Canonical = term_to_binary(maps:remove(partition_seq, Event), [deterministic, {minor_version, 2}]),
+    Hash = crypto:hash(sha256, Canonical),
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_recipient, verify, [Id, Partition, Seq, Hash]}, Timeout)
+        end)
+    end);
+verify_recipient(_, _) ->
+    {error, invalid_recipient_event}.
+
+-spec recipient_replay_refs(map(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+recipient_replay_refs(Proof, After, Limit, Timeout) ->
+    replay_refs(recipient_replay_refs, Proof, After, Limit, Timeout).
+
+-spec c2c_mutation_replay_refs(map(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+c2c_mutation_replay_refs(Proof, After, Limit, Timeout) ->
+    replay_refs(c2c_mutation_replay_refs, Proof, After, Limit, Timeout).
+
+-spec s2c_replay_refs(map(), non_neg_integer(), pos_integer(), timeout_ms()) -> term().
+s2c_replay_refs(Proof, After, Limit, Timeout) ->
+    replay_refs(s2c_replay_refs, Proof, After, Limit, Timeout).
+
+replay_refs(Command, Proof, After, Limit, Timeout)
+  when is_integer(After), After >= 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    case imboy_journal_lease:valid_proof(session, Proof) of
+        true -> wal_owner_command({Command, Proof, After, Limit}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+replay_refs(_, _, _, _, _) ->
+    {error, invalid_s2c_replay_request}.
 
 -spec check_s2c_group_recipient(pos_integer(),pos_integer(),pos_integer(),map(),timeout_ms()) -> term().
 check_s2c_group_recipient(G,E,I,Proof,Timeout) ->
@@ -540,13 +1024,13 @@ ensure_lease_versions(Audience, Identity, Timeout) ->
     wal_owner_command({ensure_lease_versions, Audience, Identity}, Timeout).
 
 %% The machine answers {check_lease, ...} with `ok | {error, atom()}` and ra
-%% wraps it as {ok, Reply, Meta}; transport failures surface as {error, _}.
+%% wraps it as {ok, Reply, Leader}; transport failures can also time out.
 -spec check_session_lease(map(), timeout_ms()) ->
-    {ok, ok | {error, atom()}, map()} | {error, term()}.
+    {ok, ok | {error, atom()}, server_id()} | {error, term()} | {timeout, server_id()}.
 check_session_lease(Proof, Timeout) -> check_lease(session, Proof, Timeout).
 
 -spec check_c2c_lease(map(), timeout_ms()) ->
-    {ok, ok | {error, atom()}, map()} | {error, term()}.
+    {ok, ok | {error, atom()}, server_id()} | {error, term()} | {timeout, server_id()}.
 check_c2c_lease(Proof, Timeout) -> check_lease(c2c_send, Proof, Timeout).
 
 %% A purpose-specific correlation key for a verified Native connection.
@@ -589,6 +1073,10 @@ check_lease(Aud, Proof, Timeout) ->
         true -> wal_owner_command({check_lease, Aud, Proof}, Timeout);
         false -> {error, invalid_lease_proof}
     end.
+
+-spec revision_fence(binary(), tuple(), timeout_ms()) -> term().
+revision_fence(Tenant, Operation, Timeout) ->
+    wal_owner_command({revision_fence, Tenant, Operation}, Timeout).
 
 wal_owner_command(Command, Timeout) when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
     with_server(fun(ServerId) ->
@@ -673,6 +1161,18 @@ checkpoint_position(ConsumerId, Partition) ->
         end)
     end).
 
+%% Read one partition watermark without enumerating unrelated partitions.
+-spec partition_head(binary(), timeout_ms()) -> term().
+partition_head(Partition, Timeout) when is_binary(Partition), byte_size(Partition) > 0,
+        (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    with_server(fun(ServerId) ->
+        safe_call(fun() ->
+            ra:leader_query(ServerId, {imboy_journal_wal_machine, query_partition_head, [Partition]}, Timeout)
+        end)
+    end);
+partition_head(_, _) ->
+    {error, invalid_partition_head_request}.
+
 -spec list_partitions() -> term().
 list_partitions() ->
     with_server(fun(ServerId) ->
@@ -749,3 +1249,29 @@ validate(Event) when is_map(Event) ->
     end;
 validate(_) ->
     {error, invalid_event}.
+
+%% Trusted recovery workers only. This query confers no delivery permissions.
+-spec confirmed_c2c_devices(binary(), binary(), pos_integer(), [binary()], timeout_ms()) -> term().
+confirmed_c2c_devices(Target, Tenant, Actor, Devices, Timeout)
+  when is_binary(Target), byte_size(Target) > 0, byte_size(Target) =< 256,
+       is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
+       is_integer(Actor), Actor > 0, is_list(Devices), length(Devices) =< 64,
+       (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    case lists:all(fun(D) -> is_binary(D) andalso byte_size(D) > 0 andalso byte_size(D) =< 256 end, Devices) of
+        true ->
+            %% Only positive committed receipts suppress a compensation offer.
+            %% A lagging follower can cause a retry, never an omitted delivery.
+            with_server(fun
+                ({_, Node} = Server) when Node =:= node() ->
+                    safe_call(fun() ->
+                        Query = {imboy_journal_c2c_receipt, confirmed_devices, [Target, Tenant, Actor, Devices]},
+                        case ra:local_query(Server, Query, Timeout) of
+                            {ok, {_, Found}, Leader} -> {ok, Found, Leader};
+                            Other -> Other
+                        end
+                    end);
+                (_) -> {error, nonlocal_member}
+            end);
+        false -> {error, invalid_device_batch}
+    end;
+confirmed_c2c_devices(_, _, _, _, _) -> {error, invalid_device_batch}.

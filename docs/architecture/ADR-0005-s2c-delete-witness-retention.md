@@ -30,6 +30,21 @@ v27 在既有 C2C/C2G 受保护消息提交中保留最小见证
 `C2G_DEL_FOR_ME` 仍只包含操作者。消费端按接收 UID 派生稳定通知，沿用逐设备 ACK；
 API、业务身份、租约和容量规则不变。已受理事件保留原冻结集合，重复调用不改写旧事件。
 
+### 通用引擎的边界
+
+删除动作白名单、源见证、成员代际和收件人冻结属于 IMBoy 策略。
+当前由 `imboy_journal_s2c_delete` 实现，Ra 状态机仍直接分派专用命令并
+在受保护源事件提交时写入见证。项目目前完成了存储复用，业务策略仍与机器版本绑定。
+
+删除受理和通用 `append/2` 使用同一 WAL 写入、分区读、checkpoint、容量和
+幂等收据。真实 Ra 回归在同一日志交错写入删除和不透明的
+`customer.invoice.recorded`，并在 checkpoint、快照和 VM 强制退出后
+用原 ID 验证两类收据。通用 append 无法提交专用删除信封。
+
+后续抽取策略时，保留上述原子授权，按持久化命令及机器版本绑定确定性策略，
+保留旧命令、指纹与快照兼容。旧版 Ra 回放依赖稳定的策略实现；
+Backend 负责签发证明、投影和设备投递。
+
 ### 容量与恢复不变量
 
 * `remember/5` 只在 `append_within_global_capacity/4` 通过全部容量检查后调用。
@@ -49,9 +64,8 @@ API、业务身份、租约和容量规则不变。已受理事件保留原冻�
 `delete_legacy_partition_pending`，避免接受一条无法越过旧记录投影的新动作。
 
 回归用例 `dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_`
-将容量设为五，提交两个原件和三个删除收据；回收后只有 `c2g:` 源正文按重放窗口
-仍驻留，`s2cdel:` 与 C2C 分区仍按 checkpoint 回收，去重名额保持占满，
-验证拒绝新写入。
+将容量设为六，提交两个原件、三个删除收据和一个不透明事件。v29 保留两个源正文
+供离线重放，删除及通用事件按 checkpoint 回收正文。去重名额继续占满，新写入被拒。
 测试等待真实 Ra snapshot 写成，再强制终止 VM 并以同盘恢复，复核预算、见证及原收据。
 运行 `rebar3 eunit --module=imboy_journal_s2c_delete_tests`。该测试的故障范围是
 单成员同盘恢复；真实设备和 PostgreSQL 30 分钟停机仍由 Backend 集成验收。
@@ -126,12 +140,43 @@ cannot accept a new obligation behind an unprojectable old entry.
 
 The regression
 `dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_` sets the
-cap to five, accepts two sources and three deletion receipts; after reclamation
-only the `c2g:` source body stays resident for the replay window, while
-`s2cdel:` and C2C partitions still reclaim at their checkpoint. The dedup budget
-stays full, so new appends are rejected. It waits for an actual Ra
+cap to six and accepts two sources, three deletion receipts, and one opaque
+event. Version 29 retains both source bodies for offline replay and reclaims
+delete and generic event bodies at their checkpoint. The dedup budget stays
+full, so new appends are rejected. It waits for an actual Ra
 snapshot, abruptly terminates the VM, reopens the same store and checks capacity,
 witnesses and the original receipt again. Run
 `rebar3 eunit --module=imboy_journal_s2c_delete_tests`. Its failure model is
 single-member recovery from the same disk. Real-device and 30-minute PostgreSQL
 outage acceptance belongs to Backend integration.
+
+## v30 删除通知正文保留 / Delete notice payload retention
+
+v30 生效后，受控删除事件从 Ra 受理起保留正文 60 分钟，并沿用消费方
+checkpoint 和容量限制。全部必需消费方追平且保留期到期后，空闲分区
+也会通过已有定时回收机制释放正文。v29 已回收的正文无法从升级中恢复。
+
+From the effective v30 onward, guarded delete payloads are retained for 60
+minutes from Ra admission, subject to existing capacity limits. Idle partitions
+reclaim payloads after the retention deadline and all required checkpoints.
+Upgrading cannot recover payloads already reclaimed under v29.
+
+`s2c_delete_replay_refs/4` 按租户和收件人分页返回仍保留的事件引用。
+会话租约与群成员代际由 Ra 复核。全页均被过滤时，继续使用返回的扫描
+游标。该游标记录读取位置，设备应用成功仍需单独确认。
+
+`append_s2c_device_ack/3` 将回执绑定到租户、收件人、设备和确切的删除事件。
+Ra 复核会话租约及该收件人的当前授权。同一设备重试沿用原回执，
+同账号的其他设备仍可补拉。通用追加入口拒绝该保留事件类型。
+
+## v34 单聊原消息受理时间 / Direct message admission time
+
+v34 生效后，新受控单聊原消息的见证增加 Ra 受理时间，正文回收后仍保留。
+原见证键及去重容量限制保持一致。删除路径接受两种见证形态，旧日志
+重放沿用原版本的形态。升级本身无法补齐历史见证的时间。
+
+For guarded direct messages admitted under v34, the source witness also
+stores the ordered Ra admission time. The timestamp survives payload
+reclamation and uses the existing deduplication capacity bound. Deletion
+accepts both witness shapes. Replaying an older entry preserves its original
+shape, so upgrading does not recover admission times for older witnesses.

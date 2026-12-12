@@ -531,10 +531,31 @@ c2g_action_shares_the_conversation_sequence_test() ->
     {A1, {ok, committed, ActionId, <<"c2gact:71">>, 1}} =
         send_action_v28(1001, Group, Epoch, Read, Receiver, M2),
     ?assertEqual(HighWater + 3, event_conv_seq(ActionId, A1)),
+    {ok, ReadEvent} = imboy_journal_group_auth:action_event(Group, Epoch, Read, Receiver),
+    Ref = make_ref(),
+    {A1, {ok, read_accepted}, [{log, [28], ReadPage}]} =
+        v28_at(1002, {read_partition_page, <<"c2gact:71">>, 1, 1, self(), Ref}, A1),
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [Projected]}}}] =
+        ReadPage([{append_group_action, Group, Epoch, Read, Receiver, ReadEvent}]),
+    ?assertEqual(
+        ReadEvent#{partition_seq => 1, conv_seq => HighWater + 3, accepted_at_ms => 1001},
+        Projected
+    ),
     %% The message appended after the action must not reuse its position.
-    {M3, {ok, committed, _, _, 3}} =
-        v28_at(1002, {append_group, Group, Epoch, 1, Sender, conv_seq_message(<<"m3">>)}, A1),
+    SequencedAppend = {append_group_with_sequence, Group, Epoch, 1, Sender, conv_seq_message(<<"m3">>)},
+    V42 = #{machine_version => 42, index => 29, system_time => 1002},
+    {M3, {ok, committed, _, _, 3, SentSeq}} = imboy_journal_wal_machine:apply(V42, SequencedAppend, A1),
+    ?assertEqual(HighWater + 4, SentSeq),
+    {M3, {ok, duplicate, _, _, 3, SentSeq}} = imboy_journal_wal_machine:apply(V42, SequencedAppend, M3),
     ?assertEqual(HighWater + 4, event_conv_seq(<<"m3">>, M3)),
+    MessageRef = make_ref(),
+    {M3, {ok, read_accepted}, [{log, [29], ReadMessage}]} =
+        imboy_journal_wal_machine:apply(V42, {read_partition_page, <<"c2g:71">>, 3, 1, self(), MessageRef}, M3),
+    [{send_msg, _, {imboy_journal_wal_reply, MessageRef, {ok, [Delivery]}}}] = ReadMessage([SequencedAppend]),
+    ?assertEqual(SentSeq, maps:get(conv_seq, Delivery)),
+    {M3, {ok, DeliverySeq}} = imboy_journal_wal_machine:apply(
+        V42, {check_group_delivery, Group, Epoch, Delivery#{conv_seq := 999}, Receiver}, M3),
+    ?assertEqual(HighWater + 4, DeliverySeq),
     %% And the counter keeps moving for a second action.
     Revoke =
         #{kind => revoke, target => <<"m3">>, id => <<"revoke">>, window_ms => 120000,
@@ -572,3 +593,582 @@ c2g_conversation_counter_backfills_on_upgrade_test() ->
     {A1, {ok, committed, ActionId, <<"c2gact:71">>, 1}} =
         send_action_v28(1001, Group, Epoch, Read, Receiver, Upgraded),
     ?assertEqual(HighWater + 3, event_conv_seq(ActionId, A1)).
+
+group_dissolution_commits_retirement_and_notice_together_test() ->
+    Tenant = <<"dissolve-tenant">>,
+    Group = 99, Epoch = 3, Actor = 101,
+    Partition = <<"c2g:99">>,
+    Control = <<"c2gctl:99">>,
+    Meta = #{machine_version => 33, index => 11, system_time => 1000},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Empty = imboy_journal_wal_machine:init(#{name => dissolve_qa, max_events => 1}),
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Activate = {activate_group_baseline, Group, Tenant, Epoch, 0, #{Actor => Member}},
+    {Active, {ok, _}} = Apply(Activate, Empty),
+    {ok, #{event_id := Id} = Event} = imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor),
+    Command = {dissolve_group, Tenant, Group, Epoch, Actor, Event},
+    {Active, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version => 32}, Command, Active),
+    {Active, {error, authorization_required}} = Apply({append, Event}, Active),
+    {ok, Foreign} = imboy_journal_group_auth:dissolve_event(<<"foreign">>, Group, Epoch, Actor),
+    {Active, {error, group_owner_mismatch}} =
+        Apply({dissolve_group, <<"foreign">>, Group, Epoch, Actor, Foreign}, Active),
+    {Retired, {ok, committed, Id, Control, 1}} = Apply(Command, Active),
+    {Retired, {ok, {retired, Epoch}}} = Apply({partition_owner, Partition}, Retired),
+    {Retired, {ok, duplicate, Id, Control, 1}} = Apply(Command, Retired),
+    {ok, Other} = imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor + 1),
+    {Retired, {error, idempotency_conflict}} =
+        Apply({dissolve_group, Tenant, Group, Epoch, Actor + 1, Other}, Retired),
+    Ordinary = Event#{event_id => <<"capacity">>, idempotency_key => <<"capacity">>,
+        event_type => <<"ordinary">>, partition_key => <<"ordinary">>},
+    {Full, {ok, committed, _, _, _}} = Apply({append, Ordinary}, Active),
+    {Full, {error, {capacity_exceeded, event_count}}} = Apply(Command, Full),
+    {Full, {ok, {active, Epoch}}} = Apply({partition_owner, Partition}, Full).
+
+
+group_dissolution_batch_rolls_back_on_notice_capacity_test() ->
+    Tenant = <<"dissolve-tenant">>, Group = 99, Epoch = 3, Actor = 101,
+    Partition = <<"c2g:99">>,
+    Meta = #{machine_version => 36, index => 11, system_time => 1000},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Empty = imboy_journal_wal_machine:init(#{name => dissolve_qa, max_events => 2}),
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    {Active, {ok, _}} = Apply(
+        {activate_group_baseline, Group, Tenant, Epoch, 0, #{Actor => Member, 102 => Member}}, Empty),
+    {ok, #{event_id := Id} = OldEvent} = imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor),
+    Event = OldEvent#{schema_version := 2},
+    Notices = imboy_journal_group_auth:dissolve_notices(Tenant, Group, Epoch, Actor, Id, [101, 102]),
+    Index = imboy_journal_group_auth:group_notice_index(Notices),
+    Batch = {dissolve_group_with_notices, Tenant, Group, Epoch, Actor, Event, Index},
+    {Active, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version => 35}, Batch, Active),
+    {Active, {error, {capacity_exceeded, event_count}}} = Apply(Batch, Active),
+    {Active, {ok, {active, Epoch}}} = Apply({partition_owner, Partition}, Active),
+    {Retired, {ok, committed, Id, _, 1}} = imboy_journal_wal_machine:apply(
+        Meta#{machine_version => 35}, {dissolve_group, Tenant, Group, Epoch, Actor, OldEvent}, Active),
+    {Retired, {ok, duplicate, Id, _, 1}} = Apply(
+        {dissolve_group_with_notices, Tenant, Group, Epoch, Actor, Event, #{}}, Retired).
+
+
+group_control_preflight_uses_effective_machine_version_test() ->
+    State = imboy_journal_wal_machine:init(#{name => group_control_preflight}),
+    Meta = #{machine_version => 35, index => 11, system_time => 1000},
+    {State, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, group_control_ready, State),
+    {State, {ok, 36}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 36}, group_control_ready, State).
+
+c2g_read_batch_preserves_exact_targets_and_member_version_test() ->
+    Group = 71,
+    Epoch = 1,
+    Tenant = <<"batch-read">>,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    At = fun(V, Cmd, State) ->
+        imboy_journal_wal_machine:apply(#{machine_version => V, index => 40, system_time => 1001},
+            Cmd, State)
+    end,
+    Empty = imboy_journal_wal_machine:init(#{name => batch_read}),
+    {Owned, {ok, _}} = At(40, {activate_group_baseline, Group, Tenant, Epoch, 0,
+        #{101 => Member, 102 => Member}}, Empty),
+    {SenderReady, Sender} = receipt_proof(Tenant, 101, <<"sender">>, Owned),
+    {Ready, Reader} = receipt_proof(Tenant, 102, <<"reader">>, SenderReady),
+    Target = fun(Id) -> <<"c2g:", (binary:encode_hex(crypto:hash(sha256, Id)))/binary>> end,
+    {M1, {ok, committed, _, _, 1}} = At(40, {append_group, Group, Epoch, 1, Sender,
+        conv_seq_message(Target(<<"first">>))}, Ready),
+    {M2, {ok, committed, _, _, 2}} = At(40, {append_group, Group, Epoch, 1, Sender,
+        conv_seq_message(Target(<<"last">>))}, M1),
+    Read = #{id => <<"request">>, kind => read, target => Target(<<"last">>),
+        target_msg_id => <<"last">>, content => <<>>, window_ms => 0,
+        read_msg_ids => [<<"first">>, <<"last">>], member_version => 1},
+    Build = fun(Request) ->
+        {ok, Event} = imboy_journal_group_auth:action_event(Group, Epoch, Request, Reader),
+        {append_group_action, Group, Epoch, Request, Reader, Event}
+    end,
+    Cmd = Build(Read),
+    {M2, {error, unsupported_machine_version}} = At(39, Cmd, M2),
+    {M2, {error, group_action_denied}} = At(40, Build(Read#{member_version => 3}), M2),
+    {M2, {error, group_action_denied}} =
+        At(40, Build(Read#{read_msg_ids => [<<"missing">>, <<"last">>]}), M2),
+    {Accepted, {ok, committed, EventId, <<"c2gact:71">>, 1}} = At(40, Cmd, M2),
+    {Accepted, {ok, duplicate, EventId, <<"c2gact:71">>, 1}} = At(40, Cmd, Accepted),
+    Ref = make_ref(),
+    {Accepted, {ok, read_accepted}, [{log, [40], Replay}]} =
+        At(40, {read_partition_page, <<"c2gact:71">>, 1, 1, self(), Ref}, Accepted),
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [Stored]}}}] = Replay([Cmd]),
+    ?assertEqual(2, maps:get(schema_version, Stored)),
+    ?assertEqual({Group, Epoch, 102, Read}, binary_to_term(maps:get(payload, Stored), [safe])),
+    {Accepted, {ok, pending, 1}} =
+        At(40, {check_group_action_replay, Group, Epoch, Stored, Reader}, Accepted),
+    {Accepted, {error, group_delivery_denied}} =
+        At(40, {check_group_action_replay, Group, Epoch, Stored, Sender}, Accepted),
+    {ok, Ack} = imboy_journal_group_auth:receipt_event(Group, Epoch, Stored, Reader),
+    Token = <<"archive-read-batch-0001">>,
+    {Held, ok} = At(42, {hold_group_parent_authority, Tenant, Group, Epoch, 1, Token}, Accepted),
+    Grants = #{101 => {1, 5000, read_only}, 102 => {1, 5000, read_only}},
+    {Archived, ok} = At(42, {publish_group_parent_authority, Tenant, Group, Epoch, 1, Token, Grants}, Held),
+    {Archived, {ok, [{Group, Epoch, 1, 2}]}} = At(42, {group_replay_ranges, Reader}, Archived),
+    {Archived, {ok, [{Group, Epoch, 1, 1}]}} = At(42, {group_action_replay_ranges, Reader}, Archived),
+    {Archived, {error, group_parent_read_only}} = At(42, Build(Read#{id => <<"new-read">>}), Archived),
+    lists:foreach(fun({Kind, Content, Window}) ->
+        Req = #{id => atom_to_binary(Kind), kind => Kind, target => Target(<<"last">>),
+            target_msg_id => <<"last">>, content => Content, window_ms => Window},
+        {ok, Event} = imboy_journal_group_auth:action_event(Group, Epoch, Req, Sender),
+        {Archived, {error, group_parent_read_only}} =
+            At(42, {append_group_action, Group, Epoch, Req, Sender, Event}, Archived)
+    end, [{edit, <<"edited">>, 86400000}, {revoke, <<>>, 120000}]),
+    {Archived, {error, lease_expired}} =
+        At(42, {append_group_device_ack, Group, Epoch, Stored, Reader#{expires_at_ms := 1001}, Ack}, Archived),
+    {Acked, {ok, committed, _, _, 1}} =
+        At(42, {append_group_device_ack, Group, Epoch, Stored, Reader, Ack}, Archived),
+    {Acked, {ok, acknowledged, 1}} =
+        At(42, {check_group_action_replay, Group, Epoch, Stored, Reader}, Acked),
+    RevokeToken = <<"archive-read-batch-0002">>,
+    {RevokeHeld, ok} = At(42, {hold_group_parent_authority, Tenant, Group, Epoch, 2, RevokeToken}, Acked),
+    {Revoked, ok} = At(42, {publish_group_parent_authority, Tenant, Group, Epoch, 2, RevokeToken,
+        maps:remove(102, Grants)}, RevokeHeld),
+    {Revoked, {ok, []}} = At(42, {group_replay_ranges, Reader}, Revoked),
+    {Revoked, {ok, []}} = At(42, {group_action_replay_ranges, Reader}, Revoked),
+    {Revoked, {error, group_parent_denied}} =
+        At(42, {check_group_action_replay, Group, Epoch, Stored, Reader}, Revoked),
+    {Revoked, {error, group_parent_denied}} =
+        At(42, {append_group_device_ack, Group, Epoch, Stored, Reader, Ack}, Revoked).
+
+group_mute_preserves_generation_and_retry_order_test() ->
+    Tenant = <<"mute-tenant">>,
+    Group = 72,
+    Epoch = 1,
+    Partition = <<"c2gctl:72">>,
+    Meta = #{machine_version => 41, index => 40, system_time => 1001},
+    Apply = fun(Cmd, State) -> imboy_journal_wal_machine:apply(Meta, Cmd, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => group_mute}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0,
+        #{101 => Member, 102 => Member}}, Empty),
+    {Ready, Target} = receipt_proof(Tenant, 102, <<"device">>, Owned),
+    Request = #{actor => 101, actor_version => 1, target => 102, target_version => 1,
+        until_ms => 5000, request_id => <<"mute">>},
+    Build = fun(E, R, Revision) ->
+        {ok, Event} = imboy_journal_group_auth:mute_event(Tenant, Group, E, R),
+        Index = imboy_journal_group_auth:alias_index(Tenant, Event, [{101,1},{102,1}]),
+        {append_group_mute, Tenant, Group, E, R, Event, Revision, Index}
+    end,
+    Mute = Build(Epoch, Request, 1),
+    {Ready, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 40}, Mute, Ready),
+    {Ready, {error, group_mute_authority_changed}} = Apply(Build(Epoch, Request#{actor_version => 2}, 1), Ready),
+    {Ready, {error, group_mute_authority_changed}} = Apply(Build(Epoch, Request#{target_version => 2}, 1), Ready),
+    {Ready, {error, group_mute_authority_changed}} = Apply(Build(Epoch + 1, Request, 1), Ready),
+    {Ready, {ok, 1, Audience}} = Apply({group_mute_context, Tenant, Group, Epoch}, Ready),
+    ?assertEqual([{101,1},{102,1}], lists:sort(Audience)),
+    {Ready, {error, group_mute_context_changed}} = Apply(setelement(8, Mute, #{}), Ready),
+    {Ready, {error, group_mute_deadline_elapsed}} = Apply(Build(Epoch, Request#{until_ms => 1000}, 1), Ready),
+    {Muted, {ok, committed, Id, Partition, 1}} = Apply(Mute, Ready),
+    {Muted, {ok, duplicate, Id, Partition, 1}} = Apply(Mute, Muted),
+    {Muted, {ok, true}} = Apply({check_group_mute_notice, Tenant, Group, Epoch, 102, 1, 101, 1}, Muted),
+    {Muted, {ok, false}} = Apply({check_group_mute_notice, Tenant, Group, Epoch, 102, 2, 101, 1}, Muted),
+    {Muted, {ok, false}} = Apply({check_group_mute_notice, Tenant, Group, Epoch, 102, 1, 101, 2}, Muted),
+    Ref = make_ref(),
+    {Muted, {ok, read_accepted}, [{log, [40], Replay}]} =
+        Apply({read_partition_page, Partition, 1, 1, self(), Ref}, Muted),
+    {append_group_mute, _, _, _, _, Event, _, _} = Mute,
+    Expected = Event#{partition_seq => 1},
+    {ok, Tenant, Group, Epoch, Request} = imboy_journal_group_auth:decode_mute_event(Expected),
+    {error, invalid_group_mute} =
+        imboy_journal_group_auth:decode_mute_event(Expected#{producer_id := <<"102">>}),
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [Expected]}}}] = Replay([Mute]),
+    #{partition_key := RecipientPartition} = Notice =
+        imboy_journal_group_auth:mute_notice(Tenant, Event, 102, 1, 1),
+    {Muted, {ok, read_accepted}, [{log, [40], ReplayNotice}]} =
+        Apply({read_partition_page, RecipientPartition, 1, 1, self(), Ref}, Muted),
+    ExpectedNotice = Notice#{partition_seq => 1},
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [ExpectedNotice]}}}] = ReplayNotice([Mute]),
+    ?assertMatch({Muted, {error, _}}, Apply(Build(Epoch, Request#{until_ms => 6000}, 1), Muted)),
+    MessageId = <<"c2g:", (binary:encode_hex(crypto:hash(sha256, <<"mute-send">>)))/binary>>,
+    Message = (conv_seq_message(MessageId))#{partition_key := <<"c2g:72">>, producer_id := <<"102">>},
+    Send = {append_group, Group, Epoch, 1, Target, Message},
+    {Muted, {error, group_member_muted}} = Apply(Send, Muted),
+    Unmute = Build(Epoch, Request#{until_ms => 0, request_id => <<"unmute">>}, 2),
+    {Unmuted, {ok, committed, _, Partition, 2}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 41}, Unmute, Muted),
+    {Unmuted, {ok, duplicate, Id, Partition, 1}} = Apply(Mute, Unmuted),
+    {_, {ok, committed, _, _, 1}} = Apply(Send, Unmuted).
+
+moderation_roles_require_fenced_scope_and_exact_active_roster_test() ->
+    Group = 73,
+    Tenant = <<"moderation">>,
+    Epoch = 1,
+    Meta = #{machine_version => 41, index => 25, system_time => 1001},
+    Apply = fun(Cmd, State) -> imboy_journal_wal_machine:apply(Meta, Cmd, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => moderation_roles}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0,
+        #{101 => Member, 102 => Member}}, Empty),
+    Bind = fun(Roles) -> {bind_group_moderation_roles, Tenant, Group, Epoch, Roles} end,
+    Check = fun(Actor, Target, State) ->
+        imboy_journal_group_auth:check_moderation_roles(Group, Tenant, Epoch, Actor, Target, State)
+    end,
+    Roles = #{101 => {1, 5}, 102 => {1, 1}},
+    {Owned, {error, group_moderation_authority_changed}} = Apply(Bind(Roles), Owned),
+    {Scoped, ok} = Apply({record_personal_group_scope, Tenant, Group, Epoch}, Owned),
+    {Scoped, {error, group_moderation_authority_changed}} = Apply(Bind(#{101 => {1, 5}}), Scoped),
+    {Scoped, {error, group_moderation_authority_changed}} = Apply(Bind(Roles#{102 := {2, 1}}), Scoped),
+    {Bound, ok} = Apply(Bind(Roles), Scoped),
+    {Bound, ok} = Apply(Bind(Roles), Bound),
+    {Bound, {error, group_moderation_authority_changed}} = Apply(Bind(Roles#{102 := {1, 3}}), Bound),
+    %% The cutover bootstrap cannot be used to transfer ownership or to
+    %% replace a rank inside the same member generation.
+    SwappedOwner = #{101 => {1, 1}, 102 => {1, 5}},
+    {Bound, {error, group_moderation_authority_changed}} = Apply(Bind(SwappedOwner), Bound),
+
+    ?assertEqual({ok, 1, 1}, Check(101, 102, Bound)),
+    ?assertEqual({error, group_moderation_denied}, Check(102, 101, Bound)),
+    Revoked = Bound#{group_members := #{{Group, Epoch} =>
+        #{101 => Member#{version := 2, status := revoked}, 102 => Member}}},
+    ?assertEqual({error, group_moderation_authority_changed}, Check(101, 102, Revoked)),
+    Rejoined = Revoked#{group_members := #{{Group, Epoch} =>
+        #{101 => Member#{version := 3}, 102 => Member}}},
+    ?assertEqual({error, group_moderation_authority_changed}, Check(101, 102, Rejoined)),
+    {ok, RejoinEvent} = imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, 101, 2, 0),
+    RejoinCmd = {rejoin_group, Tenant, Group, Epoch, 101, 2, 0, 2, public_self_join, RejoinEvent},
+    {Refreshed, {ok, committed, _, _, 1}} = Apply(RejoinCmd, Revoked),
+    ?assertEqual({error, group_moderation_denied}, Check(101, 102, Refreshed)),
+    {Refreshed, {error, group_moderation_authority_changed}} = Apply(Bind(Roles#{101 := {3, 5}}), Refreshed),
+    {Refreshed, ok} = Apply(Bind(Roles#{101 := {3, 1}}), Refreshed),
+    {Ready, Proof} = receipt_proof(Tenant, 101, <<"moderator-device">>, Bound),
+    {Ready, {ok, Epoch, 1, 1, 1, Audience}} =
+        Apply({authorized_group_mute_context, Group, 102, Proof}, Ready),
+    Request = #{actor => 101, actor_version => 1, target => 102, target_version => 1,
+        until_ms => 5000, request_id => <<"approved-mute">>},
+    {ok, Event} = imboy_journal_group_auth:mute_event(Tenant, Group, Epoch, Request),
+    Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+    Inner = {append_group_mute, Tenant, Group, Epoch, Request, Event, 1, Index},
+    Command = {authorized_group_mute, Proof, Inner},
+    {Ready, {error, lease_expired}} = imboy_journal_wal_machine:apply(Meta#{system_time := 2001}, Command, Ready),
+    {DeviceRevoked, ok} = Apply({set_lease_fence, {device, Tenant, 101, <<"moderator-device">>}, 2, revoked}, Ready),
+    {DeviceRevoked, {error, lease_fence_mismatch}} = Apply(Command, DeviceRevoked),
+    {Ready, {error, unsupported_command}} = Apply({authorized_group_mute, Proof#{actor := 102}, Inner}, Ready),
+    {Committed, {ok, committed, _, Partition, 1}} = Apply(Command, Ready),
+    Ref = make_ref(),
+    {Committed, {ok, read_accepted}, [{log, [25], Replay}]} =
+        Apply({read_partition_page, Partition, 1, 1, self(), Ref}, Committed),
+    Expected = Event#{partition_seq => 1},
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [Expected]}}}] = Replay([Command]).
+
+archived_parent_blocks_send_and_preserves_read_grant_test() ->
+    Group = 74, Epoch = 1, Tenant = <<"parent">>, User = 101,
+    Meta = #{machine_version => 42, index => 35, system_time => 1001},
+    Apply = fun(Cmd, State) -> imboy_journal_wal_machine:apply(Meta, Cmd, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => archived_parent}),
+    Token = <<"parent-request-0001">>,
+    Activate = {activate_parent_group_baseline, Group, Tenant, Epoch, 0, #{User => Member}, Token},
+    {Empty, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 41}, Activate, Empty),
+    {Empty, {error, group_parent_revision_mismatch}} = Apply(setelement(7, Activate, <<"short">>), Empty),
+    {Owned, {ok, Mapping}} = Apply(Activate, Empty),
+    {Owned, {ok, Mapping}} = Apply(Activate, Owned),
+    Identity = #{tenant => Tenant, actor => User, device => <<"d">>, session => <<"s">>},
+    {Held, {ok, Versions}} = Apply({ensure_lease_versions, session, Identity}, Owned),
+    Proof = Identity#{aud => session, issued_at_ms => 900, expires_at_ms => 2000, versions => Versions},
+    Send = {group_send_context, Group, Epoch, Proof},
+    {Held, {error, group_parent_authority_unavailable}} = Apply(Send, Held),
+    Archive = {publish_group_parent_authority, Tenant, Group, Epoch, 1, Token, #{User => {1, 5000, read_only}}},
+    {Held, {error, invalid_group_parent_grants}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 41}, Archive, Held),
+    {Archived, ok} = Apply(Archive, Held),
+    {Archived, {ok, Mapping}} = Apply(Activate, Archived),
+    {Archived, {ok, 1, 1}} = Apply({check_group_parent_authority, Tenant, Group, Epoch, User}, Archived),
+    {Archived, {error, group_parent_read_only}} = Apply(Send, Archived),
+    Refresh = {publish_group_parent_authority, Tenant, Group, Epoch, 2,
+        <<"workspace-refresh:read-only">>, #{User => {1, 6000, read_only}}},
+    {Archived, {error, group_parent_revision_mismatch}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 41}, Refresh, Archived),
+    {Refreshed, ok} = Apply(Refresh, Archived),
+    {Refreshed, ok} = Apply(Refresh, Refreshed),
+    {Refreshed, {ok, 2, 1}} =
+        Apply({check_group_parent_authority, Tenant, Group, Epoch, User}, Refreshed),
+    {Refreshed, {error, group_parent_read_only}} = Apply(Send, Refreshed),
+    Next = <<"parent-request-0002">>,
+    {Restoring, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 3, Next}, Refreshed),
+    {Restored, ok} = Apply({publish_group_parent_authority, Tenant, Group, Epoch, 3, Next, #{User => {1, 7000}}}, Restoring),
+    {Restored, {ok, #{member_version := 1}}} = Apply(Send, Restored).
+
+parent_authority_hold_blocks_stale_grants_and_expiry_test() ->
+    Group = 74, Epoch = 1, Tenant = <<"parent">>, User = 101,
+    Meta = #{machine_version => 41, index => 35, system_time => 1001},
+    Apply = fun(Cmd, State) -> imboy_journal_wal_machine:apply(Meta, Cmd, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => parent_grants}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0, #{User => Member}}, Empty),
+    Check = {check_group_parent_authority, Tenant, Group, Epoch, User},
+    Token1 = <<"parent-request-0001">>, Token2 = <<"parent-request-0002">>,
+    Hold = fun(Revision, Token) -> {hold_group_parent_authority, Tenant, Group, Epoch, Revision, Token} end,
+    Publish = fun(Revision, Token, Grants) ->
+        {publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}
+    end,
+    Grant = #{User => {1, 5000}},
+    {Owned, {error, group_parent_authority_unavailable}} = Apply(Check, Owned),
+    {Owned, {error, group_parent_revision_mismatch}} = Apply(Publish(1, Token1, Grant), Owned),
+    {Held, ok} = Apply(Hold(1, Token1), Owned),
+    {Held, ok} = Apply(Hold(1, Token1), Held),
+    {Held, {error, group_parent_revision_mismatch}} = Apply(Hold(1, Token2), Held),
+    {Held, {error, group_parent_revision_mismatch}} = Apply(Publish(1, Token2, Grant), Held),
+    {Held, {error, invalid_group_parent_grants}} = Apply(Publish(1, Token1, #{User => {3, 5000}}), Held),
+    {Active, ok} = Apply(Publish(1, Token1, Grant), Held),
+    {Active, ok} = imboy_journal_wal_machine:apply(Meta#{system_time := 6000},
+        Publish(1, Token1, Grant), Held),
+    {Active, ok} = Apply(Publish(1, Token1, Grant), Active),
+    {Active, {ok, 1, 1}} = Apply(Check, Active),
+    {Active, {error, group_parent_denied}} =
+        imboy_journal_wal_machine:apply(Meta#{system_time := 5000}, Check, Active),
+    {NextHold, ok} = Apply(Hold(2, Token2), Active),
+    {NextHold, {error, group_parent_authority_unavailable}} = Apply(Check, NextHold),
+    RevokedDuringHold = NextHold#{group_members := #{{Group, Epoch} =>
+        #{User => Member#{version := 2, status := revoked}}}},
+    {ok, RejoinEvent} = imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, User, 2, 0),
+    Rejoin = {rejoin_group, Tenant, Group, Epoch, User, 2, 0, 2, public_self_join, RejoinEvent},
+    {RevokedDuringHold, {error, group_parent_authority_unavailable}} = Apply(Rejoin, RevokedDuringHold),
+    RevokedWithParent = Active#{group_members := maps:get(group_members, RevokedDuringHold)},
+    {RejoinedWithParent, {ok, committed, _, _, 1}} = Apply(Rejoin, RevokedWithParent),
+    {RejoinedWithParent, {ok, 1, 3}} = Apply(Check, RejoinedWithParent),
+    {RejoinedWithParent, ok} = Apply(Publish(1, Token1, Grant), RejoinedWithParent),
+    {NextHold, {error, group_parent_revision_mismatch}} = Apply(Publish(1, Token1, Grant), NextHold),
+    {Revoked, ok} = Apply(Publish(2, Token2, #{}), NextHold),
+    {Revoked, {error, group_parent_denied}} = Apply(Check, Revoked),
+    {ReleasedWithoutGrant, ok} = Apply(Publish(2, Token2, #{}), RevokedDuringHold),
+    {ReleasedWithoutGrant, {error, group_parent_denied}} = Apply(Rejoin, ReleasedWithoutGrant).
+
+parent_revocation_requires_exact_hold_and_replays_once_test() ->
+    Group = 75, Epoch = 1, Tenant = <<"parent-revoke">>, User = 101, Other = 102,
+    Meta = #{machine_version => 41, index => 36, system_time => 1001},
+    Apply = fun(Cmd, State) -> imboy_journal_wal_machine:apply(Meta, Cmd, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => parent_revoke}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0, #{User => Member, Other => Member}}, Empty),
+    Seed = <<"parent-seed-token-1">>,
+    Token = <<"parent-revoke-token-2">>,
+    {SeedHeld, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 1, Seed}, Owned),
+    {Seeded, ok} = Apply({publish_group_parent_authority, Tenant, Group, Epoch, 1, Seed,
+        #{User => {1, 5000}, Other => {1, 6000}}}, SeedHeld),
+    {ok, #{event_id := Id, partition_key := Partition} = Event} =
+        imboy_journal_parent_auth:revocation_event(Group, Epoch, User, 1),
+    Cmd = {revoke_group_parent_member, Tenant, Group, Epoch, User, 1, 2, Token, Event},
+    {Owned, {error, authorization_required}} = Apply({append, Event}, Owned),
+    {Owned, {error, group_parent_revocation_unauthorized}} = Apply(Cmd, Owned),
+    {Held, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 2, Token}, Seeded),
+    Scope = {group_parent_departure_snapshot, Tenant, Group, Epoch, 2, Token, User},
+    {Held, {error, group_parent_departure_snapshot_unavailable}} = Apply(Scope, Held),
+    {Held, {error, group_parent_revocation_unauthorized}} =
+        Apply(setelement(8, Cmd, <<"competing-revoke-token">>), Held),
+    {Revoked, {ok, committed, Id, Partition, 1}} = Apply(Cmd, Held),
+    {Revoked, {ok, duplicate, Id, Partition, 1}} = Apply(Cmd, Revoked),
+    {Revoked, {ok, #{Other := {1, 6000}}}} = Apply(Scope, Revoked),
+    {Revoked, {error, group_parent_departure_snapshot_unavailable}} = Apply(
+        setelement(6, Scope, Seed), Revoked),
+    {Revoked, {ok, revoked, 2}} = Apply({group_member_status, Group, Tenant, Epoch, User}, Revoked),
+    Ref = make_ref(),
+    {Revoked, {ok, read_accepted}, [{log, [36], Replay}]} =
+        Apply({read_partition_page, Partition, 1, 1, self(), Ref}, Revoked),
+    Expected = Event#{partition_seq => 1},
+    [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, [Expected]}}}] = Replay([Cmd]).
+
+channel_first_admission_requires_hold_and_commits_once_test() ->
+    Tenant = <<"channel-first-join">>,
+    Group = 79,
+    Epoch = 1,
+    Token = <<"channel-admit:synthetic">>,
+    Meta = #{machine_version => 43, index => 1, system_time => 1000},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Empty = imboy_journal_wal_machine:init(#{name => channel_first_admission}),
+    Owner = #{version => 1, status => active, muted_until_ms => 0},
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0, #{101 => Owner}}, Empty),
+    Command = fun(Capacity) -> {admit_channel_group_member, Tenant, Group, Epoch, 102, Capacity, 1, Token} end,
+    {Owned, {error, group_parent_authority_unavailable}} = Apply(Command(2), Owned),
+    {Held, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 1, Token}, Owned),
+    {Held, {error, group_member_capacity_exceeded}} = Apply(Command(1), Held),
+    {Joined, {ok, committed, Id, Partition, 1}} = Apply(Command(2), Held),
+    {Joined, {ok, duplicate, Id, Partition, 1}} = Apply(Command(2), Joined),
+    {Joined, {error, group_parent_authority_unavailable}} =
+        Apply({check_group_parent_authority, Tenant, Group, Epoch, 102}, Joined),
+    {Published, ok} = Apply({publish_group_parent_authority, Tenant, Group, Epoch, 1, Token,
+        #{101 => {1, 5000}, 102 => {1, 5000}}}, Joined),
+    {Published, {ok, 1, 1}} = Apply({check_group_parent_authority, Tenant, Group, Epoch, 102}, Published),
+    Current = fun(Cmd, State) ->
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 46, index := 2}, Cmd, State)
+    end,
+    {Bound, ok} = Current({bind_channel_group_moderation_roles, Tenant, Group, Epoch,
+        #{101 => {1, 5}, 102 => {1, 1}}}, Published),
+    SecondToken = <<"channel-admit:second-member">>,
+    {SecondHold, ok} = Current({hold_group_parent_authority, Tenant, Group, Epoch, 2, SecondToken}, Bound),
+    {SecondJoin, {ok, committed, _, Partition, 2}} = Current(
+        {admit_channel_group_member, Tenant, Group, Epoch, 103, 3, 2, SecondToken}, SecondHold),
+    ?assertEqual({ok, 1, 1},
+        imboy_journal_group_auth:check_moderation_roles(Group, Tenant, Epoch, 101, 103, SecondJoin)).
+
+role_transfer_changes_authority_and_replays_both_notices_test() ->
+    Group = 74,
+    Tenant = <<"roles">>,
+    Epoch = 1,
+    Meta = #{machine_version => 47, index => 25, system_time => 1001},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => role_transfer}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0,
+        #{101 => Member, 102 => Member, 103 => Member}}, Empty),
+    {Scoped, ok} = Apply({record_personal_group_scope, Tenant, Group, Epoch}, Owned),
+    {Bound, ok} = Apply({bind_group_moderation_roles, Tenant, Group, Epoch,
+        #{101 => {1, 5}, 102 => {1, 1}, 103 => {1, 1}}}, Scoped),
+    {WithOwner, OwnerProof} = receipt_proof(Tenant, 101, <<"owner-device">>, Bound),
+    {Ready, NextProof} = receipt_proof(Tenant, 102, <<"next-device">>, WithOwner),
+    MakeCommand = fun(Kind, Rank, RequestId, Target, #{actor := Actor} = Proof, State) ->
+        {State, {ok, Epoch, AV, TV, Revision, Audience}} =
+            Apply({group_role_change_context, Group, Target, Proof}, State),
+        Request = #{actor => Actor, actor_version => AV, target => Target, target_version => TV,
+            kind => Kind, rank => Rank, request_id => RequestId},
+        {ok, Event} = imboy_journal_group_auth:role_change_event(Tenant, Group, Epoch, Request),
+        Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+        {{append_group_role_change, Group, Epoch, Request, Proof, Event, Revision, Index}, Event}
+    end,
+    {Denied, _} = MakeCommand(transfer, 1, <<"non-owner">>, 101, NextProof, Ready),
+    ?assertEqual({Ready, {error, group_role_change_denied}}, Apply(Denied, Ready)),
+    {Transfer, #{event_id := Id, partition_key := Partition} = Event} =
+        MakeCommand(transfer, 1, <<"transfer">>, 102, OwnerProof, Ready),
+    {Ready, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 45}, Transfer, Ready),
+    {Ready, {error, authorization_required}} = Apply({append, Event}, Ready),
+    #{payload := NoticePayload} = imboy_journal_group_auth:role_change_notice(Event, 102, 1, 1),
+    {ok, ForgedNotice} = imboy_journal_recipient:event(Tenant, 102, <<"other-source">>, NoticePayload),
+    {Ready, {error, authorization_required}} =
+        Apply({append_recipient, Tenant, 102, <<"other-source">>, ForgedNotice}, Ready),
+    {Revoked, ok} =
+        Apply({set_lease_fence, {device, Tenant, 101, <<"owner-device">>}, 2, revoked}, Ready),
+    {Revoked, {error, lease_fence_mismatch}} = Apply(Transfer, Revoked),
+    {Committed, {ok, committed, Id, Partition, 1}} = Apply(Transfer, Ready),
+    {Committed, {ok, duplicate, Id, Partition, 1}} = Apply(Transfer, Committed),
+    assert_transfer_fences_pending_leave(Meta, NextProof, Ready, Committed),
+    {NewTransfer, _} = MakeCommand(transfer, 1, <<"new-transfer">>, 103, NextProof, Committed),
+    {Committed, {error, group_role_rate_limited}} = Apply(NewTransfer, Committed),
+    ReplayCheck = {check_group_role_notice, Tenant, Group, Epoch, [{102, 1}, {101, 1}, {102, 1}]},
+    ?assertEqual({Committed, {ok, [true, true, true]}}, Apply(ReplayCheck, Committed)),
+    lists:foreach(fun({Members, Expected}) ->
+        ?assertEqual({Committed, {ok, Expected}},
+            Apply({check_group_role_notice, Tenant, Group, Epoch, Members}, Committed))
+    end, [{[{102, 2}, {101, 1}], [false, true]},
+          {[{102, 1}, {102, 1}, {101, 2}], [true, true, false]},
+          {[{102, 1}, {104, 1}], [true, false]}]),
+    {Conflict, _} = MakeCommand(transfer, 4, <<"transfer">>, 102, OwnerProof, Committed),
+    ?assertEqual({Committed, {error, idempotency_conflict}}, Apply(Conflict, Committed)),
+    {FormerOwner, _} = MakeCommand(set_role, 3, <<"former-owner">>, 102, OwnerProof, Committed),
+    ?assertEqual({Committed, {error, group_role_change_denied}}, Apply(FormerOwner, Committed)),
+    lists:foreach(fun(Uid) ->
+        #{event_id := NoticeId} = Notice =
+            imboy_journal_group_auth:role_change_notice(Event, Uid, 1, 1),
+        Ref = make_ref(),
+        {Committed, {ok, read_accepted}, [{log, [25], Replay}]} =
+            Apply({read_event, NoticeId, self(), Ref}, Committed),
+        Expected = Notice#{partition_seq => 1},
+        [{send_msg, _, {imboy_journal_wal_reply, Ref, {ok, Expected}}}] = Replay([Transfer])
+    end, [101, 102, 103]),
+    {SetRole, _} = MakeCommand(set_role, 3, <<"new-owner">>, 101, NextProof, Committed),
+    {Changed, {ok, committed, _, Partition, 2}} =
+        imboy_journal_wal_machine:apply(Meta#{index := 26}, SetRole, Committed),
+    {Changed, {ok, duplicate, _, Partition, 2}} = Apply(SetRole, Changed),
+    {NextRole, _} = MakeCommand(set_role, 2, <<"second-role">>, 103, NextProof, Changed),
+    {Changed, {error, group_role_rate_limited}} = Apply(NextRole, Changed),
+    ?assertEqual({ok, 1, 1},
+        imboy_journal_group_auth:check_moderation_roles(Group, Tenant, Epoch, 102, 101, Changed)),
+    {ok, OldLeaveEvent} = imboy_journal_group_auth:leave_event(Group, Epoch, 1, OwnerProof),
+    LeaveEvent = OldLeaveEvent#{schema_version := 2},
+    {Changed, {ok, LeaveAudience}} = Apply({group_leave_audience, Group, Epoch, 1, OwnerProof}, Changed),
+    LeaveIndex = imboy_journal_group_auth:group_notice_index(
+        imboy_journal_group_auth:leave_notices(Tenant, LeaveEvent, LeaveAudience)),
+    {Left, {ok, revoked, 2}} = imboy_journal_wal_machine:apply(Meta#{index := 27},
+        {leave_group_with_notices, Group, Epoch, 1, OwnerProof, LeaveEvent, LeaveIndex}, Changed),
+    ?assertEqual({Left, {ok, [true, true, false]}},
+        Apply({check_group_role_notice, Tenant, Group, Epoch, [{103, 1}, {102, 1}, {101, 1}]}, Left)),
+    {append_group_role_change, _, _, Original, _, _, _, _} = Transfer,
+    Lookup = {group_role_request_context, Group, Original, OwnerProof},
+    {Left, {error, unsupported_command}} =
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 46}, Lookup, Left),
+    {Left, {ok, duplicate, Id, Partition, 1}} =
+        Apply({group_role_receipt, Group, Original, OwnerProof}, Left),
+    {Left, {ok, duplicate, Id, Partition, 1}} = Apply(Lookup, Left),
+    {Left, {ok, duplicate, Id, Partition, 1}} = Apply(Transfer, Left),
+    {Left, {error, idempotency_conflict}} =
+        Apply({group_role_request_context, Group, Original#{rank := 4}, OwnerProof}, Left),
+    {DeviceRevoked, ok} =
+        Apply({set_lease_fence, {device, Tenant, 101, <<"owner-device">>}, 2, revoked}, Left),
+    {DeviceRevoked, {error, lease_fence_mismatch}} = Apply(Lookup, DeviceRevoked).
+
+parent_role_scope_requires_writable_grants_and_defers_replay_during_hold_test() ->
+    Group = 75, Tenant = <<"workspace-roles">>, Epoch = 1,
+    Meta = #{machine_version => 46, index => 27, system_time => 1001},
+    Apply = fun(Command, State) -> imboy_journal_wal_machine:apply(Meta, Command, State) end,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    Empty = imboy_journal_wal_machine:init(#{name => workspace_roles}),
+    {Owned, {ok, _}} = Apply({activate_group_baseline, Group, Tenant, Epoch, 0,
+        #{101 => Member, 102 => Member}}, Empty),
+    Roles = {bind_parent_group_moderation_roles, Tenant, Group, Epoch,
+        #{101 => {1, 5}, 102 => {1, 1}}},
+    {Owned, {error, group_parent_authority_unavailable}} = Apply(Roles, Owned),
+    {Session, Proof} = receipt_proof(Tenant, 101, <<"role-device">>, Owned),
+    Context = {group_role_change_context, Group, 102, Proof},
+    {Session, {error, group_role_scope_unavailable}} = Apply(Context, Session),
+    {Held, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 1, <<"workspace-first-token">>}, Session),
+    {Held, {error, group_parent_authority_unavailable}} = Apply(Context, Held),
+    {Published, ok} = Apply({publish_group_parent_authority, Tenant, Group, Epoch, 1, <<"workspace-first-token">>,
+        #{101 => {1, 5000}, 102 => {1, 5000}}}, Held),
+    Ready = {parent_group_moderation_roles_ready, Tenant, Group, Epoch, workspace},
+    {Published, {ok, false}} = Apply(Ready, Published),
+    {Bound, ok} = Apply(Roles, Published),
+    {Bound, {ok, true}} = Apply(Ready, Bound),
+    {Bound, {ok, Epoch, 1, 1, 1, Audience}} = Apply(Context, Bound),
+    Req = #{actor => 101, actor_version => 1, target => 102, target_version => 1,
+        kind => set_role, rank => 3, request_id => <<"workspace-promote">>},
+    {ok, Event} = imboy_journal_group_auth:role_change_event(Tenant, Group, Epoch, Req),
+    Index = imboy_journal_group_auth:alias_index(Tenant, Event, Audience),
+    ChannelReady = {parent_group_moderation_roles_ready, Tenant, Group, Epoch, channel},
+    {Bound, {ok, false}} = Apply(ChannelReady, Bound),
+    {Channel, ok} = Apply({bind_channel_group_moderation_roles, Tenant, Group, Epoch,
+        #{101 => {1, 5}, 102 => {1, 1}}}, Bound),
+    {Channel, {ok, true}} = Apply(ChannelReady, Channel),
+    TransferReq = Req#{kind => transfer, rank => 1, request_id => <<"channel-transfer">>},
+    {ok, Transfer} = imboy_journal_group_auth:role_change_event(Tenant, Group, Epoch, TransferReq),
+    TransferIndex = imboy_journal_group_auth:alias_index(Tenant, Transfer, Audience),
+    {Channel, {error, channel_discussion_owner_transfer_denied}} = Apply(
+        {append_group_role_change, Group, Epoch, TransferReq, Proof, Transfer, 1, TransferIndex}, Channel),
+    {_, {ok, committed, _, _, 1}} = Apply(
+        {append_group_role_change, Group, Epoch, Req, Proof, Event, 1, Index}, Channel),
+
+    {Changed, {ok, committed, _, _, 1}} = Apply(
+        {append_group_role_change, Group, Epoch, Req, Proof, Event, 1, Index}, Bound),
+    {Changed, ok} = Apply(Roles, Changed),
+    {NextHold, ok} = Apply({hold_group_parent_authority, Tenant, Group, Epoch, 2, <<"workspace-next-token">>}, Changed),
+    Replay = {check_group_role_notice, Tenant, Group, Epoch, [{101,1}, {102,1}]},
+    {NextHold, {error, group_parent_authority_unavailable}} = Apply(Replay, NextHold),
+    {Archived, ok} = Apply({publish_group_parent_authority, Tenant, Group, Epoch, 2, <<"workspace-next-token">>,
+        #{101 => {1, 5000, read_only}, 102 => {1, 5000, read_only}}}, NextHold),
+    {Archived, {error, group_role_change_denied}} = Apply(Context, Archived),
+    {Archived, {ok, [true,true]}} = Apply(Replay, Archived),
+    {Archived, {error, group_parent_authority_unavailable}} =
+        imboy_journal_wal_machine:apply(Meta#{system_time := 5000}, Replay, Archived).
+
+%% The audience and member generation survive transfer. A previously prepared
+%% leave must still be rejected by the Ra apply that would revoke the new owner.
+assert_transfer_fences_pending_leave(Meta, Proof, Ready, Committed) ->
+    Apply = fun(Cmd, State) ->
+        imboy_journal_wal_machine:apply(Meta#{machine_version := 48, index := 26}, Cmd, State)
+    end,
+    Query = {group_self_leave_audience, 74, 1, 1, Proof},
+    {Ready, {error, unsupported_command}} = imboy_journal_wal_machine:apply(Meta, Query, Ready),
+    {Ready, {ok, Audience}} = Apply(Query, Ready),
+    {ok, Old} = imboy_journal_group_auth:leave_event(74, 1, 1, Proof),
+    Event = Old#{schema_version := 2},
+    Notices = imboy_journal_group_auth:leave_notices(<<"roles">>, Event, Audience),
+    Index = imboy_journal_group_auth:group_notice_index(Notices),
+    Leave = {leave_group_with_notices, 74, 1, 1, Proof, Event, Index},
+    {Committed, {error, owner_must_transfer_or_disband}} = Apply(Query, Committed),
+    {Committed, {error, owner_must_transfer_or_disband}} = Apply(Leave, Committed),
+    Unbound = maps:remove(group_moderation_roles, Ready),
+    {Unbound, {error, group_role_authority_unavailable}} = Apply(Leave, Unbound),
+    {_, {ok, revoked, 2}} = imboy_journal_wal_machine:apply(Meta#{index := 26}, Leave, Committed),
+    ok.

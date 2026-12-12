@@ -1,7 +1,7 @@
 -module(imboy_journal_c2c_receipt).
 -moduledoc "Deterministic identity for an exact C2C device receipt.".
 
--export([event/2, event_id/2, reserved/1, wire_message_id/4]).
+-export([confirmed/2, confirmed_devices/5, event/2, event_id/2, reserved/1, wire_message_id/4]).
 
 -spec event(binary(), map()) -> {ok, map()} | {error, invalid_c2c_device_ack}.
 event(Target, #{tenant := Tenant, actor := Actor, device := Device} = Proof)
@@ -54,3 +54,14 @@ wire_message_id(#{payload := Payload, event_id := EventId}, Sender, Recipient, S
     catch
         error:_ -> error
     end.
+
+confirmed(Id, Dedup) ->
+    case maps:find(Id, Dedup) of
+        {ok, {Id, {guarded_c2c_ack_v29, _}, _, _}} -> true;
+        _ -> false
+    end.
+
+confirmed_devices(Target, Tenant, Actor, Devices, State) ->
+    Dedup = maps:get(idempotency, State),
+    [D || D <- Devices,
+          confirmed(event_id(Target, #{tenant => Tenant, actor => Actor, device => D}), Dedup)].

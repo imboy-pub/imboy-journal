@@ -9,11 +9,13 @@
     apply/3,
     tick/2,
     query_event_metadata/2,
+    query_scheduled_recipient_holds/4,
     query_partition_metadata/4,
     query_checkpoint/3,
     query_partition_owner/2,
     query_live_indexes/1,
     query_partitions/1,
+    query_partition_head/2,
     live_indexes/1,
     overview/1
 ]).
@@ -24,9 +26,10 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 29).
+-define(MACHINE_VERSION, 48).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
+-define(FENCED_REPLAY_WINDOW_MS, 3600000).
 -define(RTC_RECLAIM_LIMIT, 128).
 -define(RTC_RECLAIM_GRACE_MS, 35001).
 -define(RTC_CALL_EVENTS_MAX, 257).
@@ -144,6 +147,39 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V}, {append_if_owner_and_lease, _, _, _}, State)
     when V >= 5 ->
     {State, {error, invalid_owner_lease_append}};
+apply(#{machine_version := V} = Meta, {append_fenced_event, Request, Proof, Event}, State) when V >= 44 ->
+    case imboy_journal_fenced_append:event(Request, Proof) of
+        {ok, Event} ->
+            case imboy_journal_fenced_append:authorize(Request, Proof, Meta, Event, State) of
+                ok ->
+                    case validate_event(Event, State) of
+                        ok -> append_valid_event(Meta#{fenced_event => true}, Event, State);
+                        Error -> {State, Error}
+                    end;
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_fenced_event}}
+    end;
+apply(#{machine_version := V} = Meta, {verify_fenced_event, Id, Partition, Seq, Accepted, Hash}, State)
+  when V >= 44 ->
+    Result = imboy_journal_fenced_append:verify(Id, Partition, Seq, Accepted, Hash, State),
+    control_result(Meta, {State, Result});
+apply(#{machine_version := 34}, {append_c2c_mutation, _, #{kind := read}, _, _}, State) ->
+    {State, {error, unsupported_command}};
+apply(#{machine_version := V} = Meta,
+      {append_c2c_mutation, Epoch, Request, Proof, Event}, State) when V >= 34 ->
+    case imboy_journal_c2c_mutation:event(Epoch, Request, Proof) of
+        {ok, Event} ->
+            case imboy_journal_c2c_mutation:authorize(Epoch, Request, Proof, Meta, Event, State) of
+                ok ->
+                    case validate_event(Event, State) of
+                        ok -> append_valid_event(Meta#{c2c_mutation => {Epoch, Proof}}, Event, State);
+                        Error -> {State, Error}
+                    end;
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_c2c_mutation}}
+    end;
 apply(#{machine_version := V} = Meta, {set_lease_fence, Key, Version, Status}, State) when V >= 2 ->
     control_result(Meta, imboy_journal_lease:publish(Key, Version, Status, State));
 apply(#{machine_version := V} = Meta, {protect_partition, P, Tenant}, State) when V >= 2 ->
@@ -173,21 +209,25 @@ apply(#{machine_version := V} = Meta,
         Partition, Tenant, Epoch, 1, HighWater + 1, HighWater, State
     ));
 apply(#{machine_version := V} = Meta,
+      {activate_parent_group_baseline, Group, Tenant, Epoch, HighWater, Members, Token}, State)
+    when V >= 42, is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
+         is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_integer(HighWater), HighWater >= 0, HighWater < ?MAX_EPOCH ->
+    Result = case activate_group_baseline(Group, Tenant, Epoch, HighWater, Members, State) of
+        {Activated, {ok, _} = Mapping} ->
+            case imboy_journal_parent_auth:initial_hold(Tenant, Group, Epoch, Token, Activated) of
+                {Held, ok} -> {Held, Mapping};
+                {_, Error} -> {State, Error}
+            end;
+        Error -> Error
+    end,
+    control_result(Meta, Result);
+apply(#{machine_version := V} = Meta,
       {activate_group_baseline, Group, Tenant, Epoch, HighWater, Members}, State)
     when V >= 8, is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
          is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
          is_integer(HighWater), HighWater >= 0, HighWater < ?MAX_EPOCH ->
-    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
-    case imboy_journal_group_auth:bootstrap(Group, Epoch, Members, State) of
-        {WithMembers, ok} ->
-            case activate_partition_cutover(Partition, Tenant, Epoch, 1, HighWater + 1, HighWater,
-                                            WithMembers) of
-                {Activated, {ok, _} = Ok} -> control_result(Meta, {Activated, Ok});
-                {_, Error} -> control_result(Meta, {State, Error})
-            end;
-        {_, Error} ->
-            control_result(Meta, {State, Error})
-    end;
+    control_result(Meta, activate_group_baseline(Group, Tenant, Epoch, HighWater, Members, State));
 apply(#{machine_version := V}, {activate_group_baseline, _, _, _, _, _}, State) when V >= 8 ->
     {State, {error, invalid_group_cutover}};
 apply(#{machine_version := V}, {activate_group_cutover, _, _, _, _}, State) when V >= 8 ->
@@ -202,11 +242,198 @@ apply(#{machine_version := V} = Meta,
         Meta, Group, Tenant, Epoch, Actor, Member, State, {Updated, Result}
     ));
 apply(#{machine_version := V} = Meta,
-      {leave_group, Group, Epoch, Version, Proof}, State) when V >= 8 ->
+      {record_personal_group_scope, Tenant, Group, Epoch}, State)
+    when V >= 39, is_integer(Group), Group > 0 ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    Cutovers = maps:get(partition_cutovers, State, #{}),
+    case {maps:get(Partition, Cutovers, undefined), query_partition_owner(Partition, State)} of
+        {#{tenant := Tenant, cutover_epoch := Epoch}, {ok, {active, Epoch}}} ->
+            Scopes = maps:get(personal_group_scopes, State, #{}),
+            control_result(Meta, {State#{personal_group_scopes => Scopes#{Group => {Tenant, Epoch}}}, ok});
+        _ -> {State, {error, group_owner_mismatch}}
+    end;
+apply(#{machine_version := V} = Meta,
+      {personal_group_scope_ready, Tenant, Group, Epoch}, State)
+    when V >= 39, is_integer(Group), Group > 0 ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    Scope = maps:get(Group, maps:get(personal_group_scopes, State, #{}), undefined),
+    Ready = Scope =:= {Tenant, Epoch} andalso
+        query_partition_owner(Partition, State) =:= {ok, {active, Epoch}},
+    control_result(Meta, {State, {ok, Ready}});
+apply(#{machine_version := V} = Meta,
+      {group_alias_member_context, Group, Proof}, State) when V >= 39, is_integer(Group), Group > 0 ->
+    control_result(Meta, {State, group_alias_member_context(Group, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta,
+      {check_group_alias_notice, Tenant, Group, Epoch, Actor, ActorVersion, Recipient, RecipientVersion}, State)
+    when V >= 39 ->
+    Scope = maps:get(Group, maps:get(personal_group_scopes, State, #{}), undefined),
+    Allowed = Scope =:= {Tenant, Epoch} andalso
+        imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State) =:= {ok, active, ActorVersion}
+        andalso imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Recipient, State)
+            =:= {ok, active, RecipientVersion},
+    control_result(Meta, {State, {ok, Allowed}});
+apply(#{machine_version := V} = Meta,
+      {group_alias_context, Group, Epoch, Version, Proof}, State) when V >= 39 ->
+    Reply = case imboy_journal_group_auth:alias_audience(Group, Epoch, Version, Proof, Meta, State) of
+        {ok, Audience} -> {ok, group_control_seq(Group, State) + 1, Audience};
+        Error -> Error
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {append_group_alias, Group, Epoch, Version, Proof, Request, Event, Revision, Index}, State)
+    when V >= 39, is_map(Index), map_size(Index) =< 5000 ->
+    append_group_alias(Meta, Group, Epoch, Version, Proof, Request, Event, Revision, Index, State);
+apply(#{machine_version := V} = Meta,
+      {check_group_mute_notice, Tenant, Group, Epoch, Target, TargetVersion, Recipient, RecipientVersion},
+      State) when V >= 41 ->
+    Allowed = imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Target, State)
+            =:= {ok, active, TargetVersion} andalso
+        imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Recipient, State)
+            =:= {ok, active, RecipientVersion},
+    control_result(Meta, {State, {ok, Allowed}});
+apply(#{machine_version := V} = Meta, {hold_group_parent_authority, Tenant, Group, Epoch, Revision, Token}, State)
+    when V >= 41 ->
+    control_result(Meta, imboy_journal_parent_auth:hold(Tenant, Group, Epoch, Revision, Token, State));
+apply(#{machine_version := V} = Meta, supports_read_only_group_parent, State) when V >= 42 ->
+    control_result(Meta, {State, ok});
+apply(#{machine_version := V} = Meta, {publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}, State)
+    when V >= 41 ->
+    control_result(Meta, imboy_journal_parent_auth:publish(Tenant, Group, Epoch, Revision, Token, Grants, Meta, State));
+apply(#{machine_version := V, system_time := Now} = Meta, {check_group_parent_authority, Tenant, Group, Epoch, Uid}, State)
+    when V >= 41 ->
+    control_result(Meta, {State, imboy_journal_parent_auth:check(Tenant, Group, Epoch, Uid, Now, State)});
+apply(#{machine_version := V} = Meta, {group_parent_departure_ready, Tenant, Group, Epoch, Token}, State)
+    when V >= 41 ->
+    Ready = imboy_journal_parent_auth:departure_ready(Tenant, Group, Epoch, Token, State),
+    control_result(Meta, {State, {ok, Ready}});
+apply(#{machine_version := V} = Meta,
+      {group_parent_departure_snapshot, Tenant, Group, Epoch, Revision, Token, Uid}, State)
+    when V >= 41 ->
+    Reply = imboy_journal_parent_auth:departure_snapshot(Tenant, Group, Epoch, Revision, Token, Uid, State),
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {revoke_group_parent_member, Tenant, Group, Epoch, Uid, Version, Revision, Token, Event}, State)
+    when V >= 41 ->
+    revoke_group_parent_member(Meta, Tenant, Group, Epoch, Uid, Version, Revision, Token, Event, State);
+apply(#{machine_version := V} = Meta, supports_channel_admission, State) when V >= 43 ->
+    control_result(Meta, {State, ok});
+apply(#{machine_version := V} = Meta,
+      {admit_channel_group_member, Tenant, Group, Epoch, Actor, Capacity, Revision,
+       <<"channel-admit:", _/binary>> = Token}, State) when V >= 43 ->
+    admit_channel_group_member(Meta, Tenant, Group, Epoch, Actor, Capacity, Revision, Token, State);
+apply(#{machine_version := V} = Meta, {bind_group_moderation_roles, Tenant, Group, Epoch, Roles}, State)
+    when V >= 41, is_map(Roles), map_size(Roles) =< 5000 ->
+    control_result(Meta, imboy_journal_group_auth:bind_moderation_roles(Group, Tenant, Epoch, Roles, State));
+apply(#{machine_version := V} = Meta, {authorized_group_mute_context, Group, Target, Proof}, State)
+    when V >= 41, is_integer(Group), Group > 0 ->
+    Reply = case authorized_mute_context(Group, Target, Proof, Meta, State) of
+        {ok, Epoch, ActorVersion, TargetVersion, Audience} ->
+            {ok, Epoch, ActorVersion, TargetVersion, group_control_seq(Group, State) + 1, Audience};
+        Error -> Error
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {authorized_group_mute, #{tenant := Tenant, actor := Actor} = Proof,
+       {append_group_mute, Tenant, Group, Epoch,
+        #{actor := Actor, actor_version := ActorVersion, target := Target,
+          target_version := TargetVersion} = Request, Event, Revision, Index}}, State)
+    when V >= 41, is_map(Index), map_size(Index) =< 5000, is_integer(Group), Group > 0 ->
+    case authorized_mute_context(Group, Target, Proof, Meta, State) of
+        {ok, Epoch, ActorVersion, TargetVersion, _} ->
+            append_group_mute(Meta, Tenant, Group, Epoch, Request, Event, Revision, Index, State);
+        {error, _} = Error -> {State, Error};
+        _ -> {State, {error, group_moderation_authority_changed}}
+    end;
+apply(#{machine_version := V} = Meta, {parent_group_moderation_roles_ready, Tenant, Group, Epoch, Scope}, State)
+    when V >= 46, (Scope =:= workspace orelse Scope =:= channel) ->
+    Reply = case imboy_journal_group_auth:parent_moderation_roles_ready(Group, Tenant, Epoch, State) of
+        {ok, true} when Scope =:= channel ->
+            Channels = maps:get(channel_discussion_role_scopes, State, #{}),
+            {ok, maps:get({Group, Epoch}, Channels, undefined) =:= Tenant};
+        Result -> Result
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta, {bind_channel_group_moderation_roles, Tenant, Group, Epoch, Roles}, State)
+    when V >= 46, is_map(Roles), map_size(Roles) =< 5000 ->
+    control_result(Meta, imboy_journal_group_auth:bind_channel_moderation_roles(Group, Tenant, Epoch, Roles, State));
+apply(#{machine_version := V} = Meta, {bind_parent_group_moderation_roles, Tenant, Group, Epoch, Roles}, State)
+    when V >= 46, is_map(Roles), map_size(Roles) =< 5000 ->
+    control_result(Meta, imboy_journal_group_auth:bind_parent_moderation_roles(Group, Tenant, Epoch, Roles, State));
+apply(#{machine_version := V} = Meta, {check_group_role_notice, Tenant, Group, Epoch, Members}, State)
+    when V >= 46, is_list(Members), length(Members) >= 2, length(Members) =< 3 ->
+    Current = [check_role_notice_member(Tenant, Group, Epoch, Member, Meta, State) || Member <- Members],
+    Reply = case lists:member(unavailable, Current) of
+        true -> {error, group_parent_authority_unavailable};
+        false -> {ok, Current}
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta, {group_role_receipt, Group, Input, Proof}, State)
+    when V >= 47 ->
+    control_result(Meta, {State, group_role_receipt(Group, Input, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta, {group_role_request_context, Group, Input, Proof}, State)
+    when V >= 47 ->
+    Reply = case group_role_receipt(Group, Input, Proof, Meta, State) of
+        {ok, missing} -> group_role_change_context(Group, maps:get(target, Input), Proof, Meta, State);
+        Result -> Result
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta, {group_role_change_context, Group, Target, Proof}, State)
+    when V >= 46, is_integer(Group), Group > 0, is_integer(Target), Target > 0 ->
+    control_result(Meta, {State, group_role_change_context(Group, Target, Proof, Meta, State)});
+apply(#{machine_version := V} = Meta,
+      {append_group_role_change, Group, Epoch, Request, Proof, Event, Revision, Index}, State)
+    when V >= 46, is_integer(Group), Group > 0, is_map(Index), map_size(Index) =< 5000 ->
+    append_group_role_change(Meta, Group, Epoch, Request, Proof, Event, Revision, Index, State);
+apply(#{machine_version := V} = Meta, {group_mute_context, Tenant, Group, Epoch}, State)
+    when V >= 41 ->
+    Reply = case imboy_journal_group_auth:mute_audience(Tenant, Group, Epoch, State) of
+        {ok, Audience} -> {ok, group_control_seq(Group, State) + 1, Audience};
+        Error -> Error
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {append_group_mute, Tenant, Group, Epoch, Request, Event, Revision, Index}, State)
+    when V >= 41, is_map(Index), map_size(Index) =< 5000 ->
+    append_group_mute(Meta, Tenant, Group, Epoch, Request, Event, Revision, Index, State);
+apply(#{machine_version := V} = Meta,
+      {group_rejoin_context, Tenant, Group, Epoch, Actor}, State) when V >= 38 ->
+    Reply = case imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State) of
+        {ok, revoked, Version} -> {ok, Version, group_position(Group, State)};
+        {ok, _, _} -> {error, group_member_version_mismatch};
+        {ok, absent} -> {error, group_member_version_mismatch};
+        Error -> Error
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {rejoin_group, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event}, State) when V >= 38 ->
+    case imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, Actor, Version, Position) of
+        {ok, Event} -> rejoin_group(Meta, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event, State);
+        _ -> {State, {error, invalid_group_rejoin_event}}
+    end;
+apply(#{machine_version := V} = Meta,
+      {leave_group, Group, Epoch, Version, Proof}, State) when V >= 8, V < 36 ->
     control_result(Meta, imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State));
 apply(#{machine_version := V} = Meta,
-      {leave_group_and_append, Group, Epoch, Version, Proof, Event}, State) when V >= 9 ->
+      {leave_group_and_append, Group, Epoch, Version, Proof, Event}, State) when V >= 9, V < 36 ->
     leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State);
+%% New callers must not prepare a leave until Ra has activated the owner fence.
+apply(#{machine_version := V} = Meta, {group_self_leave_audience, Group, Epoch, Version, Proof}, State) when V >= 48 ->
+    control_result(Meta, {State, group_leave_audience(Meta, Group, Epoch, Version, Proof, State)});
+apply(#{machine_version := V} = Meta, {group_leave_audience, Group, Epoch, Version, Proof}, State) when V >= 36 ->
+    control_result(Meta, {State, group_leave_audience(Meta, Group, Epoch, Version, Proof, State)});
+apply(#{machine_version := V} = Meta,
+      {leave_group_with_notices, Group, Epoch, Version, Proof, Event, Index}, State) when V >= 36 ->
+    leave_group_with_notices(Meta, Group, Epoch, Version, Proof, Event, Index, State);
+apply(#{machine_version := V} = Meta,
+      {dissolve_group, Tenant, Group, Epoch, Actor, Event}, State) when V >= 33, V < 36 ->
+    dissolve_group(Meta, Tenant, Group, Epoch, Actor, Event, State);
+apply(#{machine_version := V} = Meta, group_control_ready, State) when V >= 36 ->
+    control_result(Meta, {State, {ok, V}});
+apply(#{machine_version := V} = Meta, {group_dissolution_audience, Tenant, Group, Epoch}, State) when V >= 36 ->
+    control_result(Meta, {State, group_dissolution_audience(Tenant, Group, Epoch, State)});
+apply(#{machine_version := V} = Meta,
+      {dissolve_group_with_notices, Tenant, Group, Epoch, Actor, Event, Notices}, State) when V >= 36 ->
+    dissolve_group_with_notices(Meta, Tenant, Group, Epoch, Actor, Event, Notices, State);
 apply(#{machine_version := V} = Meta,
       {group_member_status, Group, Tenant, Epoch, Actor}, State) when V >= 9 ->
     Result = imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
@@ -252,6 +479,44 @@ apply(#{machine_version := V} = Meta, {append_c2c_message_ack, MsgId, Target, Pr
     end;
 apply(#{machine_version := V} = Meta, {append_c2c_device_ack, Target, Proof, Event}, State) when V >= 29 ->
     append_c2c_device_ack(Target, Proof, Event, Meta, State);
+apply(#{machine_version := V} = Meta, {append_recipient, Tenant, Recipient, Source, Event}, State)
+    when V >= 31 ->
+    case V >= 46 andalso reserved_role_recipient(Source, Event) of
+        true -> {State, {error, authorization_required}};
+        false -> append_recipient(Tenant, Recipient, Source, Event, Meta, State)
+    end;
+apply(#{machine_version := V, system_time := Now} = Meta,
+      {cancel_scheduled_recipient, Tenant, Recipient, Id}, State)
+    when V >= 31, is_integer(Now), Now > 0 ->
+    control_result(Meta, cancel_scheduled_recipient(Tenant, Recipient, Id, Now, State));
+apply(#{machine_version := V, system_time := Now} = Meta,
+      {scheduled_recipient_mutation, Tenant, Recipient, Id, Action, Token}, State)
+    when V >= 31, is_integer(Now), Now > 0, is_binary(Token),
+         byte_size(Token) > 0, byte_size(Token) =< 64 ->
+    control_result(Meta, scheduled_recipient_mutation(Tenant, Recipient, Id, Action, Token, Now, State));
+apply(#{machine_version := V, system_time := Now} = Meta, {due_recipient_hints, Limit}, State)
+    when V >= 31, is_integer(Now), Now > 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    control_result(Meta, due_recipient_hints(Now, Limit, State));
+apply(#{machine_version := V, system_time := Now} = Meta, {complete_recipient_hint, Due, Id}, State)
+    when V >= 31, is_integer(Now), is_integer(Due), Due > 0, Now >= Due, is_binary(Id) ->
+    control_result(Meta, {remove_recipient_hint(Due, Id, State), ok});
+apply(#{machine_version := 30}, {append_s2c_device_ack, <<"s2cnotice:", _/binary>>, _, _}, State) ->
+    {State, {error, invalid_s2c_device_ack}};
+apply(#{machine_version := V}, {append_s2c_device_ack, <<"c2cmut:", _/binary>>, _, _}, State)
+  when V >= 30, V < 34 ->
+    {State, {error, invalid_s2c_device_ack}};
+apply(#{machine_version := V} = Meta, {append_s2c_device_ack, Target, Proof, Event}, State)
+    when V >= 30 ->
+    append_s2c_device_ack(Target, Proof, Event, Meta, State);
+apply(#{machine_version := V} = Meta, {c2c_mutation_replay_refs, Proof, After, Limit}, State)
+  when V >= 34 ->
+    control_result(Meta, {State, s2c_replay_refs(c2c_mutation, Proof, After, Limit, Meta, State)});
+apply(#{machine_version := V} = Meta, {s2c_replay_refs, Proof, After, Limit}, State) when V >= 31 ->
+    control_result(Meta, {State, s2c_replay_refs(all, Proof, After, Limit, Meta, State)});
+apply(#{machine_version := V} = Meta, {recipient_replay_refs, Proof, After, Limit}, State) when V >= 31 ->
+    control_result(Meta, {State, s2c_replay_refs(recipient, Proof, After, Limit, Meta, State)});
+apply(#{machine_version := V} = Meta, {s2c_delete_replay_refs, Proof, After, Limit}, State) when V >= 30 ->
+    control_result(Meta, {State, s2c_replay_refs(delete, Proof, After, Limit, Meta, State)});
 apply(#{machine_version := V} = Meta, {c2c_replay_refs, Proof, After, Limit}, State) when V >= 29 ->
     control_result(Meta, {State, c2c_replay_refs(Proof, After, Limit, Meta, State)});
 apply(#{machine_version := V} = Meta, {group_replay_ranges, Proof}, State) when V >= 22 ->
@@ -272,17 +537,33 @@ apply(#{machine_version := V} = Meta,
     control_result(Meta, {State, Result});
 apply(#{machine_version := V} = Meta,
       {check_group_replay, Group, Epoch, Event, Proof}, State) when V >= 20 ->
-    Result = case check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) of
-        {ok, ConvSeq} -> group_replay_status(V, Group, Epoch, Event, Proof, ConvSeq, State);
-        Error -> Error
+    control_result(Meta, {State, group_replay_result(V, Meta, Group, Epoch, Event, Proof, State)});
+apply(#{machine_version := V} = Meta,
+      {check_group_replay_tenure, Group, Epoch, Event, Proof}, State) when V >= 38 ->
+    Result = group_replay_result(V, Meta, Group, Epoch, Event, Proof, State),
+    Reply = case {Result, Proof} of
+        {{ok, pending, ConvSeq}, #{tenant := Tenant, actor := Actor}} ->
+            {ok, active, Version} = imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+            {ok, pending, ConvSeq, Version};
+        _ -> Result
     end,
-    control_result(Meta, {State, Result});
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {append_group_action, Group, Epoch, Request, Proof, #{schema_version := 2} = Event}, State)
+  when V >= 40 ->
+    append_group_read_batch(Meta, Group, Epoch, Request, Proof, Event, State);
+apply(#{machine_version := V},
+      {append_group_action, _, _, _, _, #{schema_version := 2}}, State) when V < 40 ->
+    {State, {error, unsupported_machine_version}};
 apply(#{machine_version := V} = Meta,
       {append_group_action, Group, Epoch, Request, Proof, Event}, State) when V >= 24 ->
     append_group_action(Meta, Group, Epoch, Request, Proof, Event, State);
 apply(#{machine_version := V} = Meta,
       {append_group_device_ack, Group, Epoch, Target, Proof, Event}, State) when V >= 18 ->
     append_group_device_ack(V, Meta, Group, Epoch, Target, Proof, Event, State);
+apply(#{machine_version := V} = Meta,
+      {append_group_with_sequence, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 42 ->
+    group_append_sequence(append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State));
 apply(#{machine_version := V} = Meta,
       {append_group, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 8 ->
     append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State);
@@ -297,6 +578,9 @@ apply(#{machine_version := V} = Meta, {append_s2c_delete,A,S,T,E,Proof,Event}, S
                     case maps:is_key(Id,maps:get(event_ids, State)) orelse
                          maps:is_key(Id,maps:get(idempotency,State)) of
                         true -> {State,{error,delete_identity_conflict}};
+                        false when V >= 30 ->
+                            Body = binary_to_term(maps:get(payload, Event), [safe]),
+                            append_valid_event(Meta#{s2c_action => true, s2c_replay_body => Body}, Event, State);
                         false -> append_valid_event(Meta#{s2c_action => true},Event,State)
                     end;
                 Error -> {State,Error}
@@ -332,6 +616,22 @@ apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
       {reclaim_expired_c2c, <<"c2c:", _/binary>> = Partition}, State)
   when V >= 29, is_integer(Now), Now > 0 ->
     reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_group, <<"s2cdel:", _/binary>> = Partition}, State)
+  when V >= 30, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_group, <<"c2cmut:", _/binary>> = Partition}, State)
+  when V >= 34, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_group, <<"s2cnotice:", _/binary>> = Partition}, State)
+  when V >= 31, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_group, <<"fenced:", _/binary>> = Partition}, State)
+  when V >= 45, is_integer(Now), Now > 0 ->
+    reclaim_group_partition(Meta, Partition, Index, State);
 apply(#{machine_version := V, system_time := Now} = Meta, {reclaim_expired_rtc, Partition}, State)
     when V >= 14, is_integer(Now), Now > 0 ->
     reclaim_expired_rtc(Meta, Partition, State);
@@ -339,6 +639,8 @@ apply(#{machine_version := V}, {checkpoint, _, <<"rtc:", _/binary>>, _}, State) 
     {State, {error, rtc_retention_managed}};
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
+apply(#{machine_version := V} = Meta, {revision_fence, Tenant, Operation}, State) when V >= 32 ->
+    control_result(Meta, imboy_journal_revision_fence:apply(Tenant, Operation, State));
 apply(#{index := Index}, snapshot, State) ->
     {State, ok, [{release_cursor, Index, State}]};
 apply(_Meta, _Command, State) ->
@@ -350,6 +652,17 @@ control_result(#{index := Index}, {State, Reply}) ->
     case Index rem maps:get(snapshot_interval, State, 1000) of
         0 -> {State, Reply, [{release_cursor, Index, State}]};
         _ -> {State, Reply}
+    end.
+
+activate_group_baseline(Group, Tenant, Epoch, HighWater, Members, State) ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case imboy_journal_group_auth:bootstrap(Group, Epoch, Members, State) of
+        {WithMembers, ok} ->
+            case activate_partition_cutover(Partition, Tenant, Epoch, 1, HighWater + 1, HighWater, WithMembers) of
+                {_, {ok, _}} = Success -> Success;
+                {_, Error} -> {State, Error}
+            end;
+        {_, Error} -> {State, Error}
     end.
 
 append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
@@ -427,6 +740,320 @@ append_group(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Event, Stat
 append_group(_, _, _, _, _, _, State) ->
     {State, {error, invalid_group_append}}.
 
+group_append_sequence({State, Reply, Effects}) ->
+    {State, group_append_sequence_reply(Reply, State), Effects};
+group_append_sequence({State, Reply}) ->
+    {State, group_append_sequence_reply(Reply, State)}.
+
+group_append_sequence_reply({ok, Kind, Id, Partition, Position}, State)
+    when Kind =:= committed; Kind =:= duplicate ->
+    case maps:get(Id, maps:get(events, State), undefined) of
+        #{conv_seq := Seq} -> {ok, Kind, Id, Partition, Position, Seq};
+        _ -> {error, group_conversation_sequence_unavailable}
+    end;
+group_append_sequence_reply(Reply, _) -> Reply.
+
+reserved_role_recipient(<<"group-role:", _/binary>>, _) -> true;
+reserved_role_recipient(_, #{payload := Payload}) when is_binary(Payload) ->
+    try json:decode(Payload) of
+        #{<<"action">> := Action} ->
+            Action =:= <<"group_member_role">> orelse Action =:= <<"group_transfer">>;
+        _ ->
+            false
+    catch
+        error:_ -> false
+    end;
+reserved_role_recipient(_, _) -> false.
+
+append_recipient(Tenant, Recipient, Source,
+                 #{payload := Payload, event_id := Id, partition_key := Partition} = Event,
+                 #{system_time := Now} = Meta, State) when is_integer(Now), Now > 0 ->
+    Expected = case maps:find(not_before_ms, Event) of
+        {ok, ScheduledAt} -> imboy_journal_recipient:event_at(Tenant, Recipient, Source, Payload, ScheduledAt);
+        error -> imboy_journal_recipient:event(Tenant, Recipient, Source, Payload)
+    end,
+    case Expected of
+        {ok, Event} ->
+            case maps:find(Id, maps:get(idempotency, State)) of
+                {ok, {Id, {guarded_recipient_v31, Hash}, Partition, Seq}} ->
+                    {State, compare_fingerprint(31, Event, {canonical_etf_v1, Hash},
+                        {ok, duplicate, Id, Partition, Seq})};
+                {ok, _} -> {State, {error, recipient_event_conflict}};
+                error ->
+                    case validate_event(Event, State) of
+                        ok ->
+                            Due = maps:get(not_before_ms, Event, 0),
+                            append_valid_event(Meta#{recipient_event => {Tenant, Recipient, Source, Due}}, Event, State);
+                        Error -> {State, Error}
+                    end
+            end;
+        _ -> {State, {error, invalid_recipient_event}}
+    end;
+append_recipient(_, _, _, _, _, State) ->
+    {State, {error, invalid_recipient_event}}.
+
+cancel_scheduled_recipient(Tenant, Recipient, Id, Now, #{events := Events} = State) ->
+    case maps:find(Id, Events) of
+        {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
+               s2c_delete_scope := #{lane := recipient, cancelled := true}}} ->
+            {State, ok};
+        {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
+               s2c_delete_scope := #{hold := _}}} ->
+            {State, {error, scheduled_recipient_hold_conflict}};
+        {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _} = Key],
+               s2c_delete_scope := #{lane := recipient, not_before_ms := Due} = Scope} = Entry}
+            when Now < Due ->
+            Inbox = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
+            Cancelled = Entry#{s2c_delete_scope := Scope#{cancelled => true}},
+            Next = State#{events := Events#{Id := Cancelled},
+                          s2c_delete_replay_inbox => gb_trees:delete_any(Key, Inbox)},
+            {remove_recipient_hint(Due, Id, Next), ok};
+        {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
+               s2c_delete_scope := #{lane := recipient, not_before_ms := _}}} ->
+            {State, {error, scheduled_recipient_already_due}};
+        _ ->
+            {State, {error, scheduled_recipient_not_found}}
+    end.
+
+scheduled_recipient_mutation(Tenant, Recipient, Id, Action, Token, Now, #{events := Events} = State) ->
+    case maps:find(Id, Events) of
+        {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
+               s2c_delete_scope := #{lane := recipient, not_before_ms := _}} = Entry} ->
+            mutate_scheduled_recipient(Action, Token, Now, Entry, State);
+        _ ->
+            {State, {error, scheduled_recipient_not_found}}
+    end.
+
+mutate_scheduled_recipient(hold, Token, _, #{s2c_delete_scope := #{hold := Token}}, State) ->
+    {State, ok};
+mutate_scheduled_recipient(hold, Token, _, #{s2c_delete_scope := #{resolution := {_, Token}}}, State) ->
+    {State, {error, scheduled_recipient_hold_conflict}};
+mutate_scheduled_recipient(hold, _, Now, #{s2c_delete_scope := #{not_before_ms := Due} = Scope}, State)
+    when Now >= Due, not is_map_key(hold, Scope), not is_map_key(cancelled, Scope) ->
+    {State, {error, scheduled_recipient_already_due}};
+mutate_scheduled_recipient(hold, Token, Now, #{s2c_delete_scope := Scope} = Entry, State) ->
+    #{not_before_ms := Due} = Scope,
+    case Now < Due andalso is_map_key(source, Scope)
+         andalso not is_map_key(hold, Scope) andalso not maps:get(cancelled, Scope, false) of
+        true ->
+            Held = update_scheduled_scope(Entry, Scope#{hold => Token}, State),
+            Indexed = index_scheduled_hold(Entry, Token, Now, Held),
+            {schedule_reclaim(maps:get(partition_key, Entry), remove_scheduled_visibility(Entry, Indexed)), ok};
+        false -> {State, {error, scheduled_recipient_hold_conflict}}
+    end;
+mutate_scheduled_recipient(Action, Token, Now,
+                           #{s2c_delete_scope := #{hold := Token} = Scope} = Entry, State0)
+    when Action =:= release; Action =:= cancel ->
+    State = remove_scheduled_hold(Entry, State0),
+    NextScope = maps:remove(hold, Scope#{resolution => {Action, Token}}),
+    case Action of
+        release ->
+            Deadline = max(maps:get(group_replay_until_ms, Entry), Now + ?C2G_REPLAY_WINDOW_MS),
+            Released = Entry#{group_replay_until_ms := Deadline, s2c_delete_scope := NextScope},
+            Next = update_scheduled_scope(Released, NextScope, State),
+            {schedule_reclaim(maps:get(partition_key, Entry),
+                 remember_recipient_hint(Released, remember_s2c_delete_replay(Released, Next))), ok};
+        cancel ->
+            {schedule_reclaim(maps:get(partition_key, Entry),
+                update_scheduled_scope(Entry, NextScope#{cancelled => true}, State)), ok}
+    end;
+mutate_scheduled_recipient(Action, Token, _, #{s2c_delete_scope := #{resolution := {Action, Token}} = Scope}, State)
+    when not is_map_key(hold, Scope) ->
+    {State, ok};
+mutate_scheduled_recipient(_, _, _, _, State) ->
+    {State, {error, scheduled_recipient_hold_conflict}}.
+
+index_scheduled_hold(#{event_id := Id, s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
+                       s2c_delete_scope := #{source := Source}}, Token, Now, State) ->
+    Holds = maps:get(recipient_mutation_holds, State, gb_trees:empty()),
+    State#{recipient_mutation_holds => gb_trees:insert({Tenant, Id}, {Recipient, Source, Token, Now}, Holds)}.
+
+remove_scheduled_hold(#{event_id := Id, s2c_delete_inbox_keys := [{Tenant, _, _}]}, State) ->
+    Holds = gb_trees:delete_any({Tenant, Id}, maps:get(recipient_mutation_holds, State, gb_trees:empty())),
+    case gb_trees:is_empty(Holds) of
+        true -> maps:remove(recipient_mutation_holds, State);
+        false -> State#{recipient_mutation_holds := Holds}
+    end.
+
+-spec query_scheduled_recipient_holds(binary(), binary(), pos_integer(), map()) -> {ok, list(), binary()}.
+query_scheduled_recipient_holds(Tenant, After, Limit, State)
+    when is_binary(Tenant), is_binary(After), is_integer(Limit), Limit > 0, Limit =< 64 ->
+    Holds = maps:get(recipient_mutation_holds, State, gb_trees:empty()),
+    Iter = gb_trees:iterator_from({Tenant, <<After/binary, 0>>}, Holds),
+    collect_scheduled_holds(Iter, Tenant, Limit, After, []).
+
+collect_scheduled_holds(_, _, 0, Cursor, Acc) ->
+    {ok, lists:reverse(Acc), Cursor};
+collect_scheduled_holds(Iter, Tenant, Limit, Cursor, Acc) ->
+    case gb_trees:next(Iter) of
+        {{Tenant, Id}, Value, Rest} ->
+            collect_scheduled_holds(Rest, Tenant, Limit - 1, Id, [{Id, Value} | Acc]);
+        _ ->
+            {ok, lists:reverse(Acc), Cursor}
+    end.
+
+update_scheduled_scope(#{event_id := Id} = Entry, Scope, #{events := Events} = State) ->
+    State#{events := Events#{Id := Entry#{s2c_delete_scope := Scope}}}.
+
+remove_scheduled_visibility(#{event_id := Id, s2c_delete_inbox_keys := [Key],
+                              s2c_delete_scope := #{not_before_ms := Due}}, State) ->
+    Inbox = maps:get(s2c_delete_replay_inbox, State),
+    remove_recipient_hint(Due, Id, State#{s2c_delete_replay_inbox := gb_trees:delete_any(Key, Inbox)}).
+
+due_recipient_hints(Now, Limit, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    {Hints, Remaining} = collect_due_hints(gb_trees:iterator(Queue), Now, Limit, State, Queue, []),
+    {put_recipient_hints(Remaining, State), {ok, Hints}}.
+
+collect_due_hints(_, _, 0, _, Queue, Acc) ->
+    {lists:reverse(Acc), Queue};
+collect_due_hints(Iter, Now, Limit, #{events := Events} = State, Queue, Acc) ->
+    case gb_trees:next(Iter) of
+        {{Due, Id} = Key, {Tenant, Recipient}, Rest} when Due =< Now ->
+            case maps:is_key(Id, Events) of
+                true ->
+                    collect_due_hints(Rest, Now, Limit - 1, State, Queue,
+                                      [{Due, Id, Tenant, Recipient} | Acc]);
+                false ->
+                    collect_due_hints(Rest, Now, Limit - 1, State, gb_trees:delete(Key, Queue), Acc)
+            end;
+        _ ->
+            {lists:reverse(Acc), Queue}
+    end.
+
+remember_recipient_hint(#{event_id := Id, accepted_at_ms := Due,
+                          s2c_delete_scope := #{lane := c2c_mutation},
+                          s2c_delete_inbox_keys := [{Tenant, Actor, _}, {Tenant, Peer, _}]}, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    put_recipient_hints(gb_trees:insert({Due, Id}, {Tenant, {c2c_mutation, Actor, Peer}}, Queue), State);
+remember_recipient_hint(#{event_id := Id, recipient_wake_ms := Due, recipient_wake_lane := wal_recipient,
+                          s2c_delete_inbox_keys := [{Tenant, Recipient, _}]}, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    put_recipient_hints(gb_trees:insert({Due, Id}, {Tenant, {wal_recipient, Recipient}}, Queue), State);
+remember_recipient_hint(#{event_id := Id, recipient_wake_ms := Due,
+                          s2c_delete_inbox_keys := [{Tenant, Recipient, _}]}, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    put_recipient_hints(gb_trees:insert({Due, Id}, {Tenant, {group_terminal, Recipient}}, Queue), State);
+remember_recipient_hint(#{event_id := Id, s2c_delete_scope := #{not_before_ms := Due},
+                          s2c_delete_inbox_keys := [{Tenant, Recipient, _}]}, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    put_recipient_hints(gb_trees:insert({Due, Id}, {Tenant, Recipient}, Queue), State);
+remember_recipient_hint(_, State) ->
+    State.
+
+remove_recipient_hint(Due, Id, State) ->
+    Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    put_recipient_hints(gb_trees:delete_any({Due, Id}, Queue), State).
+
+put_recipient_hints(Queue, State) ->
+    case gb_trees:is_empty(Queue) of
+        true -> maps:remove(recipient_due_hints, State);
+        false -> State#{recipient_due_hints => Queue}
+    end.
+
+append_s2c_device_ack(Target, Proof, Event, Meta, State) ->
+    case imboy_journal_s2c_delete:receipt_event(Target, Proof) of
+        {ok, Event} ->
+            case imboy_journal_lease:check(session, Proof, Meta, State) of
+                ok -> append_authorized_s2c_ack(Target, Proof, Event, Meta, State);
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_s2c_device_ack}}
+    end.
+
+append_authorized_s2c_ack(Target, #{tenant := Tenant, actor := Actor}, Event, Meta, State) ->
+    case maps:find(Target, maps:get(events, State)) of
+        {ok, #{s2c_delete_inbox_keys := Keys, s2c_delete_scope := Scope}} ->
+            case lists:any(fun({T, U, _}) -> T =:= Tenant andalso U =:= Actor end, Keys)
+                 andalso s2c_replay_visible(Scope, Tenant, Actor, Meta, State) of
+                true -> commit_s2c_ack(Event, Meta, State);
+                false -> {State, {error, s2c_delivery_denied}}
+            end;
+        _ -> {State, {error, s2c_delivery_denied}}
+    end.
+
+commit_s2c_ack(#{event_id := Id, partition_key := Partition} = Event, Meta, State) ->
+    case maps:find(Id, maps:get(idempotency, State)) of
+        {ok, {Id, {guarded_s2c_ack_v30, Hash}, Partition, Seq}} ->
+            {State, compare_fingerprint(30, Event, {canonical_etf_v1, Hash},
+                {ok, duplicate, Id, Partition, Seq})};
+        {ok, _} -> {State, {error, s2c_receipt_conflict}};
+        error ->
+            case validate_event(Event, State) of
+                ok -> append_valid_event(Meta#{s2c_receipt => true}, Event, State);
+                Error -> {State, Error}
+            end
+    end.
+
+s2c_replay_visible(#{lane := c2c_mutation, source := Source, epoch := Epoch},
+                   Tenant, _Actor, _Meta, State) ->
+    imboy_journal_c2c_mutation:owns_source(Source, Tenant, Epoch, State);
+s2c_replay_visible(#{group := Group, epoch := Epoch, source_index := SourceIndex},
+                   Tenant, Actor, _Meta, State) ->
+    imboy_journal_s2c_delete:recipient_status(Group, Tenant, Epoch, SourceIndex, Actor, State)
+        =:= {ok, true};
+s2c_replay_visible(#{hold := _}, _, _, _, _) ->
+    false;
+s2c_replay_visible(#{cancelled := true}, _, _, _, _) ->
+    false;
+s2c_replay_visible(#{not_before_ms := Due}, _, _, #{system_time := Now}, _)
+  when is_integer(Now) ->
+    Now >= Due;
+s2c_replay_visible(#{not_before_ms := _}, _, _, _, _) ->
+    false;
+s2c_replay_visible(#{}, _, _, _, _) ->
+    true.
+
+s2c_replay_refs(Lane, #{tenant := Tenant, actor := Actor} = Proof, After, Limit, Meta, State)
+    when is_integer(After), After >= 0, is_integer(Limit), Limit > 0, Limit =< 64 ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            Inbox = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
+            Iterator = gb_trees:iterator_from({Tenant, Actor, After + 1}, Inbox),
+            collect_s2c_refs(Lane, Iterator, Proof, After, Limit, Meta, State, []);
+        Error -> Error
+    end;
+s2c_replay_refs(_, _, _, _, _, _) ->
+    {error, invalid_s2c_replay_request}.
+
+collect_s2c_refs(Lane, Iterator, #{tenant := Tenant, actor := Actor} = Proof, Cursor, Limit, Meta, State, Acc) ->
+    case gb_trees:next(Iterator) of
+        {{Tenant, Actor, _}, _, _} when Limit =:= 0 ->
+            {ok, lists:reverse(Acc), Cursor, true};
+        {{Tenant, Actor, Index}, Ref, Rest} ->
+            Next = case matches_replay_lane(Lane, maps:get(lane, Ref, delete))
+                        andalso s2c_replay_visible(Ref, Tenant, Actor, Meta, State) of
+                true ->
+                    Ack = imboy_journal_s2c_delete:receipt_id(maps:get(event_id, Ref), Proof),
+                    Confirmed = case maps:find(Ack, maps:get(idempotency, State)) of
+                        {ok, {Ack, {guarded_s2c_ack_v30, _}, _, _}} -> true;
+                        _ -> false
+                    end,
+                    [(maps:with([event_id, partition_key, partition_seq], Ref))#{
+                        acknowledged => Confirmed
+                    } | Acc];
+                false -> Acc
+            end,
+            collect_s2c_refs(Lane, Rest, Proof, Index, Limit - 1, Meta, State, Next);
+        _ ->
+            {ok, lists:reverse(Acc), Cursor, false}
+    end.
+
+%% The existing mixed S2C page keeps its original wire contract.
+matches_replay_lane(all, c2c_mutation) -> false;
+matches_replay_lane(all, _) -> true;
+matches_replay_lane(Lane, Lane) -> true;
+matches_replay_lane(_, _) -> false.
+
+remember_s2c_delete_replay(#{s2c_delete_inbox_keys := Keys,
+                            s2c_delete_scope := Scope} = Metadata, State) ->
+    Inbox = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
+    Ref = maps:merge(maps:with([event_id, partition_key, partition_seq], Metadata), Scope),
+    Indexed = lists:foldl(fun(Key, Acc) -> gb_trees:insert(Key, Ref, Acc) end, Inbox, Keys),
+    State#{s2c_delete_replay_inbox => Indexed};
+remember_s2c_delete_replay(_, State) ->
+    State.
+
 %% Ra index orders all incoming messages for one recipient, independent of
 %% conversation sequence and without scanning unrelated partitions.
 c2c_replay_refs(#{tenant := Tenant, actor := Actor} = Proof, After, Limit, Meta, State)
@@ -447,10 +1074,7 @@ collect_c2c_refs(Iterator, #{tenant := Tenant, actor := Actor} = Proof, Limit, D
             {ok, lists:reverse(Acc), true};
         {{Tenant, Actor, Index}, #{event_id := Target} = Ref, Rest} ->
             Id = imboy_journal_c2c_receipt:event_id(Target, Proof),
-            Confirmed = case maps:find(Id, Dedup) of
-                {ok, {Id, {guarded_c2c_ack_v29, _}, _, _}} -> true;
-                _ -> false
-            end,
+            Confirmed = imboy_journal_c2c_receipt:confirmed(Id, Dedup),
             collect_c2c_refs(Rest, Proof, Limit - 1, Dedup,
                 [Ref#{cursor => Index, acknowledged => Confirmed} | Acc]);
         _ ->
@@ -538,7 +1162,7 @@ group_replay_ranges(#{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
         ok ->
             Groups = maps:get(group_members, State, #{}),
             Ranges = maps:fold(fun({Group, Epoch}, _Members, Acc) ->
-                case group_replay_range(Group, Epoch, Actor, Tenant, State) of
+                case group_replay_range(Group, Epoch, Actor, Tenant, Meta, State) of
                     none -> Acc;
                     Range -> [Range | Acc]
                 end
@@ -552,10 +1176,14 @@ group_replay_ranges(_, _, _) ->
 %% Active recipients of the acting generation. Read-only: the caller fans out a
 %% committed action with it and decides whether a replaying device may see the
 %% action log at all. Per-recipient authority is still check_receive.
-group_action_recipients(Group, Epoch, Proof, Meta, State)
+group_action_recipients(Group, Epoch, #{tenant := Tenant, actor := Actor} = Proof, Meta, State)
   when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
     case imboy_journal_lease:check(session, Proof, Meta, State) of
-        ok -> imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State);
+        ok ->
+            case imboy_journal_parent_auth:check_read(Tenant, Group, Epoch, Actor, Meta, State) of
+                ok -> imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State);
+                Error -> Error
+            end;
         Error -> Error
     end;
 group_action_recipients(_, _, _, _, _) ->
@@ -566,12 +1194,12 @@ group_action_recipients(_, _, _, _, _) ->
 %% retained. The message lane cannot be reused here because a `c2gact:` position
 %% and a `c2g:` position are different counters, so comparing one against the
 %% other generation floor either denies fresh actions or admits stale ones.
-group_action_replay_ranges(#{actor := Actor} = Proof, Meta, State) ->
+group_action_replay_ranges(#{actor := Actor, tenant := Tenant} = Proof, Meta, State) ->
     case imboy_journal_lease:check(session, Proof, Meta, State) of
         ok ->
             Ranges = maps:fold(
                 fun({Group, Epoch}, _Members, Acc) ->
-                    case action_replay_range(Group, Epoch, Actor, Proof, State) of
+                    case action_replay_range(Group, Epoch, Actor, Tenant, Proof, Meta, State) of
                         none -> Acc;
                         Range -> [Range | Acc]
                     end
@@ -586,9 +1214,10 @@ group_action_replay_ranges(#{actor := Actor} = Proof, Meta, State) ->
 group_action_replay_ranges(_, _, _) ->
     {error, invalid_lease_proof}.
 
-action_replay_range(Group, Epoch, Actor, Proof, State) ->
-    case imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State) of
-        {ok, Recipients} ->
+action_replay_range(Group, Epoch, Actor, Tenant, Proof, Meta, State) ->
+    case {imboy_journal_parent_auth:check_read(Tenant, Group, Epoch, Actor, Meta, State),
+          imboy_journal_group_auth:action_recipients(Group, Epoch, Proof, State)} of
+        {ok, {ok, Recipients}} ->
             case lists:member(Actor, Recipients) of
                 true ->
                     Partition = <<"c2gact:", (integer_to_binary(Group))/binary>>,
@@ -612,7 +1241,7 @@ check_group_action_replay(V, Group, Epoch, Event, Proof, Meta, State)
   when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
     case imboy_journal_lease:check(session, Proof, Meta, State) of
         ok ->
-            case action_replay_viewer(Group, Epoch, Event, Proof, State) of
+            case parent_action_replay_viewer(V, Group, Epoch, Event, Proof, Meta, State) of
                 ok ->
                     group_replay_status(
                         V, Group, Epoch, Event, Proof, maps:get(partition_seq, Event), State
@@ -626,7 +1255,44 @@ check_group_action_replay(V, Group, Epoch, Event, Proof, Meta, State)
 check_group_action_replay(_, _, _, _, _, _, _) ->
     {error, invalid_group_action}.
 
-action_replay_viewer(Group, Epoch, #{partition_key := Partition, partition_seq := Seq}, Proof,
+parent_action_replay_viewer(V, Group, Epoch, Event, #{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
+    case imboy_journal_parent_auth:check_read(Tenant, Group, Epoch, Actor, Meta, State) of
+        ok -> action_replay_viewer(V, Group, Epoch, Event, Proof, State);
+        Error -> Error
+    end;
+parent_action_replay_viewer(_, _, _, _, _, _, _) ->
+    {error, invalid_lease_proof}.
+
+action_replay_viewer(V, Group, Epoch, #{event_id := Id} = Event, Proof, State) when V >= 40 ->
+    case maps:get(Id, maps:get(events, State), undefined) of
+        #{schema_version := 2} ->
+            batch_read_viewer(Group, Epoch, Event, Proof, State);
+        _ ->
+            action_replay_viewer_legacy(Group, Epoch, Event, Proof, State)
+    end;
+action_replay_viewer(_, Group, Epoch, Event, Proof, State) ->
+    action_replay_viewer_legacy(Group, Epoch, Event, Proof, State).
+
+batch_read_viewer(Group, Epoch, #{payload := Payload, partition_seq := Seq} = Event,
+        #{actor := Actor, tenant := Tenant}, State) ->
+    try binary_to_term(Payload, [safe, used]) of
+        {{Group, Epoch, Actor, #{member_version := Version} = Request}, Used}
+          when Used =:= byte_size(Payload) ->
+            {ok, Canonical} = imboy_journal_group_auth:action_event(Group, Epoch, Request, #{actor => Actor}),
+            Canonical = maps:with(maps:keys(Canonical), Event),
+            #{idempotency_key := Key, partition_key := Partition, event_id := Id} = Canonical,
+            Tombstone = maps:get(Key, maps:get(idempotency, State)),
+            {ok, duplicate, Id, Partition, Seq} = check_tombstone(40, Canonical, Tombstone, State),
+            {ok, active, Version} = imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+            ok;
+        _ -> {error, group_delivery_denied}
+    catch
+        error:_ -> {error, group_delivery_denied}
+    end;
+batch_read_viewer(_, _, _, _, _) ->
+    {error, group_delivery_denied}.
+
+action_replay_viewer_legacy(Group, Epoch, #{partition_key := Partition, partition_seq := Seq}, Proof,
         State)
   when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0, is_integer(Seq), Seq > 0 ->
     case Partition =:= <<"c2gact:", (integer_to_binary(Group))/binary>> of
@@ -643,12 +1309,13 @@ action_replay_viewer(Group, Epoch, #{partition_key := Partition, partition_seq :
                     Error
             end
     end;
-action_replay_viewer(_, _, _, _, _) ->
+action_replay_viewer_legacy(_, _, _, _, _) ->
     {error, invalid_group_action}.
 
-group_replay_range(Group, Epoch, Actor, Tenant, State) ->
-    case group_generation_floor(Group, Epoch, Actor, Tenant, State) of
-        {ok, GenerationFloor} ->
+group_replay_range(Group, Epoch, Actor, Tenant, Meta, State) ->
+    case {imboy_journal_parent_auth:check_read(Tenant, Group, Epoch, Actor, Meta, State),
+          group_generation_floor(Group, Epoch, Actor, Tenant, State)} of
+        {ok, {ok, GenerationFloor}} ->
             Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
             {ok, #{journal_start_seq := Start}} = query_partition_cutover(Partition, State),
             Reclaimed = maps:get(Partition, maps:get(reclaimed_through, State, #{}), 0),
@@ -662,17 +1329,53 @@ group_replay_range(Group, Epoch, Actor, Tenant, State) ->
             none
     end.
 
+append_group_read_batch(Meta, Group, Epoch, #{read_msg_ids := Ids, member_version := Version} = Request,
+        #{actor := Actor, tenant := Tenant} = Proof, #{idempotency_key := Key} = Event, State) ->
+    case {imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof),
+          imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+          group_generation_floor(Group, Epoch, Actor, Tenant, State),
+          imboy_journal_lease:check(session, Proof, Meta, State),
+          imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Actor, Meta, State)} of
+        {{ok, Event}, {ok, active, Version}, {ok, Floor}, ok, ok} ->
+            Targets = [<<"c2g:", (binary:encode_hex(crypto:hash(sha256, Id)))/binary>> || Id <- Ids],
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    {State, check_tombstone(maps:get(machine_version, Meta), Event, Tombstone, State)};
+                error ->
+                    append_authorized_read_batch(Meta, Group, Request, Targets, Actor, Floor, Event, State)
+            end;
+        {_, _, _, {error, _} = Error, _} -> {State, Error};
+        {{ok, Event}, {ok, active, Version}, {ok, _}, ok, {error, _} = Error} -> {State, Error};
+        _ -> {State, {error, group_action_denied}}
+    end;
+append_group_read_batch(_, _, _, _, _, _, State) ->
+    {State, {error, invalid_group_action}}.
+
+append_authorized_read_batch(Meta, Group, Request, Targets, Actor, Floor, Event, State) ->
+    case lists:all(fun(Target) ->
+        group_action_target(Group, Request#{target => Target}, Actor, Floor, Meta, State) =:= ok
+    end, Targets) of
+        true ->
+            case validate_event(Event, State) of
+                ok -> append_valid_event(Meta, Event, State);
+                Error -> {State, Error}
+            end;
+        false -> {State, {error, group_action_denied}}
+    end.
+
 append_group_action(Meta, Group, Epoch, Request, #{actor := Actor, tenant := Tenant} = Proof,
         Event, State) ->
     case {imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof),
           imboy_journal_lease:check(session, Proof, Meta, State),
-          group_generation_floor(Group, Epoch, Actor, Tenant, State)} of
-        {{ok, Event}, ok, {ok, Floor}} ->
+          group_generation_floor(Group, Epoch, Actor, Tenant, State),
+          imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Actor, Meta, State)} of
+        {{ok, Event}, ok, {ok, Floor}, ok} ->
             case validate_event(Event, State) of
                 ok -> authorize_group_action(Meta, Group, Request, Actor, Floor, Event, State);
                 Error -> {State, Error}
             end;
-        {_, {error, _} = Error, _} -> {State, Error};
+        {_, {error, _} = Error, _, _} -> {State, Error};
+        {{ok, Event}, ok, {ok, _}, {error, _} = Error} -> {State, Error};
         _ -> {State, {error, group_action_denied}}
     end;
 append_group_action(_, _, _, _, _, _, State) ->
@@ -791,14 +1494,24 @@ append_group_device_ack(_, _, _, _, _, _, _, State) ->
 %% authority comes from the action log: running a `c2gact:` target through
 %% `check_group_delivery` would compare its position against the `c2g:` generation
 %% floor and reject every action confirmation.
-receipt_target_authority(V, _Meta, Group, Epoch,
+receipt_target_authority(V, Meta, Group, Epoch,
         #{partition_key := <<"c2gact:", _/binary>>} = Target, Proof, State) when V >= 26 ->
-    case action_replay_viewer(Group, Epoch, Target, Proof, State) of
-        ok -> {ok, maps:get(partition_seq, Target)};
+    Lease = case V >= 42 of
+        true -> imboy_journal_lease:check(session, Proof, Meta, State);
+        false -> ok
+    end,
+    case Lease of
+        ok -> group_action_receipt_target(V, Meta, Group, Epoch, Target, Proof, State);
         Error -> Error
     end;
 receipt_target_authority(V, Meta, Group, Epoch, Target, Proof, State) ->
     check_group_delivery(V, Meta, Group, Epoch, Target, Proof, State).
+
+group_action_receipt_target(V, Meta, Group, Epoch, Target, Proof, State) ->
+    case parent_action_replay_viewer(V, Group, Epoch, Target, Proof, Meta, State) of
+        ok -> {ok, maps:get(partition_seq, Target)};
+        Error -> Error
+    end.
 
 append_checked_group_receipt(Meta, Group, Epoch, Target, Proof, Event, State) ->
     case imboy_journal_group_auth:receipt_event(Group, Epoch, Target, Proof) of
@@ -858,12 +1571,13 @@ committed_group_delivery(V, Group, Epoch, #{
     GroupPartition = <<"c2g:", (integer_to_binary(Group))/binary>>,
     case {Partition =:= GroupPartition, maps:find(Key, maps:get(idempotency, State))} of
         {true, {ok, Tombstone}} ->
-            case check_tombstone(V, maps:remove(partition_seq, Event), Tombstone, State) of
+            case verify_group_delivery_fingerprint(V, Event, Tombstone, State) of
                 {ok, duplicate, _, Partition, Seq} ->
                     case query_partition_cutover(Partition, State) of
                         {ok, #{cutover_epoch := Epoch, journal_start_seq := Start,
                                conv_start_seq := Base}} when Seq >= Start ->
-                            {ok, Base + Seq - Start, sets:from_list(Recipients, [{version, 2}])};
+                            ConvSeq = group_delivery_sequence(V, Event, Base + Seq - Start, State),
+                            {ok, ConvSeq, sets:from_list(Recipients, [{version, 2}])};
                         _ -> {error, group_delivery_denied}
                     end;
                 _ -> {error, group_delivery_denied}
@@ -872,6 +1586,406 @@ committed_group_delivery(V, Group, Epoch, #{
     end;
 committed_group_delivery(_, _, _, _, _) ->
     {error, group_delivery_denied}.
+
+%% Replay adds server-owned metadata outside the append fingerprint. Its
+%% conversation sequence is read from Ra, never from the delivery request.
+verify_group_delivery_fingerprint(V, Event, Tombstone, State) when V >= 42 ->
+    Original = maps:without([partition_seq, conv_seq], Event),
+    case check_tombstone(V, Original, Tombstone, State) of
+        {error, idempotency_conflict} when is_map_key(accepted_at_ms, Original) ->
+            check_tombstone(V, maps:remove(accepted_at_ms, Original), Tombstone, State);
+        Result -> Result
+    end;
+verify_group_delivery_fingerprint(V, Event, Tombstone, State) ->
+    check_tombstone(V, maps:remove(partition_seq, Event), Tombstone, State).
+
+group_delivery_sequence(V, #{event_id := Id}, Fallback, State) when V >= 42 ->
+    case maps:get(Id, maps:get(events, State), undefined) of
+        #{conv_seq := Seq} -> Seq;
+        _ -> Fallback
+    end;
+group_delivery_sequence(_, _, Fallback, _) -> Fallback.
+
+group_alias_member_context(Group, #{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok ->
+            Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+            case query_partition_owner(Partition, State) of
+                {ok, unowned} -> {ok, unowned};
+                {ok, {active, Epoch}} ->
+                    Scope = maps:get(Group, maps:get(personal_group_scopes, State, #{}), undefined),
+                    case {Scope, imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State)} of
+                        {{Tenant, Epoch}, {ok, active, Version}} -> {ok, Epoch, Version};
+                        _ -> {error, group_alias_scope_unavailable}
+                    end;
+                _ -> {error, group_alias_scope_unavailable}
+            end;
+        Error -> Error
+    end;
+group_alias_member_context(_, _, _, _) -> {error, invalid_lease_proof}.
+
+authorized_mute_context(Group, Target, #{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
+    case group_alias_member_context(Group, Proof, Meta, State) of
+        {ok, Epoch, ActorVersion} ->
+            case imboy_journal_group_auth:check_moderation_roles(Group, Tenant, Epoch, Actor, Target, State) of
+                {ok, ActorVersion, TargetVersion} ->
+                    {ok, Audience} = imboy_journal_group_auth:mute_audience(Tenant, Group, Epoch, State),
+                    {ok, Epoch, ActorVersion, TargetVersion, Audience};
+                Error -> Error
+            end;
+        Other -> Other
+    end;
+authorized_mute_context(_, _, _, _, _) ->
+    {error, invalid_lease_proof}.
+
+check_role_notice_member(Tenant, Group, Epoch, {User, Version}, #{system_time := Now}, State)
+    when is_integer(User), User > 0, is_integer(Version), Version > 0 ->
+    case imboy_journal_group_auth:member_status(Group, Tenant, Epoch, User, State) of
+        {ok, active, Version} ->
+            imboy_journal_parent_auth:check_role_replay(Tenant, Group, Epoch, User, Version, Now, State);
+        _ -> false
+    end;
+check_role_notice_member(_, _, _, _, _, _) -> false.
+
+group_role_change_context(Group, Target, #{tenant := Tenant, actor := Actor} = Proof, Meta, State)
+    when Actor =/= Target ->
+    case imboy_journal_lease:check(session, Proof, Meta, State) of
+        ok -> group_role_scoped_context(Group, Tenant, Actor, Target, Meta, State);
+        Error -> Error
+    end;
+group_role_change_context(_, _, _, _, _) ->
+    {error, invalid_group_role_change}.
+
+group_role_scoped_context(Group, Tenant, Actor, Target, Meta, State) ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case query_partition_owner(Partition, State) of
+        {ok, {active, Epoch}} ->
+            Scope = maps:get(Group, maps:get(personal_group_scopes, State, #{}), undefined),
+            Parent = maps:is_key({Group, Epoch}, maps:get(group_parent_authority, State, #{})),
+            case (Scope =:= {Tenant, Epoch} orelse Parent) of
+                true -> group_role_member_context(Group, Tenant, Epoch, Actor, Target, Meta, State);
+                false -> {error, group_role_scope_unavailable}
+            end;
+        _ -> {error, group_role_scope_unavailable}
+    end.
+
+group_role_member_context(Group, Tenant, Epoch, Actor, Target, Meta, State) ->
+    case {imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+          imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Target, State),
+          imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Actor, Meta, State),
+          imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Target, Meta, State)} of
+        {{ok, active, AV}, {ok, active, TV}, ok, ok} ->
+            {ok, Audience} = imboy_journal_group_auth:mute_audience(Tenant, Group, Epoch, State),
+            {ok, Epoch, AV, TV, group_control_seq(Group, State) + 1, Audience};
+        {_, _, {error, group_parent_authority_unavailable} = Error, _} -> Error;
+        {_, _, _, {error, group_parent_authority_unavailable} = Error} -> Error;
+        _ -> {error, group_role_change_denied}
+    end.
+
+group_role_receipt(Group, Input, #{tenant := Tenant, actor := Actor} = Proof, Meta, State) ->
+    case group_role_request_key(Tenant, Group, Actor, Input) of
+        {ok, Key, Shape} ->
+            case imboy_journal_lease:check(session, Proof, Meta, State) of
+                ok ->
+                    Receipts = maps:get(group_role_request_receipts, State, #{}),
+                    case maps:find(Key, Receipts) of
+                        {ok, {Shape, Id, Partition, Seq}} -> {ok, duplicate, Id, Partition, Seq};
+                        {ok, _} -> {error, idempotency_conflict};
+                        error -> {ok, missing}
+                    end;
+                Error -> Error
+            end;
+        Error -> Error
+    end;
+group_role_receipt(_, _, _, _, _) -> {error, invalid_lease_proof}.
+
+group_role_request_key(Tenant, Group, Actor,
+        #{target := Target, kind := Kind, rank := Rank, request_id := RequestId})
+    when is_integer(Group), Group > 0, is_integer(Target), Target > 0, Actor =/= Target,
+         is_binary(RequestId), byte_size(RequestId) > 0, byte_size(RequestId) =< 128,
+         (Kind =:= set_role andalso is_integer(Rank) andalso Rank >= 1 andalso Rank =< 4) orelse
+         (Kind =:= transfer andalso (Rank =:= 1 orelse Rank =:= 4)) ->
+    Key = crypto:hash(sha256, term_to_binary({Tenant, Group, Actor, RequestId}, [deterministic])),
+    {ok, Key, {Target, Kind, Rank}};
+group_role_request_key(_, _, _, _) -> {error, invalid_group_role_change}.
+
+append_group_role_change(#{machine_version := V} = Meta, Group, Epoch, Request, Proof, Event, Revision, Index, State)
+    when V >= 47 ->
+    case group_role_receipt(Group, Request, Proof, Meta, State) of
+        {ok, missing} ->
+            append_new_group_role_change(Meta, Group, Epoch, Request, Proof, Event, Revision, Index, State);
+        Result ->
+            control_result(Meta, {State, Result})
+    end;
+append_group_role_change(Meta, Group, Epoch, Request, Proof, Event, Revision, Index, State) ->
+    append_new_group_role_change(Meta, Group, Epoch, Request, Proof, Event, Revision, Index, State).
+
+append_new_group_role_change(#{machine_version := V} = Meta, Group, Epoch,
+        #{actor := Actor, actor_version := AV, target := Target, target_version := TV} = Request,
+        #{tenant := Tenant, actor := Actor} = Proof, Event, Revision, Index, State) ->
+    case {group_role_change_context(Group, Target, Proof, Meta, State),
+          imboy_journal_group_auth:role_change_event(Tenant, Group, Epoch, Request)} of
+        {{ok, Epoch, AV, TV, NextRevision, Audience}, {ok, #{event_id := Source} = Event}} ->
+            case maps:find(Source, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+                error ->
+                    case NextRevision =:= Revision andalso
+                         imboy_journal_group_auth:alias_index(Tenant, Event, Audience) =:= Index of
+                        true -> commit_group_role_change(Meta, Tenant, Group, Epoch, Request,
+                                                         Event, Revision, Audience, State);
+                        false -> {State, {error, group_role_context_changed}}
+                    end
+            end;
+        {{error, _} = Error, _} -> {State, Error};
+        _ -> {State, {error, group_role_context_changed}}
+    end;
+append_new_group_role_change(_, _, _, _, _, _, _, _, State) ->
+    {State, {error, invalid_group_role_change}}.
+
+commit_group_role_change(#{system_time := Now, machine_version := V} = Meta, Tenant, Group, Epoch, Request,
+                         Event, Revision, Audience, State) ->
+    case imboy_journal_group_auth:apply_role_change(Group, Epoch, Request, State) of
+        {ok, Changed} ->
+            case take_group_role_quota(Now, Tenant, Group, Request, Changed) of
+                {ok, Admitted} ->
+                    Recorded = record_group_role_receipt(V, Tenant, Group, Request, Event, Revision, Admitted),
+                    append_group_role_notices(Meta, Tenant, Event, Revision, Audience, State, Recorded);
+                {error, _} = Error -> {State, Error}
+            end;
+        {error, _} = Error -> {State, Error}
+    end.
+
+record_group_role_receipt(V, Tenant, Group, #{actor := Actor} = Request,
+        #{event_id := Id, partition_key := Partition}, Revision, State) when V >= 47 ->
+    {ok, Key, Shape} = group_role_request_key(Tenant, Group, Actor, Request),
+    Receipts = maps:get(group_role_request_receipts, State, #{}),
+    State#{group_role_request_receipts => Receipts#{Key => {Shape, Id, Partition, Revision}}};
+record_group_role_receipt(_, _, _, _, _, _, State) -> State.
+
+take_group_role_quota(Now, Tenant, Group, #{actor := Actor, kind := Kind}, State) ->
+    {Key, Window} = case Kind of
+        transfer -> {{transfer, Tenant, Group}, 3600000};
+        set_role -> {{set_role, Tenant, Actor}, 3000}
+    end,
+    Expiries = maps:get(group_role_quota, State, #{}),
+    case maps:find(Key, Expiries) of
+        {ok, Deadline} when Deadline > Now -> {error, group_role_rate_limited};
+        _ ->
+            {Live, NextSweep} = case maps:get(group_role_quota_sweep, State, 0) of
+                Sweep when Sweep > Now -> {Expiries, Sweep};
+                _ -> {maps:filter(fun(_, Deadline) -> Deadline > Now end, Expiries), Now + 3000}
+            end,
+            {ok, State#{group_role_quota => Live#{Key => Now + Window},
+                        group_role_quota_sweep => NextSweep}}
+    end.
+
+append_group_role_notices(Meta, Tenant, #{event_id := Source} = Event, Revision, Audience, State, Changed) ->
+    Notices = [{Uid, imboy_journal_group_auth:role_change_notice(Event, Uid, Version, Revision)}
+               || {Uid, Version} <- lists:sort(Audience)],
+    case append_leave_event(Meta, Event, Changed) of
+        {Next, {ok, committed, _, _, Revision} = Reply} ->
+            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+        {Next, {ok, committed, _, _, Revision} = Reply, _} ->
+            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+        {_, {error, _} = Error} -> {State, Error}
+    end.
+
+group_control_seq(Group, State) ->
+    Partition = <<"c2gctl:", (integer_to_binary(Group))/binary>>,
+    maps:get(Partition, maps:get(partition_seq, State), 0).
+
+append_group_mute(#{machine_version := V} = Meta, Tenant, Group, Epoch, Request, Event, Revision, Index, State) ->
+    case imboy_journal_group_auth:mute_event(Tenant, Group, Epoch, Request) of
+        {ok, #{idempotency_key := Key} = Event} ->
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+                error ->
+                    commit_group_mute(Meta, Tenant, Group, Epoch, Request, Event, Revision, Index, State)
+            end;
+        _ -> {State, {error, invalid_group_mute}}
+    end.
+
+commit_group_mute(#{system_time := Now}, _, _, _, #{until_ms := Until}, _, _, _, State)
+    when Until > 0, Until =< Now ->
+    {State, {error, group_mute_deadline_elapsed}};
+commit_group_mute(Meta, Tenant, Group, Epoch, Request, #{event_id := Source} = Event, Revision, Index, State) ->
+    case imboy_journal_group_auth:apply_mute(Tenant, Group, Epoch, Request, State) of
+        {Changed, ok} ->
+            {ok, Audience} = imboy_journal_group_auth:mute_audience(Tenant, Group, Epoch, State),
+            case Revision =:= group_control_seq(Group, State) + 1 andalso
+                    imboy_journal_group_auth:alias_index(Tenant, Event, Audience) =:= Index of
+                true ->
+                    Notices = [{Uid, imboy_journal_group_auth:mute_notice(Tenant, Event, Uid, Version, Revision)}
+                               || {Uid, Version} <- lists:sort(Audience)],
+                    case append_leave_event(Meta, Event, Changed) of
+                        {Next, {ok, committed, _, _, Revision} = Reply} ->
+                            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                        {Next, {ok, committed, _, _, Revision} = Reply, _} ->
+                            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                        {_, {error, _} = Error} -> {State, Error}
+                    end;
+                false -> {State, {error, group_mute_context_changed}}
+            end;
+        {State, {error, _} = Error} -> {State, Error}
+    end.
+
+append_group_alias(#{machine_version := V} = Meta, Group, Epoch, Version,
+        #{actor := Actor, tenant := Tenant} = Proof, Request, Event, Revision, Index, State) ->
+    case {
+        imboy_journal_group_auth:alias_event(Tenant, Group, Epoch, Actor, Version, Request),
+        imboy_journal_group_auth:alias_audience(Group, Epoch, Version, Proof, Meta, State)
+    } of
+        {{ok, #{idempotency_key := Key} = Event}, {ok, Audience}} ->
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+                error ->
+                    commit_group_alias(Meta, Tenant, Group, Event, Revision, Index, Audience, State)
+            end;
+        {{ok, Event}, {error, _} = Denied} -> {State, Denied};
+        _ -> {State, {error, invalid_group_alias}}
+    end;
+append_group_alias(_, _, _, _, _, _, _, _, _, State) ->
+    {State, {error, invalid_group_alias}}.
+
+commit_group_alias(Meta, Tenant, Group, #{event_id := Source} = Event, Revision, Index, Audience, State) ->
+    ExpectedRevision = group_control_seq(Group, State) + 1,
+    case Revision =:= ExpectedRevision andalso imboy_journal_group_auth:alias_index(Tenant, Event, Audience) =:= Index of
+        true ->
+            Notices = [{Uid, imboy_journal_group_auth:alias_notice(Tenant, Event, Uid, V, Revision)}
+                       || {Uid, V} <- lists:sort(Audience)],
+            case append_leave_event(Meta, Event, State) of
+                {Next, {ok, committed, _, _, Revision} = Reply} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                {Next, {ok, committed, _, _, Revision} = Reply, _} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                {_, {error, _} = Error} -> {State, Error}
+            end;
+        false -> {State, {error, group_alias_context_changed}}
+    end.
+
+admit_channel_group_member(#{machine_version := V} = Meta, Tenant, Group, Epoch, Actor,
+        Capacity, Revision, Token, State) ->
+    case imboy_journal_group_auth:admission_event(Tenant, Group, Epoch, Actor, Token) of
+        {ok, #{idempotency_key := Key} = Event} ->
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+                error ->
+                    case imboy_journal_parent_auth:held(Tenant, Group, Epoch, Revision, Token, State) of
+                        true -> commit_channel_admission(Meta, Tenant, Group, Epoch, Actor, Capacity, Event, State);
+                        false -> {State, {error, group_parent_authority_unavailable}}
+                    end
+            end;
+        {error, _} = Error -> {State, Error}
+    end.
+
+commit_channel_admission(#{machine_version := V} = Meta, Tenant, Group, Epoch, Actor, Capacity, Event, State) ->
+    case imboy_journal_group_auth:admit(Group, Tenant, Epoch, Actor, Capacity, State) of
+        {Changed, ok} ->
+            Member = #{version => 1, status => active},
+            {Next, ok} = record_group_generation(V, Group, Epoch, Actor, Member, State, {Changed, ok}),
+            WithRank = case V >= 46 of
+                true -> imboy_journal_group_auth:rejoin_moderation_role(Group, Epoch, {Actor, 1}, Next);
+                false -> Next
+            end,
+            case append_leave_event(Meta, Event, WithRank) of
+                {_, {error, _} = Error} -> {State, Error};
+                Appended -> Appended
+            end;
+        {_, {error, _} = Error} -> {State, Error}
+    end.
+
+rejoin_group(#{machine_version := V} = Meta, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority,
+             #{idempotency_key := Key} = Event, State) ->
+    case maps:find(Key, maps:get(idempotency, State)) of
+        {ok, Tombstone} ->
+            control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+        error ->
+            case group_position(Group, State) of
+                Position ->
+                    commit_group_rejoin(Meta, Tenant, Group, Epoch, Actor, Version, MaxMembers, Authority, Event, State);
+                _ -> {State, {error, group_rejoin_position_changed}}
+            end
+    end.
+
+group_replay_result(V, Meta, Group, Epoch, Event, Proof, State) ->
+    case check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) of
+        {ok, ConvSeq} -> group_replay_status(V, Group, Epoch, Event, Proof, ConvSeq, State);
+        Error -> Error
+    end.
+
+group_position(Group, State) ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    maps:get(Partition, maps:get(partition_seq, State), 0).
+
+commit_group_rejoin(#{machine_version := V} = Meta, Tenant, Group, Epoch, Actor, Version, MaxMembers, Authority, Event, State) ->
+    Result = case V >= 41 of
+        true ->
+            case imboy_journal_parent_auth:rejoin_allowed(
+                Tenant, Group, Epoch, Actor, Version, maps:get(system_time, Meta), State) of
+                ok -> imboy_journal_group_auth:rejoin(Group, Tenant, Epoch, Actor, Version, MaxMembers, Authority, State);
+                ParentError -> {State, ParentError}
+            end;
+        false -> imboy_journal_group_auth:rejoin(Group, Tenant, Epoch, Actor, Version, MaxMembers, Authority, State)
+    end,
+    case Result of
+        {Changed, ok} ->
+            Member = #{version => Version + 1, status => active},
+            Generation = record_group_generation(V, Group, Epoch, Actor, Member, State, {Changed, ok}),
+            {Next, ok} = imboy_journal_s2c_delete:member_transition(
+                Meta, Group, Tenant, Epoch, Actor, Member, State, Generation
+            ),
+            WithRole = case V >= 41 of
+                true ->
+                    UpdatedRoles = imboy_journal_group_auth:rejoin_moderation_role(Group, Epoch, {Actor, Version + 1}, Next),
+                    imboy_journal_parent_auth:rebind_rejoined_grant(Group, Epoch, Actor, Version + 1, UpdatedRoles);
+                false -> Next
+            end,
+            Notice = imboy_journal_group_auth:rejoin_notice(Tenant, Group, Epoch, Actor, Event),
+            Source = maps:get(event_id, Event),
+            case append_leave_event(Meta, Event, WithRole) of
+                {Appended, {ok, committed, _, _, _} = Reply} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, [{Actor, Notice}], State, Appended, Reply);
+                {Appended, {ok, committed, _, _, _} = Reply, _} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, [{Actor, Notice}], State, Appended, Reply);
+                {_, {error, _} = Error} -> {State, Error};
+                _ -> {State, {error, group_rejoin_event_conflict}}
+            end;
+        Error -> Error
+    end.
+
+revoke_group_parent_member(#{machine_version := V} = Meta, Tenant, Group, Epoch,
+        Uid, Version, Revision, Token, Event, State) ->
+    case {imboy_journal_parent_auth:held(Tenant, Group, Epoch, Revision, Token, State),
+          imboy_journal_parent_auth:revocation_event(Group, Epoch, Uid, Version)} of
+        {true, {ok, #{idempotency_key := Key} = Event}} ->
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(V, Event, Tombstone, State)});
+                error ->
+                    case imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Uid, State) of
+                        {ok, active, Version} -> commit_parent_revocation(Meta, Tenant, Group, Epoch, Uid, Version, Event, State);
+                        _ -> {State, {error, group_member_version_mismatch}}
+                    end
+            end;
+        _ -> {State, {error, group_parent_revocation_unauthorized}}
+    end.
+
+commit_parent_revocation(Meta, Tenant, Group, Epoch, Uid, Version, Event, State) ->
+    Member = #{version => Version + 1, status => revoked, muted_until_ms => 0},
+    {_, Result} = Update = imboy_journal_group_auth:set_member(Group, Tenant, Epoch, Uid, Member, State),
+    case Result of
+        ok ->
+            {Changed, ok} = imboy_journal_s2c_delete:member_transition(Meta, Group, Tenant, Epoch, Uid, Member, State, Update),
+            case append_leave_event(Meta, Event, Changed) of
+                {_, {error, _} = Error} -> {State, Error};
+                Success -> Success
+            end;
+        {error, _} = Error -> {State, Error}
+    end.
 
 leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State) ->
     case imboy_journal_group_auth:leave_event(Group, Epoch, Version, Proof) of
@@ -898,6 +2012,158 @@ leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State) ->
                 {State, {error, _} = Error} -> {State, Error}
             end;
         _ -> {State, {error, invalid_group_leave_event}}
+    end.
+
+group_leave_audience(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, State) ->
+    case imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State) of
+        {Changed, {ok, revoked, _}} ->
+            {ok, lists:usort([Actor | imboy_journal_group_auth:active_recipients(Group, Epoch, Changed)])};
+        {State, {ok, already_revoked, _}} -> {ok, []};
+        {State, {error, _} = Error} -> Error
+    end;
+group_leave_audience(_, _, _, _, _, _) -> {error, invalid_group_leave}.
+
+leave_group_with_notices(Meta, Group, Epoch, Version, Proof, Event, Index, State) ->
+    case imboy_journal_group_auth:leave_event(Group, Epoch, Version, Proof) of
+        {ok, OldEvent} when Event =:= OldEvent#{schema_version := 2} ->
+            case imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State) of
+                {Changed, {ok, revoked, _} = Reply} ->
+                    commit_leave_batch(Meta, Group, Epoch, Proof, Event, Index, State, Changed, Reply);
+                {State, {ok, already_revoked, _} = Reply} ->
+                    verify_leave_batch_retry(Meta, Event, OldEvent, State, Reply);
+                Error -> Error
+            end;
+        _ -> {State, {error, invalid_group_leave_event}}
+    end.
+
+commit_leave_batch(Meta, Group, Epoch, #{tenant := Tenant, actor := Actor},
+                   #{event_id := Source} = Event, Index, State, Changed, Reply) ->
+    Audience = lists:usort([Actor | imboy_journal_group_auth:active_recipients(Group, Epoch, Changed)]),
+    Notices = imboy_journal_group_auth:leave_notices(Tenant, Event, Audience),
+    case imboy_journal_group_auth:group_notice_index(Notices) =:= Index of
+        true ->
+            case append_leave_event(Meta, Event, Changed) of
+                {Next, {ok, committed, _, _, _}} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                {Next, {ok, committed, _, _, _}, _} ->
+                    finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Next, Reply);
+                {_, {error, _} = Error} -> {State, Error};
+                _ -> {State, {error, group_leave_event_conflict}}
+            end;
+        false -> {State, {error, group_leave_audience_changed}}
+    end.
+
+verify_leave_batch_retry(#{machine_version := V} = Meta, #{idempotency_key := Key} = Event, OldEvent, State, Reply) ->
+    case maps:find(Key, maps:get(idempotency, State)) of
+        {ok, Tombstone} ->
+            case {check_tombstone(V, Event, Tombstone, State), check_tombstone(V, OldEvent, Tombstone, State)} of
+                {{ok, duplicate, _, _, _}, _} -> control_result(Meta, {State, Reply});
+                {_, {ok, duplicate, _, _, _}} -> control_result(Meta, {State, Reply});
+                _ -> {State, {error, group_leave_receipt_unavailable}}
+            end;
+        error -> {State, {error, group_leave_receipt_unavailable}}
+    end.
+
+dissolve_group(Meta, Tenant, Group, Epoch, Actor, Event, State) ->
+    case imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor) of
+        {ok, Event} ->
+            Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+            Cutovers = maps:get(partition_cutovers, State, #{}),
+            case maps:get(Partition, Cutovers, undefined) of
+                #{tenant := Tenant, cutover_epoch := Epoch} ->
+                    retire_group_and_append(Meta, Partition, Epoch, Event, State);
+                _ ->
+                    {State, {error, group_owner_mismatch}}
+            end;
+        _ ->
+            {State, {error, invalid_group_dissolution}}
+    end.
+
+group_dissolution_audience(Tenant, Group, Epoch, State)
+    when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
+    Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+    case maps:get(Partition, maps:get(partition_cutovers, State, #{}), undefined) of
+        #{tenant := Tenant, cutover_epoch := Epoch} ->
+            case query_partition_owner(Partition, State) of
+                {ok, {active, Epoch}} ->
+                    {ok, imboy_journal_group_auth:active_recipients(Group, Epoch, State)};
+                {ok, {retired, Epoch}} -> {ok, retired};
+                _ -> {error, group_owner_mismatch}
+            end;
+        _ -> {error, group_owner_mismatch}
+    end;
+group_dissolution_audience(_, _, _, _) -> {error, group_owner_mismatch}.
+
+dissolve_group_with_notices(Meta, Tenant, Group, Epoch, Actor, Event, NoticeIndex, State) ->
+    case imboy_journal_group_auth:dissolve_event(Tenant, Group, Epoch, Actor) of
+        {ok, #{event_id := Source} = OldEvent} when Event =:= OldEvent#{schema_version := 2} ->
+            Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+            case group_dissolution_audience(Tenant, Group, Epoch, State) of
+                {ok, Audience} when is_list(Audience) ->
+                    Notices = imboy_journal_group_auth:dissolve_notices(Tenant, Group, Epoch, Actor, Source, Audience),
+                    case imboy_journal_group_auth:group_notice_index(Notices) =:= NoticeIndex of
+                        true -> commit_dissolution_batch(Meta, Tenant, Partition, Epoch, Event, Notices, State);
+                        false -> {State, {error, group_dissolution_audience_changed}}
+                    end;
+                {ok, retired} ->
+                    case retire_group_and_append(Meta, Partition, Epoch, Event, State) of
+                        {_, {ok, duplicate, _, _, _}} = Result -> Result;
+                        {_, {ok, duplicate, _, _, _}, _} = Result -> Result;
+                        _ -> retire_group_and_append(Meta, Partition, Epoch, OldEvent, State)
+                    end;
+                Error -> {State, Error}
+            end;
+        _ -> {State, {error, invalid_group_dissolution}}
+    end.
+
+commit_dissolution_batch(Meta, Tenant, Partition, Epoch, #{event_id := Source} = Event, Notices, State) ->
+    case retire_group_and_append(Meta, Partition, Epoch, Event, State) of
+        {Changed, {ok, committed, _, _, _} = Reply} ->
+            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Changed, Reply);
+        {Changed, {ok, committed, _, _, _} = Reply, _} ->
+            finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Changed, Reply);
+        Result -> Result
+    end.
+
+finish_group_notice_batch(Meta, Tenant, Source, Notices, State, Changed, Reply) ->
+    Outcome = lists:foldl(fun
+        ({Recipient, Notice}, {ok, Acc}) ->
+            case append_recipient(Tenant, Recipient, Source, Notice, Meta#{terminal_notice => true}, Acc) of
+                {Next, {ok, committed, _, _, _}} -> {ok, Next};
+                {Next, {ok, committed, _, _, _}, _} -> {ok, Next};
+                {_, {error, _} = Error} -> Error;
+                _ -> {error, group_control_notice_conflict}
+            end;
+        (_, {error, _} = Error) -> Error
+    end, {ok, Changed}, Notices),
+    case Outcome of
+        {ok, Next} -> maybe_release_cursor(maps:get(index, Meta), Next, Reply);
+        {error, _} = Error -> {State, Error}
+    end.
+
+retire_group_and_append(Meta, Partition, Epoch, Event, State) ->
+    Active = {active, Epoch},
+    Retired = {retired, Epoch},
+    case query_partition_owner(Partition, State) of
+        {ok, Active} ->
+            {Changed, {ok, Retired}} = transition_owner(Partition, Active, Retired, State),
+            case append_leave_event(Meta, Event, Changed) of
+                {_, {ok, committed, _, _, _}} = Result -> Result;
+                {_, {ok, committed, _, _, _}, _} = Result -> Result;
+                {_, {error, _} = Error} -> {State, Error};
+                _ -> {State, {error, group_dissolution_conflict}}
+            end;
+        {ok, Retired} ->
+            Key = maps:get(idempotency_key, Event),
+            case maps:find(Key, maps:get(idempotency, State)) of
+                {ok, Tombstone} ->
+                    control_result(Meta, {State, check_tombstone(
+                        maps:get(machine_version, Meta), Event, Tombstone, State
+                    )});
+                error -> {State, {error, group_dissolution_receipt_unavailable}}
+            end;
+        _ ->
+            {State, {error, group_owner_mismatch}}
     end.
 
 append_leave_event(Meta, Event, State) ->
@@ -1063,6 +2329,9 @@ read_event(_Meta, EventId, ReplyTo, Ref, State)
                     Result = case decode_append_commands(Commands, [
                         {maps:get(partition_seq, Metadata), EventId}
                     ]) of
+                        {ok, [#{event_type := Type} = Event]}
+                            when Type =:= <<"message.c2c.mutation.v1">>; Type =:= <<"event.fenced.v1">> ->
+                            {ok, maps:merge(Event, maps:with([accepted_at_ms], Metadata))};
                         {ok, [Event]} -> {ok, Event};
                         {ok, _} -> {error, wal_event_unavailable};
                         {error, _} = Error -> Error
@@ -1075,10 +2344,16 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
-    case (reserved_leave_event(Event) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
+    case ((V >= 46 andalso reserved_group_role_change(Event)) orelse reserved_leave_event(Event) orelse (V >= 38 andalso reserved_group_rejoin(Event)) orelse
+          (V >= 39 andalso reserved_group_alias(Event)) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
           (V >= 24 andalso reserved_group_action(Event)) orelse
           (V >= 27 andalso reserved_s2c_event(Event)) orelse
-          (V >= 29 andalso imboy_journal_c2c_receipt:reserved(Event))) of
+          (V >= 29 andalso imboy_journal_c2c_receipt:reserved(Event)) orelse
+          (V >= 30 andalso imboy_journal_s2c_delete:reserved_receipt(Event)) orelse
+          (V >= 31 andalso imboy_journal_recipient:reserved(Event)) orelse
+          (V >= 33 andalso reserved_group_dissolution(Event)) orelse
+          (V >= 34 andalso imboy_journal_c2c_mutation:reserved(Event)) orelse
+          (V >= 44 andalso imboy_journal_fenced_append:reserved(Event))) of
         true -> {State, {error, authorization_required}};
         false -> append_valid_event(Meta, Event, State)
     end;
@@ -1091,11 +2366,32 @@ reserved_s2c_event(#{partition_key := <<"s2cdel:",_/binary>>}) -> true;
 reserved_s2c_event(#{event_type := <<"message.s2c.delete.v1">>}) -> true;
 reserved_s2c_event(_) -> false.
 
+reserved_group_role_change(#{event_id := <<"group-role:", _/binary>>}) -> true;
+reserved_group_role_change(#{idempotency_key := <<"group-role:", _/binary>>}) -> true;
+reserved_group_role_change(#{event_type := <<"group.member.role.changed">>}) -> true;
+reserved_group_role_change(_) -> false.
+
+reserved_group_dissolution(#{event_id := <<"group-dissolve:", _/binary>>}) -> true;
+reserved_group_dissolution(#{idempotency_key := <<"group-dissolve:", _/binary>>}) -> true;
+reserved_group_dissolution(#{event_type := <<"group.dissolved">>}) -> true;
+reserved_group_dissolution(_) -> false.
+
 reserved_leave_event(#{event_id := <<"group-leave:", _/binary>>}) -> true;
 reserved_leave_event(#{idempotency_key := <<"group-leave:", _/binary>>}) -> true;
 reserved_leave_event(#{partition_key := <<"c2gctl:", _/binary>>}) -> true;
 reserved_leave_event(#{event_type := <<"group.member.left">>}) -> true;
+reserved_leave_event(#{event_type := <<"group.member.parent.revoked">>}) -> true;
 reserved_leave_event(_) -> false.
+
+reserved_group_alias(#{event_id := <<"group-alias:", _/binary>>}) -> true;
+reserved_group_alias(#{idempotency_key := <<"group-alias:", _/binary>>}) -> true;
+reserved_group_alias(#{event_type := <<"group.member.alias.changed">>}) -> true;
+reserved_group_alias(_) -> false.
+
+reserved_group_rejoin(#{event_id := <<"group-rejoin:", _/binary>>}) -> true;
+reserved_group_rejoin(#{idempotency_key := <<"group-rejoin:", _/binary>>}) -> true;
+reserved_group_rejoin(#{event_type := <<"group.member.rejoined">>}) -> true;
+reserved_group_rejoin(_) -> false.
 
 reserved_group_receipt(#{event_id := <<"group-device-ack:", _/binary>>}) -> true;
 reserved_group_receipt(#{idempotency_key := <<"group-device-ack:", _/binary>>}) -> true;
@@ -1135,6 +2431,10 @@ check_tombstone(V, #{event_id := Id} = Event, {Id, Hash}, State) ->
 check_tombstone(_V, _Event, _DifferentIdentity, _State) ->
     {error, idempotency_conflict}.
 
+compare_fingerprint(V, Event, {guarded_fenced_append_v44, Hash, _}, Match) ->
+    compare_fingerprint(V, Event, {canonical_etf_v1, Hash}, Match);
+compare_fingerprint(V, Event, {guarded_c2c_mutation_v34, Hash, _}, Match) ->
+    compare_fingerprint(V, Event, {canonical_etf_v1, Hash}, Match);
 compare_fingerprint(_V, Event, {canonical_etf_v1, Hash}, Match) ->
     case canonical_hash(Event) =:= Hash of
         true -> Match;
@@ -1473,7 +2773,8 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
                 false -> State1
             end,
             State2 = case Version >= 24 of
-                true -> record_group_action_target(Stored, prior_group_accepted_at(Stored), Indexed);
+                true -> record_group_action_target(Stored, prior_group_accepted_at(Stored),
+                    remember_recipient_hint(Stored, remember_s2c_delete_replay(Stored, Indexed)));
                 false -> Indexed
             end,
             maybe_release_cursor(
@@ -1481,11 +2782,19 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             )
     end.
 
+stored_fingerprint(#{fenced_event := _, system_time := Time}, Hash, _) ->
+    {guarded_fenced_append_v44, Hash, Time};
+stored_fingerprint(#{c2c_mutation := _, system_time := Time}, Hash, _) ->
+    {guarded_c2c_mutation_v34, Hash, Time};
 stored_fingerprint(#{s2c_action := true}, Hash, _) -> {guarded_delete_v27, Hash};
 stored_fingerprint(#{c2c_receipt := true}, Hash, _) -> {guarded_c2c_ack_v29, Hash};
+stored_fingerprint(#{s2c_receipt := true}, Hash, _) -> {guarded_s2c_ack_v30, Hash};
+stored_fingerprint(#{recipient_event := _}, Hash, _) -> {guarded_recipient_v31, Hash};
 stored_fingerprint(_, _, Fingerprint) -> Fingerprint.
 
 %% Only the guarded C2C append can create a recipient index entry.
+group_replay_metadata(V, #{system_time := Now, fenced_event := _}, Metadata) when V >= 44 ->
+    Metadata#{accepted_at_ms => Now};
 group_replay_metadata(V, #{system_time := Now, index := Index,
                           delete_source := {Tenant, _, _, Recipient, {c2c, _}}},
         #{event_type := <<"message.c2c.accepted">>, partition_key := <<"c2c:", _/binary>>} = Metadata)
@@ -1507,6 +2816,43 @@ group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.a
 group_replay_metadata(V, #{system_time := Now}, #{event_type := <<"message.c2g.action.v1">>} = Metadata)
   when V >= 26, is_integer(Now) ->
     Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS};
+group_replay_metadata(V, #{system_time := Now, index := Index, s2c_action := true,
+                           s2c_replay_body := Body},
+        #{event_type := <<"message.s2c.delete.v1">>} = Metadata)
+  when V >= 30, is_integer(Now), Now > 0 ->
+    #{tenant := Tenant, recipients := Recipients, action := Action} = Body,
+    Scope = case Action of
+        <<"C2C_DEL_EVERYONE">> -> #{};
+        _ -> #{group => maps:get(scope, Body), epoch => maps:get(source_epoch, Body),
+               source_index => maps:get(source_index, Body)}
+    end,
+    Metadata#{group_replay_until_ms => Now + ?C2G_REPLAY_WINDOW_MS,
+              s2c_delete_inbox_keys => [{Tenant, Uid, Index} || Uid <- Recipients],
+              s2c_delete_scope => Scope};
+group_replay_metadata(V, #{system_time := Now, index := Index,
+                           c2c_mutation := {Epoch, #{tenant := Tenant, actor := Actor, subject := Peer}}},
+        #{event_type := <<"message.c2c.mutation.v1">>} = Metadata)
+  when V >= 34, is_integer(Now), Now > 0 ->
+    Source = imboy_journal_c2c_mutation:source_partition(Actor, Peer),
+    Metadata#{accepted_at_ms => Now, group_replay_until_ms => Now + ?C2C_REPLAY_WINDOW_MS,
+              s2c_delete_inbox_keys => [{Tenant, Actor, Index}, {Tenant, Peer, Index}],
+              s2c_delete_scope => #{lane => c2c_mutation, source => Source, epoch => Epoch}};
+group_replay_metadata(V, #{system_time := Now, index := Index, recipient_event := {Tenant, Recipient, Source, Due}} = Meta,
+        #{event_type := <<"delivery.recipient.v1">>} = Metadata)
+  when V >= 31, is_integer(Now), Now > 0 ->
+    Scope = case Due of
+        0 -> #{lane => recipient};
+        _ -> #{lane => recipient, not_before_ms => Due, source => Source}
+    end,
+    Wake = case {V, Due, Meta} of
+        {Version, 0, _} when Version >= 37 ->
+            Metadata#{recipient_wake_ms => Now, recipient_wake_lane => wal_recipient};
+        {_, _, #{terminal_notice := true}} -> Metadata#{recipient_wake_ms => Now};
+        _ -> Metadata
+    end,
+    Wake#{group_replay_until_ms => max(Now, Due) + ?C2G_REPLAY_WINDOW_MS,
+              s2c_delete_inbox_keys => [{Tenant, Recipient, Index}],
+              s2c_delete_scope => Scope};
 group_replay_metadata(_, _, Metadata) ->
     Metadata.
 
@@ -1636,10 +2982,21 @@ read_partition_page(_Meta, Partition, FromSeq, Limit, ReplyTo, Ref, State)
                         {ok, Entries} ->
                             RaIndexes = [RaIndex || {_Seq, _EventId, RaIndex} <- Entries],
                             EventPositions = [{Seq, EventId} || {Seq, EventId, _RaIndex} <- Entries],
-                            Effect = {log, RaIndexes,
+                            %% Payload comes from the Ra log. Server-assigned ordering
+                            %% and acceptance time live in the applied machine state.
+                            ProjectionMetadata = maps:from_list([
+                                {Id, maps:with([conv_seq, accepted_at_ms], maps:get(Id, Events))}
+                             || {_, Id} <- EventPositions
+                            ]),
+                            UniqueIndexes = lists:uniq(RaIndexes),
+                            Effect = {log, UniqueIndexes,
                                 fun(Commands) ->
-                                    Result = case decode_append_commands(Commands, EventPositions) of
-                                        {ok, PayloadEvents} -> {ok, PayloadEvents};
+                                    Result = case decode_partition_page(Commands, UniqueIndexes, RaIndexes, EventPositions) of
+                                        {ok, PayloadEvents} ->
+                                            {ok, [
+                                                maps:merge(Event, maps:get(Id, ProjectionMetadata))
+                                             || #{event_id := Id} = Event <- PayloadEvents
+                                            ]};
                                         {error, _} = Error -> Error
                                     end,
                                     [{send_msg, ReplyTo,
@@ -1671,6 +3028,13 @@ page_entries(Seq, Remaining, MaxSeq, Index, Events, Acc) ->
         error ->
             {error, {sequence_index_error, Seq}}
     end.
+
+decode_partition_page(Commands, UniqueIndexes, RaIndexes, Positions)
+    when length(Commands) =:= length(UniqueIndexes) ->
+    ByIndex = maps:from_list(lists:zip(UniqueIndexes, Commands)),
+    decode_append_commands([maps:get(Index, ByIndex) || Index <- RaIndexes], Positions);
+decode_partition_page(_, _, _, _) ->
+    {error, wal_log_entry_count_mismatch}.
 
 decode_append_commands(Commands, EventPositions) when length(Commands) =:= length(EventPositions) ->
     decode_append_commands(Commands, EventPositions, []);
@@ -1710,15 +3074,131 @@ decode_append_commands(
 ) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Proof) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
+    [{append_fenced_event, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_c2c_mutation, _, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{append_recipient, _, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
     [{append_s2c_delete,_,_,_,_,_,#{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
-    [{append_group, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Command, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
     Acc
-) ->
+) when Command =:= append_group; Command =:= append_group_with_sequence ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{dissolve_group_with_notices, Tenant, Group, Epoch, Actor, #{event_id := Source} = Control, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true ->
+            decode_append_commands(Commands, Positions, [Control#{partition_seq => Seq} | Acc]);
+        false ->
+            case maps:find(EventId, Index) of
+                {ok, Recipient} ->
+                    Notice = imboy_journal_group_auth:dissolve_notice(Tenant, Group, Epoch, Actor, Source, Recipient),
+                    #{event_id := EventId} = Notice,
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                error -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
+decode_append_commands(
+    [{dissolve_group, _, _, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{revoke_group_parent_member, _, _, _, _, _, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+decode_append_commands(
+    [{authorized_group_mute, _, {append_group_mute, _, _, _, _, _, _, _} = Command} | Commands],
+    Positions, Acc) ->
+    decode_append_commands([Command | Commands], Positions, Acc);
+decode_append_commands(
+    [{append_group_role_change, _, _, _, _, #{event_id := Source} = Event, Revision, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true -> decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+        false ->
+            case maps:find(EventId, Index) of
+                {ok, {Uid, Version}} ->
+                    #{event_id := EventId} = Notice =
+                        imboy_journal_group_auth:role_change_notice(Event, Uid, Version, Revision),
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                error -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
+decode_append_commands(
+    [{append_group_mute, Tenant, _, _, _, #{event_id := Source} = Event, Revision, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true -> decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+        false ->
+            case maps:find(EventId, Index) of
+                {ok, {Uid, Version}} ->
+                    #{event_id := EventId} = Notice =
+                        imboy_journal_group_auth:mute_notice(Tenant, Event, Uid, Version, Revision),
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                error -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
+decode_append_commands(
+    [{append_group_alias, _, _, _, #{tenant := Tenant}, _, #{event_id := Source} = Event,
+      Revision, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true -> decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+        false ->
+            case maps:find(EventId, Index) of
+                {ok, {Uid, Version}} ->
+                    #{event_id := EventId} = Notice =
+                        imboy_journal_group_auth:alias_notice(Tenant, Event, Uid, Version, Revision),
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                error -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
+decode_append_commands(
+    [{admit_channel_group_member, Tenant, Group, Epoch, Actor, _, _, Token} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case imboy_journal_group_auth:admission_event(Tenant, Group, Epoch, Actor, Token) of
+        {ok, #{event_id := EventId} = Event} ->
+            decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+        _ -> {error, wal_log_entry_identity_mismatch}
+    end;
+decode_append_commands(
+    [{rejoin_group, Tenant, Group, Epoch, Actor, _, _, _, _, #{event_id := Source} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true -> decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
+        false ->
+            case imboy_journal_group_auth:rejoin_notice(Tenant, Group, Epoch, Actor, Event) of
+                #{event_id := EventId} = Notice ->
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                _ -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
+decode_append_commands(
+    [{leave_group_with_notices, _, _, _, #{tenant := Tenant}, #{event_id := Source} = Control, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    case Source =:= EventId of
+        true -> decode_append_commands(Commands, Positions, [Control#{partition_seq => Seq} | Acc]);
+        false ->
+            case maps:find(EventId, Index) of
+                {ok, Recipient} ->
+                    Notice = imboy_journal_group_auth:leave_notice(Tenant, Control, Recipient),
+                    #{event_id := EventId} = Notice,
+                    decode_append_commands(Commands, Positions, [Notice#{partition_seq => Seq} | Acc]);
+                error -> {error, wal_log_entry_identity_mismatch}
+            end
+    end;
 decode_append_commands(
     [{leave_group_and_append, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
@@ -1730,8 +3210,8 @@ decode_append_commands(
     [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
-    [{append_c2c_device_ack, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
-    [{Seq, EventId} | Positions], Acc) ->
+    [{Tag, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) when Tag =:= append_c2c_device_ack; Tag =:= append_s2c_device_ack ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
     [{append_group_device_ack, _Group, _Epoch, _Target, _Proof, #{event_id := EventId} = Event} | Commands],
@@ -1804,6 +3284,18 @@ projected_through(Partition, State) ->
 schedule_checkpoint_reclaim(#{machine_version := V}, <<"c2c:", _/binary>> = Partition, State)
     when V >= 29 ->
     schedule_reclaim(Partition, State);
+schedule_checkpoint_reclaim(#{machine_version := V}, <<"s2cdel:", _/binary>> = Partition, State)
+    when V >= 30 ->
+    schedule_reclaim(Partition, State);
+schedule_checkpoint_reclaim(#{machine_version := V}, <<"c2cmut:", _/binary>> = Partition, State)
+    when V >= 34 ->
+    schedule_reclaim(Partition, State);
+schedule_checkpoint_reclaim(#{machine_version := V}, <<"s2cnotice:", _/binary>> = Partition, State)
+    when V >= 31 ->
+    schedule_reclaim(Partition, State);
+schedule_checkpoint_reclaim(#{machine_version := V}, <<"fenced:", _/binary>> = Partition, State)
+    when V >= 45 ->
+    schedule_reclaim(Partition, State);
 schedule_checkpoint_reclaim(#{machine_version := V}, Partition, State) when V >= 23 ->
     schedule_group_reclaim(Partition, State);
 schedule_checkpoint_reclaim(_, _, State) ->
@@ -1844,7 +3336,12 @@ group_reclaim_deadline(Partition, State) ->
         false ->
             {Seq, {Id, _}} = gb_trees:smallest(Index),
             case Seq =< projected_through(Partition, State) of
-                true -> {ok, maps:get(replay_deadline_key(Partition), maps:get(Id, maps:get(events, State)), 0)};
+                true ->
+                    Entry = maps:get(Id, maps:get(events, State)),
+                    case Entry of
+                        #{s2c_delete_scope := #{hold := _}} -> none;
+                        _ -> {ok, replay_deadline(replay_deadline_key(Partition), Entry)}
+                    end;
                 false -> none
             end
     end.
@@ -1873,13 +3370,43 @@ group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2gact:", _/
         replay_deadline_key(Partition), Now, SafeThrough);
 group_reclaim_limit(#{machine_version := V}, <<"c2gact:", _/binary>>, _, _) when V >= 26 ->
     0;
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"s2cdel:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 30, is_integer(Now), Now > 0 ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"s2cdel:", _/binary>>, _, _) when V >= 30 ->
+    0;
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"s2cnotice:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 31, is_integer(Now), Now > 0 ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"s2cnotice:", _/binary>>, _, _) when V >= 31 ->
+    0;
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"c2cmut:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 34, is_integer(Now), Now > 0 ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"c2cmut:", _/binary>>, _, _) when V >= 34 ->
+    0;
+group_reclaim_limit(#{machine_version := V, system_time := Now}, <<"fenced:", _/binary>> = Partition,
+        SafeThrough, State) when V >= 45, is_integer(Now), Now > 0 ->
+    Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
+    replay_reclaim_prefix(gb_trees:iterator(Index), maps:get(events, State),
+        replay_deadline_key(Partition), Now, SafeThrough);
+group_reclaim_limit(#{machine_version := V}, <<"fenced:", _/binary>>, _, _) when V >= 45 ->
+    0;
 group_reclaim_limit(_, _, SafeThrough, _) ->
     SafeThrough.
 
 replay_reclaim_prefix(Iterator, Events, DeadlineKey, Now, SafeThrough) ->
     case gb_trees:next(Iterator) of
         {Seq, {Id, _}, Rest} when Seq =< SafeThrough ->
-            case maps:get(DeadlineKey, maps:get(Id, Events), 0) > Now of
+            Entry = maps:get(Id, Events),
+            Scope = maps:get(s2c_delete_scope, Entry, #{}),
+            case is_map_key(hold, Scope) orelse replay_deadline(DeadlineKey, Entry) > Now of
                 true -> Seq - 1;
                 false -> replay_reclaim_prefix(Rest, Events, DeadlineKey, Now, SafeThrough)
             end;
@@ -1887,6 +3414,15 @@ replay_reclaim_prefix(Iterator, Events, DeadlineKey, Now, SafeThrough) ->
             SafeThrough
     end.
 
+%% Version 44 already persisted acceptance time for fenced events. Computing
+%% the deadline from it preserves the still-retained suffix on upgrade.
+replay_deadline(fenced, #{accepted_at_ms := Accepted}) when is_integer(Accepted), Accepted > 0 ->
+    Accepted + ?FENCED_REPLAY_WINDOW_MS;
+replay_deadline(Key, Entry) ->
+    maps:get(Key, Entry, 0).
+
+replay_deadline_key(<<"fenced:", _/binary>>) ->
+    fenced;
 replay_deadline_key(<<"c2c:", _/binary>>) ->
     c2c_replay_until_ms;
 replay_deadline_key(_) ->
@@ -1897,13 +3433,13 @@ reclaim_through(_Partition, 0, State) ->
 reclaim_through(Partition, ThroughSeq, State) ->
     Index = maps:get(Partition, maps:get(partition_index, State), gb_trees:empty()),
     Events0 = maps:get(events, State),
-    Inbox0 = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
-    {Index1, Events1, Inbox1, CountRemoved, BytesRemoved} =
-        reclaim_index_through(ThroughSeq, Index, Events0, Inbox0, 0, 0),
-    Next = case Inbox1 =:= Inbox0 of
-        true -> State;
-        false -> State#{c2c_replay_inbox => Inbox1}
-    end,
+    C2C = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
+    S2C = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
+    Hints = maps:get(recipient_due_hints, State, gb_trees:empty()),
+    {Index1, Events1, {C2C1, S2C1, Hints1}, CountRemoved, BytesRemoved} =
+        reclaim_index_through(ThroughSeq, Index, Events0, {C2C, S2C, Hints}, 0, 0),
+    Next = update_replay_inbox(s2c_delete_replay_inbox, S2C, S2C1,
+        update_replay_inbox(c2c_replay_inbox, C2C, C2C1, put_recipient_hints(Hints1, State))),
     PartitionIndex0 = maps:get(partition_index, State),
     PartitionIndex1 = case gb_trees:is_empty(Index1) of
         true -> maps:remove(Partition, PartitionIndex0);
@@ -1939,7 +3475,7 @@ reclaim_index_through(ThroughSeq, Index, Events, Inbox, Count, Bytes) ->
                                 ThroughSeq,
                                 Index1,
                                 Events1,
-                                remove_c2c_replay(Metadata, Inbox),
+                                remove_replay_refs(Metadata, Inbox),
                                 Count + 1,
                                 Bytes + maps:get(payload_bytes, Metadata)
                             );
@@ -1948,6 +3484,24 @@ reclaim_index_through(ThroughSeq, Index, Events, Inbox, Count, Bytes) ->
                     end
             end
     end.
+
+update_replay_inbox(_, Inbox, Inbox, State) -> State;
+update_replay_inbox(Key, _, Inbox, State) -> State#{Key => Inbox}.
+
+remove_replay_refs(Metadata, {C2C, S2C, Hints}) ->
+    Keys = maps:get(s2c_delete_inbox_keys, Metadata, []),
+    {remove_c2c_replay(Metadata, C2C), lists:foldl(fun gb_trees:delete_any/2, S2C, Keys),
+     remove_reclaimed_hint(Metadata, Hints)}.
+
+remove_reclaimed_hint(#{event_id := Id, accepted_at_ms := Due,
+                        s2c_delete_scope := #{lane := c2c_mutation}}, Hints) ->
+    gb_trees:delete_any({Due, Id}, Hints);
+remove_reclaimed_hint(#{event_id := Id, recipient_wake_ms := Due}, Hints) ->
+    gb_trees:delete_any({Due, Id}, Hints);
+remove_reclaimed_hint(#{event_id := Id, s2c_delete_scope := #{not_before_ms := Due}}, Hints) ->
+    gb_trees:delete_any({Due, Id}, Hints);
+remove_reclaimed_hint(_, Hints) ->
+    Hints.
 
 remove_c2c_replay(#{c2c_inbox_key := Key, event_id := Id}, Inbox) ->
     case gb_trees:lookup(Key, Inbox) of
@@ -2089,6 +3643,10 @@ query_partition_cutover(Partition, State)
     end;
 query_partition_cutover(_, _) ->
     {error, invalid_partition_key}.
+
+-spec query_partition_head(binary(), map()) -> non_neg_integer().
+query_partition_head(Partition, State) ->
+    maps:get(Partition, maps:get(partition_seq, State), 0).
 
 -spec query_partitions(map()) -> [{binary(), non_neg_integer()}].
 query_partitions(State) ->
