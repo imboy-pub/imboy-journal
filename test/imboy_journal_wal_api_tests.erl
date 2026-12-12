@@ -232,6 +232,12 @@ c2c_receipt_before_restart() ->
     {ok, {ok, checkpointed, 1}, _} =
         imboy_journal:checkpoint(<<"pg_projector">>, ReceiptPartition, 1, 5000),
     {ok, {error, not_found}, _} = imboy_journal:get_event(Id, 5000),
+    Devices = [<<"desktop">>, <<"phone">>],
+    {ok, [<<"phone">>], _} = imboy_journal:confirmed_c2c_devices(Target, T, 202, Devices, 5000),
+    {ok, [], _} = imboy_journal:confirmed_c2c_devices(Target, T, 101, Devices, 5000),
+    {ok, [], _} = imboy_journal:confirmed_c2c_devices(Target, <<"other">>, 202, Devices, 5000),
+    {error, invalid_device_batch} =
+        imboy_journal:confirmed_c2c_devices(Target, T, 202, lists:duplicate(65, <<"phone">>), 5000),
     {ok, {ok, [#{event_id := Target, acknowledged := false}], false}, _} =
         imboy_journal:c2c_replay_refs(Second, 0, 8, 5000),
     {ok, ok, _} =

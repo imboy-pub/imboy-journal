@@ -136,6 +136,10 @@ Owner and Lease state is replicated in the same Ra group as Journal events. Publ
 
 Owner/Lease checks are linearized in the replicated Ra command path. Authentication, signature verification, tenant permissions, and PostgreSQL ownership coordination remain the responsibility of the trusted Backend control plane. The Journal does not make PostgreSQL and Ra one distributed transaction.
 
+### C2C recovery receipts
+
+Trusted recovery workers can call `confirmed_c2c_devices(TargetId, Tenant, Recipient, Devices, Timeout)` for up to 64 device IDs. The local Ra member returns `{ok, ConfirmedDevices, Leader}` using committed receipt identities retained after payload reclamation. Only a positive match suppresses an offer. A lagging member or an unavailable query can cause redelivery. Callers must still authorize the recipient and deduplicate by message ID.
+
 ## 生产验收边界 / Production acceptance boundary
 
 WAL-only code selection is not proof of production reliability. Before production claims, validate three-member snapshot installation/recovery, leader change during reads, multi-consumer retention, physical WAL segment reclamation, disk-full/backpressure, host-level durability, Backend projector integration, and the 30-minute PostgreSQL outage/catch-up drill.
@@ -153,3 +157,47 @@ WAL-only is an architecture decision, not a production reliability claim. The ga
 `group_send_context/4` 从 Ra 获取当前 `member_version` 和按用户 ID 升序排列的 `recipient_uids`。接口要求当前租户、群 epoch、有效会话租约及未禁言的有效成员身份。Backend 可在 PG 不可用时读取该快照。若成员在读取后离开，新 append 携带旧快照会失败。已提交的精确重试仍取回初次序号与初次记录的收件人。
 
 新群切换可由受信任的控制面调用 `activate_group_baseline/6`，用同一个 Ra 命令安装完整的非空成员基线和分区所有权。调用方需先提交 PG 写入围栏并固定高水位和授权数据。相同基线重试返回原切换映射，不覆盖随后发生的退群或禁言；同一 epoch 的不同基线会被拒绝。
+
+### 群解散控制命令
+
+状态机版本 33 提供 `dissolve_group(Tenant, Group, Epoch, Actor, Timeout)`。该接口仅供已核实管理员权限的内部调用方使用。Ra 核对租户和群分区 epoch，在一次提交中退役群分区，并向 `c2gctl:<group_id>` 追加 `group.dissolved`。存储拒绝时群分区保持原状态。
+
+相同参数重试可取得原事件 ID 和序号。使用同一群 epoch 更换操作者会产生幂等冲突。
+
+从 v36 起，群退役、schema 2 的群解散事件及当时仍有效的成员通知在同一条 Ra 日志中提交。Ra 校验收到的通知索引与该 epoch 的有效成员完全一致。成员变动导致索引过时时，调用方可重新调用。任一通知写入失败时，群仍保持活动。通知沿用 S2C 的设备补拉、回执与投影，旧 schema 1 事件继续由 Backend 投影补发。
+
+部署候选的 Backend 须先支持两种控制事件及群通知唤醒消息。Ra 协商到 v36 后才可使用新版解散写入，历史已提交的解散可用相同参数重试。
+
+从 v37 起，Ra 接受即刻可投递的收件人通知时，也会在同一提交中保存补拉唤醒提示。Backend 独立轮询该提示，确认路由后清除提示。设备回执仍独立记录。定时通知继续按原定时间唤醒，历史已提交事件按原版本重放。Backend 在切流前须能处理 v37 提示。
+
+### 群成员自退控制命令
+
+v36 的 `leave_group/5` 核对已签发的会话证明和预期成员版本。撤权、schema 2 的 `group.member.left` 和成员通知在同一条 Ra 日志提交。通知受众是提交时的有效成员加上离开的本人。群、租户、成员版本或受众不符时拒绝，容量不足时整批回滚。原版本的重试可取回原撤权结果，不能撤销后来加入的成员代际。
+
+通知包含 `leave_epoch` 和撤权后的 `leave_version`。消费者在删除本地群会话或成员前须核对对应的成员代际，完成持久化后才确认。历史 schema 1 的撤权事件仍按原投影流程处理。
+
+### 单聊编辑、撤回与设备重放
+
+状态机版本 34 提供 `append_c2c_mutation(Epoch, Request, Proof, Timeout)`。请求使用 `kind`、`target`、`request_id` 和 `content`。Ra 在提交处核对会话归属、发送租约、原消息作者和操作时限。受理时间可通过 `c2c_mutation_accepted_at/2` 读取，`verify_c2c_mutation/2` 校验投影事件的内容、序号和时间。
+
+`c2c_mutation_replay_refs/4` 使用设备会话租约分页扫描，只返回当前会话归属下的单聊变更。使用返回的扫描游标继续翻页，空页也可能还有后续数据。原发送者与收件人各自的设备用 `append_s2c_device_ack/3` 确认。同账号另一设备继续补拉。全部必需投影追平且满 60 分钟后，Ra 可回收变更正文。
+
+v35 的 `append_c2c_mutation/4` 增加 `kind => read`。其 `target` 为至多 64 个原消息 ID，`content` 为空。Ra 要求每个目标均为会话对方发给阅读者的消息，任一目标无可信见证时拒绝整批。目标列表按 ID 排序去重，精确重试沿用原序号。事件保存已认证设备标识供 PG 投影使用，收件人通知不得透传该字段。部署时应先更新 Backend 的投影及重放消费者，再开放已读入口。
+
+## 带修订围栏的顺序追加 / Ordered append with revision preconditions
+
+机器 v44 的 `append_fenced_event(Request, Proof, Timeout)` 接收调用方授权后的不透明事件。请求包含 `scope`、`request_id`、`payload`、`expected_head` 和 1 至 16 个 `expected_revisions`，每项为 `{Key, Revision, Value}`。Ra 在同一次应用中校验会话租约、租户内已决议的修订值及分片头。缺失、待决议或不匹配的围栏均拒绝追加。分片按租户和范围派生，事件 ID 同时绑定调用者和请求 ID。当前授权仍有效时，相同请求可返回原序号，变更正文复用同一请求 ID 会被拒绝。Backend 负责业务授权及围栏的发布。消费者可用 `verify_fenced_event(Event, Timeout)` 校验持久化事件的来源。该接口使用既有的日志容量、去重和 checkpoint 合同。
+
+Machine v44 `append_fenced_event(Request, Proof, Timeout)` accepts an opaque event after the caller has authorized it. The request includes `scope`, `request_id`, `payload`, `expected_head` and 1 to 16 `expected_revisions` entries, each shaped as `{Key, Revision, Value}`. A single Ra application checks the session lease, the resolved revision values within the tenant and the partition head. Missing, pending or mismatched fences reject the append. The partition is derived from the tenant and scope, and the event ID also binds the actor and request ID. With current authorization, an identical retry returns its original sequence. Reusing the request ID with a different payload is rejected. Backend owns business authorization and fence publication. Consumers can verify the stored event's provenance with `verify_fenced_event(Event, Timeout)`. The API uses existing WAL capacity, deduplication and checkpoint contracts.
+
+机器 v45 起，带修订围栏的事件在提交后保留至少 60 分钟。只有全部必需消费者推进检查点且保留期届满，事件才可回收。空闲分片也由 Ra 定时触发回收。升级时，以仍保留的 v44 事件的原始接收时间计算期限。
+
+Starting with machine v45, fenced events are retained for at least 60 minutes after admission. Reclaim also requires all required consumer checkpoints to cover the event. Ra schedules reclaim on idle partitions. Remaining v44 events use their original admission time when computing the deadline after upgrade.
+
+调用方可用 `partition_head(Partition, Timeout)` 读取单分片序号。未知分片返回 0，已回收正文的分片保留原序号。该次读取不保留写入位置，只有追加命令能原子检查预期序号。
+
+Callers can use `partition_head(Partition, Timeout)` to read one partition sequence. Unknown partitions return 0. Reclaiming payloads does not reset the sequence. The read does not reserve a write position. The append command checks the expected sequence atomically.
+
+`fenced_event_id(Tenant, Scope, Actor, RequestId)` 返回确定性事件 ID。它不检查权限，也不证明请求已提交。调用方检索重试回执时须核对持久化事件及当前会话授权。
+
+`fenced_event_id(Tenant, Scope, Actor, RequestId)` derives the deterministic event ID. It does not authorize the caller or prove commitment. When locating a retry receipt, verify the stored event and the current session authorization.

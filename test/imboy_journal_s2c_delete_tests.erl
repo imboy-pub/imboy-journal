@@ -1,6 +1,6 @@
 -module(imboy_journal_s2c_delete_tests).
 -include_lib("eunit/include/eunit.hrl").
--export([exercise/0, after_crash/2]).
+-export([exercise/0, after_crash/2, recipient_wal_exercise/0]).
 
 dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_() ->
     {timeout,60,fun() ->
@@ -18,6 +18,55 @@ dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_() ->
         after file:del_dir_r(Dir) end
     end}.
 
+recipient_wal_public_api_test_() ->
+    {timeout, 60, fun() ->
+        Dir = filename:join("/tmp", "recipient-wal-" ++ os:getpid() ++ "-" ++
+                            integer_to_list(erlang:unique_integer([positive]))),
+        ok = file:make_dir(Dir),
+        try
+            peer_run(Dir, fun(Peer) ->
+                ok = peer:call(Peer, ?MODULE, recipient_wal_exercise, [], 20000)
+            end)
+        after
+            file:del_dir_r(Dir)
+        end
+    end}.
+
+recipient_wal_exercise() ->
+    Tenant = <<"t">>,
+    Body = <<"notice">>,
+    {ok, {ok, committed, Id, Partition, 1}, _} =
+        imboy_journal:append_recipient(Tenant, 12, <<"source">>, Body, 5000),
+    {ok, {ok, duplicate, Id, Partition, 1}, _} =
+        imboy_journal:append_recipient(Tenant, 12, <<"source">>, Body, 5000),
+    {ok, {ok, Event}, _} = imboy_journal:get_event(Id, 5000),
+    {ok, {ok, {Tenant, 12}}, _} = imboy_journal:verify_recipient(Event, 5000),
+    ck(Partition, 1),
+    {ok, {ok, [Event]}, _} = imboy_journal:read_partition_page(Partition, 1, 10, 5000),
+    Proof = proof(12, session),
+    {ok, {ok, [#{event_id := Id, acknowledged := false}], _, false}, _} =
+        imboy_journal:s2c_replay_refs(Proof, 0, 10, 5000),
+    {ok, {ok, committed, AckId, _, 1}, _} =
+        imboy_journal:append_s2c_device_ack(Id, Proof, 5000),
+    {ok, {ok, Ack}, _} = imboy_journal:get_event(AckId, 5000),
+    {ok, ok, _} = imboy_journal:verify_s2c_device_ack(Ack, 5000),
+    {ok, {ok, [#{event_id := Id, acknowledged := true}], _, false}, _} =
+        imboy_journal:s2c_replay_refs(Proof, 0, 10, 5000),
+    {ok, {ok, [#{event_id := Id, acknowledged := false}], _, false}, _} =
+        imboy_journal:s2c_replay_refs(proof(12, session, <<"second">>), 0, 10, 5000),
+    Due = erlang:system_time(millisecond) + 30000,
+    Scheduled = <<"future">>,
+    {ok, {ok, committed, FutureId, Partition, 2}, _} =
+        imboy_journal:append_recipient_at(Tenant, 12, Scheduled, Body, Due, 5000),
+    {ok, {error, s2c_delivery_denied}, _} = imboy_journal:append_s2c_device_ack(FutureId, Proof, 5000),
+    {ok, ok, _} = imboy_journal:cancel_scheduled_recipient(Tenant, 12, Scheduled, 5000),
+    {ok, ok, _} = imboy_journal:cancel_scheduled_recipient(Tenant, 12, Scheduled, 5000),
+    {ok, {ok, [#{event_id := Id}], _, false}, _} =
+        imboy_journal:s2c_replay_refs(Proof, 0, 10, 5000),
+    {ok, ok, _} = imboy_journal:set_lease_fence({device, Tenant, 12, <<"d">>}, 2, revoked, 5000),
+    {ok, {error, lease_fence_mismatch}, _} = imboy_journal:s2c_replay_refs(Proof, 0, 10, 5000),
+    ok.
+
 exercise() ->
     T = <<"t">>, E = 1, G = 31, U = 11, B = 12, C = 13,
     GPart = <<"c2g:31">>, Act = <<"C2G_DEL_EVERYONE">>, Me = <<"C2G_DEL_FOR_ME">>,
@@ -32,7 +81,7 @@ exercise() ->
     {ok,{ok,committed,EvId,GPart,1},_} = imboy_journal:append_group(Source,G,E,1,Proof,5000),
     ck(GPart,1),
     %% Message bodies remain available during the offline replay window.
-    %% Delete receipts retain their existing checkpoint-based reclaim policy.
+    %% v30 keeps guarded delete bodies available after their checkpoints too.
     ?assertMatch({ok,{ok,_},_},imboy_journal:get_event(EvId,5000)),
     {ok,Server} = imboy_journal:server_id(),
     {ok,{ok,Prepared},_} = ra:process_command(Server,{prepare_s2c_delete,Act,G,Id,E,Proof},5000),
@@ -61,12 +110,52 @@ exercise() ->
     #{recipients := [B],source_partition := GPart,source_seq := 1} =
         binary_to_term(PrivatePayload,[safe]),
     {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,14,5000),
+    {ok,{ok,[#{event_id := DeleteId}],Cursor,true},_} =
+        imboy_journal:s2c_delete_replay_refs(BP,0,1,5000),
+    {ok,{ok,[#{event_id := PrivateId}],_,false},_} =
+        imboy_journal:s2c_delete_replay_refs(BP,Cursor,1,5000),
+    {ok,{ok,[#{event_id := DeleteId}],_,false},_} =
+        imboy_journal:s2c_delete_replay_refs(Proof,0,64,5000),
+    {ok,{ok,[],0,false},_} = imboy_journal:s2c_delete_replay_refs(proof(14,session),0,64,5000),
+    {ok, Receipt} = imboy_journal_s2c_delete:receipt_event(DeleteId, Proof),
+    ?assertMatch({ok,{error,authorization_required},_}, imboy_journal:append(Receipt,5000)),
+    ?assertMatch({ok,{error,s2c_delivery_denied},_},
+                 imboy_journal:append_s2c_device_ack(PrivateId,Proof,5000)),
+    {ok,{ok,committed,AckId,AckPartition,1},_} =
+        imboy_journal:append_s2c_device_ack(DeleteId,Proof,5000),
+    {ok,{ok,duplicate,AckId,AckPartition,1},_} =
+        imboy_journal:append_s2c_device_ack(DeleteId,Proof,5000),
+    {ok,{ok,[#{event_id := AckId} = StoredAck]},_} =
+        imboy_journal:read_partition_page(AckPartition,1,10,5000),
+    {ok,ok,_} = imboy_journal:verify_s2c_device_ack(StoredAck,5000),
+    ?assertMatch({ok,{error,untrusted_s2c_receipt},_},
+                 imboy_journal:verify_s2c_device_ack(StoredAck#{payload => <<"altered">>},5000)),
+    ck(AckPartition,1),
+    ?assertMatch({ok,{ok,[#{event_id := DeleteId, acknowledged := true}],_,false},_},
+                 imboy_journal:s2c_delete_replay_refs(Proof,0,64,5000)),
+    ?assertMatch({ok,{ok,[#{event_id := DeleteId, acknowledged := false}],_,false},_},
+                 imboy_journal:s2c_delete_replay_refs(proof(U,session,<<"other-device">>),0,64,5000)),
+    ?assertMatch({ok,{ok,[#{event_id := DeleteId, acknowledged := false}],_,true},_},
+                 imboy_journal:s2c_delete_replay_refs(BP,0,1,5000)),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>2,status=>revoked},5000),
     {ok,ok,_} = imboy_journal:set_group_member(G,T,E,B,M#{version=>3},5000),
     {ok,{ok,false},_} = imboy_journal:s2c_group_recipient_status(G,T,E,I,B,5000),
     {ok,{error,group_delivery_denied},_} = imboy_journal:check_s2c_group_recipient(G,E,I,BP,5000),
+    {ok,{ok,[],DeniedCursor,true},_} = imboy_journal:s2c_delete_replay_refs(BP,0,1,5000),
+    {ok,{ok,[],PastDenied,false},_} = imboy_journal:s2c_delete_replay_refs(BP,DeniedCursor,1,5000),
+    ?assert(PastDenied > DeniedCursor),
+    ?assertMatch({ok,{error,s2c_delivery_denied},_},
+                 imboy_journal:append_s2c_device_ack(DeleteId,BP,5000)),
     ck(DP,2),
+    ?assertMatch({ok,{ok,[#{event_id := DeleteId},#{event_id := PrivateId}]},_},
+                 imboy_journal:read_partition_page(DP,1,10,5000)),
     c2c_flow(),
+    Generic = generic_event(),
+    {ok,{ok,committed,<<"audit-1">>,<<"customer-audit">>,1},_} =
+        imboy_journal:append(Generic,5000),
+    {ok,{ok,[#{payload := <<"opaque">>}]},_} =
+        imboy_journal:read_partition_page(<<"customer-audit">>,1,10,5000),
+    ck(<<"customer-audit">>,1),
     assert_retained_capacity(Proof),
     {ok,#{last_applied := Applied},_} = ra:member_overview(Server,5000),
     %% Materialize a WAL segment so Ra can snapshot below its normal 4096
@@ -85,28 +174,37 @@ after_crash(DeleteId,Proof) ->
     ?assert(SnapshotIndex > 0),
     ?assertMatch({ok,{ok,[#{event_id := <<"c2c:11:1:d:3:src">>, partition_seq := 1}],false},_},
                  imboy_journal:c2c_replay_refs(proof(12,session),0,1,5000)),
+    ?assertMatch({ok,{ok,#{event_id := DeleteId}},_}, imboy_journal:get_event(DeleteId,5000)),
+    ?assertMatch({ok,{ok,[#{event_id := DeleteId, acknowledged := true}],_,true},_},
+                 imboy_journal:s2c_delete_replay_refs(Proof,0,1,5000)),
     {ok,{ok,duplicate,DeleteId,<<"s2cdel:c2g:31">>,1},_} =
         imboy_journal:append_s2c_delete(<<"C2G_DEL_EVERYONE">>,31,<<"src">>,1,Proof,5000),
+    {ok,{ok,duplicate,<<"audit-1">>,<<"customer-audit">>,1},_} =
+        imboy_journal:append(generic_event(),5000),
     assert_retained_capacity(Proof),
     ok.
 
-%% The five admitted events include two sources and three deletion receipts.
+generic_event() ->
+    #{event_id => <<"audit-1">>, idempotency_key => <<"audit-1">>,
+      partition_key => <<"customer-audit">>, event_type => <<"customer.invoice.recorded">>,
+      schema_version => 1, payload => <<"opaque">>}.
+
+%% The seven events include two sources, three deletes, one ACK and an opaque event.
 %% Reclamation and snapshot recovery must keep their shared dedup budget full.
 assert_retained_capacity(Proof) ->
     {ok,Server} = imboy_journal:server_id(),
     Query = {maps,with,[[max_dedup_entries,idempotency,delete_source_witnesses,
         pending_count,pending_payload_bytes,events,partition_seq,partition_index]]},
     {ok,Before,_} = ra:consistent_query(Server,Query,5000),
-    ?assertEqual(5,maps:get(max_dedup_entries,Before)),
-    ?assertEqual(5,map_size(maps:get(idempotency,Before))),
+    ?assertEqual(7,maps:get(max_dedup_entries,Before)),
+    ?assertEqual(7,map_size(maps:get(idempotency,Before))),
     ?assertEqual(2,map_size(maps:get(delete_source_witnesses,Before))),
-    %% The dedup budget above must survive reclaim in full. Bodies are a
-    %% different matter: v29 retains both message bodies and still reclaims
-    %% the three projected delete receipts.
-    ?assertEqual(2,maps:get(pending_count,Before)),
+    %% Both source messages and all guarded deletes remain replayable.
+    %% The opaque generic event is still reclaimed at its checkpoint.
+    ?assertEqual(5,maps:get(pending_count,Before)),
     ?assert(maps:get(pending_payload_bytes,Before) > 0),
-    ?assertEqual(2,map_size(maps:get(events,Before))),
-    ?assertEqual([<<"c2c:11:12">>, <<"c2g:31">>],
+    ?assertEqual(5,map_size(maps:get(events,Before))),
+    ?assertEqual([<<"c2c:11:12">>, <<"c2g:31">>, <<"s2cdel:c2c:11:12">>, <<"s2cdel:c2g:31">>],
                  lists:sort(maps:keys(maps:get(partition_index,Before)))),
     NewTarget = <<"overflow">>,
     NewId = <<"c2g:",(binary:encode_hex(crypto:hash(sha256,NewTarget)))/binary>>,
@@ -166,7 +264,10 @@ ck(P,N) ->
     {ok,{ok,checkpointed,N},_} = imboy_journal:checkpoint(<<"pg">>,P,N,5000).
 
 proof(Uid,Aud) ->
-    Base = #{tenant=><<"t">>,actor=>Uid,device=><<"d">>,session=><<"s">>},
+    proof(Uid,Aud,<<"d">>).
+
+proof(Uid,Aud,Device) ->
+    Base = #{tenant=><<"t">>,actor=>Uid,device=>Device,session=><<"s">>},
     Identity = case {Aud,Uid} of
         {session,_} -> Base;
         {c2c_send,11} -> Base#{subject=>12};
@@ -182,7 +283,7 @@ peer_run(Dir,F) ->
                                args=>["+S","2","-pa"|lists:reverse(Paths)]}),
     try
         {ok,_} = peer:call(Peer,imboy_journal_single_recovery_tests,open_store,
-                           [Dir,[{required_consumers,[<<"pg">>]},{max_dedup_entries,5}]]),
+                           [Dir,[{required_consumers,[<<"pg">>]},{max_dedup_entries,7}]]),
         F(Peer)
     after peer:stop(Peer) end.
 wait_halt(_,0) -> error(peer_alive);
@@ -257,47 +358,81 @@ ambiguous_source_and_capacity_do_not_create_delete_witness_test() ->
     ?assertEqual({S3,{error,delete_source_witness_unavailable}},apply_at(27,9,
         {prepare_s2c_delete,<<"C2C_DEL_EVERYONE">>,2,<<"y">>,1,BProof},S3)).
 
-c2c_delete_witness_survives_replay_expiry_test() ->
+c2c_delete_witness_survives_replay_expiry_test_() ->
+    [?_test(c2c_delete_witness_survives_replay_expiry(Version)) || Version <- [29, 34]].
+
+c2c_delete_witness_survives_replay_expiry(Version) ->
     Tenant = <<"t">>,
     Partition = <<"c2c:11:12">>,
     SourceId = <<"c2c:11:1:d:3:src">>,
     S0 = imboy_journal_wal_machine:init(#{name => test, required_consumers => [<<"pg">>]}),
-    {Owned, {ok, _}} = apply_at(29, 1, {activate_partition_cutover, Partition, Tenant, 1, 1, 1, 0}, S0),
+    {Owned, {ok, _}} = apply_at(Version, 1, {activate_partition_cutover, Partition, Tenant, 1, 1, 1, 0}, S0),
     Identity = #{tenant => Tenant, actor => 11, device => <<"d">>, session => <<"s">>, subject => 12},
-    {Fenced, {ok, Versions}} = apply_at(29, 2, {ensure_lease_versions, c2c_send, Identity}, Owned),
+    {Fenced, {ok, Versions}} = apply_at(Version, 2, {ensure_lease_versions, c2c_send, Identity}, Owned),
     Proof = Identity#{aud => c2c_send, issued_at_ms => 900, expires_at_ms => 2000, versions => Versions},
     Event = #{event_id => SourceId, idempotency_key => SourceId, partition_key => Partition,
         event_type => <<"message.c2c.accepted">>, schema_version => 1, producer_id => <<"11">>,
         payload => iolist_to_binary(json:encode(#{<<"msg_id">> => <<"src">>,
-            <<"from_id">> => 11, <<"to_id">> => 12, <<"sender_did">> => <<"d">>}))},
+            <<"from_id">> => 11, <<"to_id">> => 12, <<"sender_did">> => <<"d">>,
+            <<"accepted_at">> => <<"2099-01-01T00:00:00Z">>}))},
     {Committed, {ok, committed, SourceId, Partition, 1}} =
-        apply_at(29, 3, {append_if_owner_and_lease, 1, Proof, Event}, Fenced),
+        apply_at(Version, 3, {append_if_owner_and_lease, 1, Proof, Event}, Fenced),
     assert_c2c_replay_pagination(Identity, Proof, Event, Committed),
-    {Held, {ok, checkpointed, 1}, []} = apply_at(29, 4, {checkpoint, <<"pg">>, Partition, 1}, Committed),
+    {Held, {ok, checkpointed, 1}, []} = apply_at(Version, 4, {checkpoint, <<"pg">>, Partition, 1}, Committed),
     ExpiredAt = 3601000,
     {Reclaimed, ok, _} = imboy_journal_wal_machine:apply(
-        #{machine_version => 29, index => 5, system_time => ExpiredAt},
+        #{machine_version => Version, index => 5, system_time => ExpiredAt},
         {reclaim_expired_c2c, Partition}, Held
     ),
+    Witnesses = maps:get(delete_source_witnesses, Reclaimed),
+    Witness = maps:get({Tenant, 1, Partition, <<"src">>}, Witnesses),
+    ?assertEqual(case Version of 29 -> {11,1,3}; 34 -> {11,1,3,1000} end, Witness),
     Recipient = maps:remove(subject, Identity#{actor => 12}),
-    {Checked, {ok, SessionVersions}} = apply_at(29, 6, {ensure_lease_versions, session, Recipient}, Reclaimed),
+    {Checked, {ok, SessionVersions}} = apply_at(Version, 6, {ensure_lease_versions, session, Recipient}, Reclaimed),
     Session = Recipient#{aud => session, issued_at_ms => ExpiredAt,
                          expires_at_ms => ExpiredAt + 1000, versions => SessionVersions},
-    ReadMeta = #{machine_version => 29, index => 7, system_time => ExpiredAt},
+    ReadMeta = #{machine_version => Version, index => 7, system_time => ExpiredAt},
     ?assertEqual({Checked, {ok, [], false}},
         imboy_journal_wal_machine:apply(ReadMeta, {c2c_replay_refs, Session, 0, 64}, Checked)),
     ?assertEqual({Checked, {error, lease_expired}},
         imboy_journal_wal_machine:apply(ReadMeta#{system_time => ExpiredAt + 1000},
             {c2c_replay_refs, Session, 0, 64}, Checked)),
-    {Revoked, ok} = apply_at(29, 8, {set_lease_fence, {device, Tenant, 12, <<"d">>}, 2, revoked}, Checked),
+    {Revoked, ok} = apply_at(Version, 8, {set_lease_fence, {device, Tenant, 12, <<"d">>}, 2, revoked}, Checked),
     ?assertEqual({Revoked, {error, lease_fence_mismatch}},
         imboy_journal_wal_machine:apply(ReadMeta#{index => 9}, {c2c_replay_refs, Session, 0, 64}, Revoked)),
     ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(SourceId, Reclaimed)),
     FreshProof = Proof#{issued_at_ms => ExpiredAt, expires_at_ms => ExpiredAt + 1000},
-    ?assertMatch({Reclaimed, {ok, _}}, imboy_journal_wal_machine:apply(
-        #{machine_version => 29, index => 6, system_time => ExpiredAt},
-        {prepare_s2c_delete, <<"C2C_DEL_EVERYONE">>, 12, <<"src">>, 1, FreshProof}, Reclaimed
-    )).
+    Action = <<"C2C_DEL_EVERYONE">>,
+    Prepare = {prepare_s2c_delete, Action, 12, <<"src">>, 1, FreshProof},
+    {Reclaimed, {ok, Prepared}} = imboy_journal_wal_machine:apply(
+        #{machine_version => Version, index => 6, system_time => ExpiredAt}, Prepare, Reclaimed
+    ),
+    Append = erlang:append_element(setelement(1, Prepare, append_s2c_delete), Prepared),
+    assert_delete_retention(Reclaimed, Append, ExpiredAt).
+
+assert_delete_retention(State, Append, Start) ->
+    Apply = fun(V, I, T, Command, S) ->
+        imboy_journal_wal_machine:apply(
+            #{machine_version => V, index => I, system_time => T}, Command, S
+        )
+    end,
+    End = Start + 3600000,
+    {Old, {ok, committed, Id, Partition, 1}} = Apply(29, 10, Start, Append, State),
+    Checkpoint = {checkpoint, <<"pg">>, Partition, 1},
+    {OldDone, {ok, checkpointed, 1}, _} = Apply(29, 11, Start + 1, Checkpoint, Old),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(Id, OldDone)),
+    {OldDone, ok} = Apply(30, 12, Start + 2, {machine_version, 29, 30}, OldDone),
+    {New, {ok, committed, Id, Partition, 1}} = Apply(30, 10, Start, Append, State),
+    {New, ok} = Apply(30, 11, End, {reclaim_expired_group, Partition}, New),
+    {Held, {ok, checkpointed, 1}, []} = Apply(30, 11, Start + 1, Checkpoint, New),
+    ?assertMatch({ok, _}, imboy_journal_wal_machine:query_event_metadata(Id, Held)),
+    ?assertEqual([], imboy_journal_wal_machine:tick(End - 1, Held)),
+    ?assertEqual([{append, {reclaim_expired_group, Partition}, noreply}],
+                 imboy_journal_wal_machine:tick(End, Held)),
+    {Reclaimed, ok, _} = Apply(30, 12, End, {reclaim_expired_group, Partition}, Held),
+    ?assertEqual(error, imboy_journal_wal_machine:query_event_metadata(Id, Reclaimed)),
+    ?assert(gb_trees:is_empty(maps:get(s2c_delete_replay_inbox, Reclaimed))),
+    ?assertEqual([], imboy_journal_wal_machine:tick(End, Reclaimed)).
 
 assert_c2c_replay_pagination(Identity, SendProof, Event, State) ->
     Recipient = maps:remove(subject, Identity#{actor => 12}),
