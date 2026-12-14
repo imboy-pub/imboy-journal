@@ -5,7 +5,10 @@
 -define(TYPE, <<"event.fenced.v1">>).
 -define(MAX_INT, 16#7fffffffffffffff).
 
-event(#{scope := Scope, request_id := Request, payload := Payload}, #{tenant := Tenant, actor := Actor})
+%% ADR-0006 1.7: an optional `request_time_ms` in the request travels into the
+%% event, so it takes part in the fingerprint and a retry has to repeat it.
+event(#{scope := Scope, request_id := Request, payload := Payload} = RequestMap,
+      #{tenant := Tenant, actor := Actor})
     when is_binary(Scope), byte_size(Scope) > 0, byte_size(Scope) =< 128,
          is_integer(Actor), Actor > 0, Actor =< ?MAX_INT,
          is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
@@ -13,9 +16,9 @@ event(#{scope := Scope, request_id := Request, payload := Payload}, #{tenant := 
          is_binary(Payload), byte_size(Payload) > 0 ->
     Id = <<"fenced-event:", (digest({Tenant, Scope, Actor, Request}))/binary>>,
     Partition = partition(Tenant, Scope),
-    {ok, #{event_id => Id, idempotency_key => Id, partition_key => Partition,
+    {ok, maps:merge(#{event_id => Id, idempotency_key => Id, partition_key => Partition,
         event_type => ?TYPE, schema_version => 1, producer_id => integer_to_binary(Actor),
-        payload => Payload}};
+        payload => Payload}, imboy_journal_retention:request_time_field(RequestMap))};
 event(_, _) -> {error, invalid_fenced_event_request}.
 
 %% The conversation owns the idempotency namespace. The event still carries

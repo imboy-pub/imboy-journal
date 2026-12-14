@@ -58,6 +58,7 @@
     partition_head/2,
     fenced_partition_progress/3,
     overview/0,
+    set_retention_policy/1, set_retention_policy/2,
     health/0,
     health/1,
     server_id/0
@@ -1258,6 +1259,19 @@ set_lease_fence(Key, Version, Status, Timeout) ->
         true -> wal_owner_command({set_lease_fence, Key, Version, Status}, Timeout);
         false -> {error, invalid_lease_fence}
     end.
+
+%% ADR-0006: the retention policy is replicated Ra state. Enabling it requires a
+%% witness retention window; see imboy_journal_retention:default_policy/0.
+-spec set_retention_policy(map()) -> term().
+set_retention_policy(Policy) ->
+    set_retention_policy(Policy, default_timeout()).
+
+-spec set_retention_policy(map(), timeout_ms()) -> term().
+set_retention_policy(Policy, Timeout)
+    when is_map(Policy), (Timeout =:= infinity orelse is_integer(Timeout) andalso Timeout > 0) ->
+    wal_owner_command({set_retention_policy, Policy}, Timeout);
+set_retention_policy(_Policy, _Timeout) ->
+    {error, invalid_retention_policy}.
 
 -spec protect_partition(binary(), binary(), timeout_ms()) -> term().
 protect_partition(Partition, Tenant, Timeout) ->

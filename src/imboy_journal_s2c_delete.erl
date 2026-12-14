@@ -67,7 +67,9 @@ remember(#{index := Index, machine_version := V, delete_source := {Tenant,Epoch,
                     K = {Tenant,Epoch,P,T},
                     All = maps:get(delete_source_witnesses, State, #{}),
                     W = case maps:is_key(K, All) of true -> ambiguous; false -> source_witness(Meta, Kind, Actor, Seq, Index) end,
-                    State#{delete_source_witnesses => All#{K => W}};
+                    %% ADR-0006: with reclamation enabled the witness joins the retention index.
+                    imboy_journal_retention:track_witness(V, Meta, K, W,
+                                                          State#{delete_source_witnesses => All#{K => W}});
                 false -> State
             end;
         _ -> State
