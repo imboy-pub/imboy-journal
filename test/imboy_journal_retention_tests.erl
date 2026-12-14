@@ -459,6 +459,46 @@ critical_watermark_reclaims_inline_before_the_capacity_gate_test() ->
     {_, {ok, duplicate, <<"event-102">>, <<"partition-1">>, 21}} =
         run(?META(82, ?DUE(T) + 2), {append, event(102)}, S6).
 
+%% A request the wall refused was never stored. Retried inside its horizon once
+%% capacity is back it commits exactly once; a further retry is a duplicate; after
+%% the horizon it is refused as expired like any other old request.
+refused_request_commits_once_when_capacity_returns_test() ->
+    S0 = enabled(#{max_dedup_entries => 2}),
+    T = ?T0 + 1000,
+    S2 = fill(S0, 11, 2, T, fun(N) -> timed(N, T) end),
+    %% Refused more than a margin after the table filled, so that the two stored
+    %% entries retire while this request is still inside its own horizon.
+    Refused = timed(3, T + 10000),
+    {S3, {error, dedup_capacity_exceeded}} = run(?META(13, T + 10000), {append, Refused}, S2),
+    ?assertEqual(2, entries(S3)),
+    ?assertNot(maps:is_key(<<"event-3">>, maps:get(event_ids, S3, #{}))),
+    ?assertEqual(#{dedup_rejected => 1, dedup_rejected_by_class => #{message => 1}}, counters(S3)),
+    %% Still full: the retry is refused again and still leaves nothing behind.
+    {S3b, {error, dedup_capacity_exceeded}} =
+        run(?META(14, T + 10001), {append, Refused}, S3),
+    ?assertEqual(2, entries(S3b)),
+    ?assertEqual(2, maps:get(dedup_rejected, counters(S3b))),
+    S4 = checkpoint(S3b, <<"partition-1">>, 2, T + 10, 15),
+    {S5, {ok, 2}} = run(?META(16, ?DUE(T)), reclaim(256), S4),
+    ?assertEqual(0, entries(S5)),
+    {S6, {ok, committed, <<"event-3">>, <<"partition-1">>, 3}} =
+        run(?META(17, ?DUE(T)), {append, Refused}, S5),
+    ?assertEqual(1, entries(S6)),
+    ?assertEqual(2, counter(idempotency_reclaimed, S6)),
+    ?assertEqual(0, counter(request_expired, S6)),
+    {S7, {ok, duplicate, <<"event-3">>, <<"partition-1">>, 3}} =
+        run(?META(18, ?DUE(T)), {append, Refused}, S6),
+    ?assertEqual(1, entries(S7)),
+    %% Once its tombstone is retired the same retry is an old request.
+    S8 = checkpoint(S7, <<"partition-1">>, 3, ?DUE(T) + 10, 19),
+    T9 = ?DUE(T) + ?HORIZON + ?MARGIN,
+    {S9, {ok, 1}} = run(?META(20, T9), reclaim(256), S8),
+    ?assertEqual(0, entries(S9)),
+    {S10, {error, request_expired}} = run(?META(21, T9), {append, Refused}, S9),
+    ?assertEqual(0, entries(S10)),
+    ?assertEqual(1, counter(request_expired, S10)),
+    ?assertEqual(3, counter(idempotency_reclaimed, S10)).
+
 reserved_headroom_stays_open_for_chat_only_test() ->
     Policy = #{reserve_entries => 2, reserve_classes => [message]},
     S0 = enabled(#{max_dedup_entries => 10}, Policy),

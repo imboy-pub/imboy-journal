@@ -117,6 +117,13 @@ lanes(_Dir) ->
     %% A group message body stays for its replay window after the checkpoint,
     %% and it still counts against the pending event cap while it does.
     ?assert(maps:get(pending_count, overview()) >= 1),
+    %% The same group action twice: one event and one action target.
+    Edit = #{kind => edit, target => EvId, id => <<"edit">>, window_ms => 86400000,
+             content => <<"new">>, target_msg_id => Id},
+    {ok, {ok, committed, ActionId, <<"c2gact:31">>, 1}, _} =
+        imboy_journal:append_group_action(G, E, Edit, Proof, 5000),
+    {ok, {ok, duplicate, ActionId, <<"c2gact:31">>, 1}, _} =
+        imboy_journal:append_group_action(G, E, Edit, Proof, 5000),
     {ok, {ok, committed, DeleteId, _, 1}, _} = imboy_journal:append_s2c_delete(Act, G, Id, E, Proof, 5000),
     {ok, {ok, duplicate, DeleteId, _, 1}, _} = imboy_journal:append_s2c_delete(Act, G, Id, E, Proof, 5000),
     P = <<"c2c:11:12">>,
@@ -132,9 +139,11 @@ lanes(_Dir) ->
     {ok, {ok, committed, AckId, _, 1}, _} = imboy_journal:append_c2c_device_ack(I, Phone, 5000),
     {ok, {ok, duplicate, AckId, _, 1}, _} = imboy_journal:append_c2c_device_ack(I, Phone, 5000),
     Q = query([idempotency, witness_refs, idem_delete_refs, delete_source_witnesses, idem_links,
-               c2c_wire_ack_targets, idem_expiry]),
+               c2c_wire_ack_targets, group_action_targets, idem_expiry]),
     Links = maps:get(idem_links, Q),
     #{witness_refs := Refs} = Q,
+    %% One action target per source message; the repeated action added none.
+    ?assertEqual([EvId], maps:keys(maps:get(group_action_targets, Q))),
     %% Every accepted message keeps a source witness; the delete references one.
     C2CWitness = {<<"t">>, 1, <<"c2c:11:12">>, <<"src">>},
     GroupWitness = {<<"t">>, 1, <<"c2g:31">>, <<"src">>},

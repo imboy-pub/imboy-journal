@@ -288,7 +288,7 @@ catch_up(State, Server, Log) ->
     Ok = count(ok),
     Sec = maps:get(sec, State),
     Grew = Rejected > maps:get(rejected, State, 0),
-    Walls = State#{ok => Ok, rejected => Rejected,
+    Walls = State#{ok => Ok, rejected => Rejected, prev_ok => maps:get(ok, State, 0),
                    first_rejection => case maps:get(first_rejection, State, undefined) of
                                          undefined when Grew -> Sec;
                                          Keep -> Keep
@@ -308,9 +308,14 @@ catch_up(State, Server, Log) ->
             Walls
     end.
 
-%% Requests that the capacity wall refused are re-sent after the outage. None of
-%% them was ever committed, so each must now be refused as expired: the wall
-%% must not leave a request that is executed later without its client asking.
+%% Requests that the capacity wall refused are re-sent once, in the second the
+%% consumer caught up. None of them was ever stored, so the answer must be one of:
+%% expired (older than its horizon), refused again (the table is still full at
+%% this instant) or committed (young, with capacity already back). A duplicate or
+%% any other answer means the wall reported a refusal for a request it had stored.
+%% The sample is taken at one instant, so it does not show the later fate of the
+%% young requests: that path is covered at machine level by
+%% refused_request_commits_once_when_capacity_returns_test.
 sample_rejected(0) ->
     #{};
 sample_rejected(Samples) ->
@@ -348,7 +353,7 @@ recovery(#{caught_up := true, phase := recovery} = State, Server, Steady, Log) -
     Ok = count(ok),
     Rejected = count({error, dedup_capacity_exceeded}),
     Entries = maps:get(idempotency_entries, Overview),
-    PrevOk = maps:get(ok, State),
+    PrevOk = maps:get(prev_ok, State, 0),
     Stalled = maps:get(stalled, State),
     Recovered = case maps:get(recovered, State) of
                     undefined when Stalled, Ok > PrevOk -> maps:get(sec, State);
