@@ -85,7 +85,9 @@ lagging_consumer(_Dir) ->
     ?assertMatch({ok, {error, request_expired}, _}, append(1)),
     %% The body is gone for the consumer too, and the read API says so.
     ?assertMatch({ok, {error, {sequence_reclaimed, 1}}, _},
-                 imboy_journal:read_partition_page(<<"p">>, 1, 10, 5000)).
+                 imboy_journal:read_partition_page(<<"p">>, 1, 10, 5000)),
+    %% An ordinary partition has no replay window: the body is gone at once.
+    ?assertEqual(0, maps:get(pending_count, overview())).
 
 reserve(_Dir) ->
     [?assertMatch({ok, {ok, committed, _, _, _}, _}, append(N)) || N <- lists:seq(1, 6)],
@@ -112,6 +114,9 @@ lanes(_Dir) ->
                                                           <<"group_id">> => G, <<"text">> => <<"x">>}))},
     {ok, {ok, committed, EvId, GPart, 1}, _} = imboy_journal:append_group(Source, G, E, 1, Proof, 5000),
     ck(GPart, 1),
+    %% A group message body stays for its replay window after the checkpoint,
+    %% and it still counts against the pending event cap while it does.
+    ?assert(maps:get(pending_count, overview()) >= 1),
     {ok, {ok, committed, DeleteId, _, 1}, _} = imboy_journal:append_s2c_delete(Act, G, Id, E, Proof, 5000),
     {ok, {ok, duplicate, DeleteId, _, 1}, _} = imboy_journal:append_s2c_delete(Act, G, Id, E, Proof, 5000),
     P = <<"c2c:11:12">>,
