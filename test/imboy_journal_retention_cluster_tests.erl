@@ -10,7 +10,7 @@
 %% state their public API creates; their retirement is covered with explicit times
 %% in imboy_journal_retention_tests.
 
--export([tick_reclaims/1, lagging_consumer/1, reserve/1, lanes/1, before_restart/1,
+-export([tick_reclaims/1, lagging_consumer/1, reserve/1, lanes/1, auth/1, before_restart/1,
          after_restart/1, reopen/1, reopen/2, enable/0, enable/1]).
 
 -define(HORIZON, 400).
@@ -38,6 +38,9 @@ reserved_headroom_is_spent_only_by_its_classes_test_() ->
 
 c2c_and_delete_lanes_are_tracked_through_the_public_api_test_() ->
     {timeout, 60, fun() -> single("lanes", [], #{}, lanes) end}.
+
+login_and_lease_operations_do_not_depend_on_the_idempotency_table_test_() ->
+    {timeout, 60, fun() -> single("auth", [{max_dedup_entries, 10}], long_horizon(60000), auth) end}.
 
 snapshot_restart_preserves_retention_state_test_() ->
     {timeout, 90, fun() -> recovery("clean") end}.
@@ -146,6 +149,29 @@ lanes(_Dir) ->
                [{witness, K} || K <- Witnesses],
     ?assertEqual(lists:sort(Expected),
                  lists:sort([{Kind, K} || {_, Kind, K} <- gb_sets:to_list(maps:get(idem_expiry, Q))])).
+
+%%--------------------------------------------------------------------
+%% Authentication at the wall
+%%--------------------------------------------------------------------
+
+%% The audit found that signing in, refreshing a token and leasing a session
+%% never write an idempotency entry. They have to keep working at the wall.
+auth(_Dir) ->
+    [?assertMatch({ok, {ok, committed, _, _, _}, _}, append(N)) || N <- lists:seq(1, 10)],
+    ?assertMatch({ok, {error, dedup_capacity_exceeded}, _}, append(11)),
+    ?assertEqual(full, maps:get(idempotency_watermark, overview())),
+    Identity = #{tenant => <<"t">>, actor => 42, subject => 43, device => <<"d">>, session => <<"s">>},
+    {ok, {ok, Versions}, _} = imboy_journal:ensure_lease_versions(c2c_send, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Proof = Identity#{aud => c2c_send, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000},
+    {ok, ok, _} = imboy_journal:check_c2c_lease(Proof, 5000),
+    {ok, ok, _} = imboy_journal:set_lease_fence({device, <<"t">>, 42, <<"d">>}, 2, revoked, 5000),
+    {ok, {error, lease_fence_mismatch}, _} = imboy_journal:check_c2c_lease(Proof, 5000),
+    Session = #{tenant => <<"t">>, actor => 43, device => <<"d">>, session => <<"s2">>},
+    {ok, {ok, _}, _} = imboy_journal:ensure_lease_versions(session, Session, 5000),
+    ?assert(maps:get(lease_fence_scopes, overview()) > 0),
+    ?assertEqual(full, maps:get(idempotency_watermark, overview())),
+    ?assertEqual(10, entries()).
 
 %%--------------------------------------------------------------------
 %% Snapshot and restart
