@@ -282,14 +282,19 @@ Ra 时间语义（与回收设计直接相关）：每条命令的 `system_time`
 
 ### 11. 现有测试对当前行为的断言
 
-实施时必须逐一对照，而不是删掉：
+这些用例在实施时逐条对照过，一条没有删除。它们断言的是保留策略关闭时的行为，也就是机器 v59 的默认行为，
+所以原样成立；对新合同的断言写在保留套件里（`test/imboy_journal_retention_tests.erl` 与
+`test/imboy_journal_retention_cluster_tests.erl`），对应关系如下。
 
-- `test/imboy_journal_m02_capacity_caps_tests.erl:23` `dedup_tombstone_cap_fails_closed_test_`
-- `test/imboy_journal_s2c_delete_tests.erl:216`、`220`、`356`
-- `test/imboy_journal_s2c_delete_tests.erl` `dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_`
-  （ADR-0005 描述：容量设为六，去重名额持续占满，新写入被拒）
-
-新增的 `test/imboy_journal_capacity_audit_tests.erl` 钉住的是 v58 的问题行为，设计实施后要改写成对新合同的断言。
+| 既有用例 | 断言的现状 | 新合同的对应断言 |
+|---|---|---|
+| `imboy_journal_m02_capacity_caps_tests`：`dedup_tombstone_cap_fails_closed_test` | 幂等表满时新写入被拒，不插入新墓碑，已受理的重试仍答 `duplicate` | 100% 时照旧拒绝、不驱逐未到期条目（`critical_watermark_reclaims_inline_before_the_capacity_gate`）；被拒的请求不留痕迹，容量回来后时限内重试恰好提交一次（`refused_request_commits_once_when_capacity_returns`）；到期且正文已回收的墓碑退役后恢复容量（`enabling_backfills_legacy_tombstones_and_recovers_capacity`，真实 Ra 上是 `tick_reclaims_expired_tombstones_and_recovers_capacity`） |
+| `imboy_journal_capacity_audit_tests`：`checkpoint_reclaim_does_not_release_dedup_capacity` | checkpoint 回收正文之后幂等名额仍被占用 | checkpoint 之后还要过类别时限加余量，墓碑才退役（`fresh_tombstone_waits_for_checkpoint_and_horizon`，真实 Ra 上是 `lagging_consumer_keeps_its_tombstone_until_it_catches_up`） |
+| `imboy_journal_capacity_audit_tests`：`reclaimed_partitions_never_free_partition_capacity` | 分区上限不随回收释放 | 没有对应：分区上限是第 8 节的相邻问题，不在 ADR-0006 范围内 |
+| `imboy_journal_capacity_audit_tests`：`overview_reports_dedup_capacity` | 已为机器 v59 改写：水位、条数、利用率、计数都在 `overview` 里 | — |
+| `imboy_journal_s2c_delete_tests`：去重名额占满时新源消息与新删除被拒，没有见证的目标答 `delete_source_witness_unavailable` | 策略关闭时名额不会释放 | 源墓碑、见证、删除各自的退役条件满足后名额释放；见证退役之后，同一消息的删除答 `delete_source_witness_unavailable`（`c2c_message_witness_and_delete_retire_in_order`、`c2g_message_witness_and_delete_retire_in_order`） |
+| `imboy_journal_s2c_delete_tests`：`ambiguous_source_and_capacity_do_not_create_delete_witness`、`c2c_delete_witness_survives_replay_expiry` | 正文回收后见证仍在，能授权删除；歧义目标不建见证 | 正文回收后见证保留到窗口到期且没有存活的删除引用它；两个消息共用一个线路别名时别名不随事件删除（`ambiguous_wire_alias_outlives_its_events`） |
+| `imboy_journal_s2c_delete_tests`：`dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt` | 删除见证经容量回收、快照与强制停机后仍在 | 索引、水位、计数与策略经快照重启、节点内 `erlang:halt`、来自另一个进程的 SIGKILL 之后与停机前逐项相等，已退役的墓碑不复活（`snapshot_restart_preserves_retention_state`、`vm_halt_after_reclaims_recovers_consistently`、`sigkill_after_reclaims_recovers_consistently`） |
 
 ### 12. 未验证与未决
 
@@ -591,15 +596,20 @@ made in `apply/3`.
 
 ### 11. Existing tests that assert the current behaviour
 
-They must each be revisited during implementation, not deleted:
+These cases were each revisited during implementation and none was deleted. They assert the behaviour with the retention
+policy disabled, which is the default of machine v59, so they hold unchanged. The assertions on the new contract are in
+the retention suites (`test/imboy_journal_retention_tests.erl` and `test/imboy_journal_retention_cluster_tests.erl`);
+the mapping is:
 
-- `test/imboy_journal_m02_capacity_caps_tests.erl:23` `dedup_tombstone_cap_fails_closed_test_`
-- `test/imboy_journal_s2c_delete_tests.erl:216`, `220`, `356`
-- `dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt_test_` in `test/imboy_journal_s2c_delete_tests.erl`
-  (described in ADR-0005: capacity six, the dedup budget stays full, new writes are rejected)
-
-The new `test/imboy_journal_capacity_audit_tests.erl` pins the problem behaviour of v58 and must be rewritten
-against the new contract once the design is implemented.
+| Existing case | What it asserts today | Its counterpart on the new contract |
+|---|---|---|
+| `imboy_journal_m02_capacity_caps_tests`: `dedup_tombstone_cap_fails_closed_test` | a full table refuses new writes, inserts no tombstone, and still answers a retry of an admitted request with `duplicate` | at 100% writes are still refused and no unexpired entry is evicted (`critical_watermark_reclaims_inline_before_the_capacity_gate`); a refused request leaves nothing behind and commits exactly once when retried inside its horizon after capacity returns (`refused_request_commits_once_when_capacity_returns`); capacity comes back once due tombstones with reclaimed bodies retire (`enabling_backfills_legacy_tombstones_and_recovers_capacity`, `tick_reclaims_expired_tombstones_and_recovers_capacity` on real Ra) |
+| `imboy_journal_capacity_audit_tests`: `checkpoint_reclaim_does_not_release_dedup_capacity` | the budget stays consumed after the checkpoint reclaimed the bodies | a tombstone retires only after the checkpoint and the class horizon plus margin (`fresh_tombstone_waits_for_checkpoint_and_horizon`, `lagging_consumer_keeps_its_tombstone_until_it_catches_up` on real Ra) |
+| `imboy_journal_capacity_audit_tests`: `reclaimed_partitions_never_free_partition_capacity` | the partition cap is not released by reclamation | no counterpart: the partition cap is the adjacent problem of section 8, outside ADR-0006 |
+| `imboy_journal_capacity_audit_tests`: `overview_reports_dedup_capacity` | rewritten for machine v59: watermark, entries, utilisation and counters are in `overview` | — |
+| `imboy_journal_s2c_delete_tests`: new sources and new deletes refused while the budget is full; a target without a witness answers `delete_source_witness_unavailable` | with the policy off the budget is never released | the budget is released once the source tombstone, the witness and the delete each meet their own conditions; after the witness retired, a delete for the same message answers `delete_source_witness_unavailable` (`c2c_message_witness_and_delete_retire_in_order`, `c2g_message_witness_and_delete_retire_in_order`) |
+| `imboy_journal_s2c_delete_tests`: `ambiguous_source_and_capacity_do_not_create_delete_witness`, `c2c_delete_witness_survives_replay_expiry` | the witness outlives the body and authorises a delete; no witness for an ambiguous target | after the body is reclaimed the witness stays until its window has passed and no live delete references it; a wire alias shared by two messages outlives its events (`ambiguous_wire_alias_outlives_its_events`) |
+| `imboy_journal_s2c_delete_tests`: `dedicated_delete_survives_capacity_reclaim_snapshot_and_vm_halt` | the delete witness survives capacity reclamation, a snapshot and an abrupt stop | index, floor, counters and policy equal the values before a snapshot restart, an `erlang:halt` inside the node and a SIGKILL from another process, and a retired tombstone does not come back (`snapshot_restart_preserves_retention_state`, `vm_halt_after_reclaims_recovers_consistently`, `sigkill_after_reclaims_recovers_consistently`) |
 
 ### 12. Not verified, not decided
 

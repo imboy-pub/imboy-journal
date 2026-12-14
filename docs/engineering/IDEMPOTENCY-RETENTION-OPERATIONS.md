@@ -107,8 +107,21 @@ Journal 不导出指标。Backend 定期读取 `imboy_journal:overview/0`，把�
 
 - 旧快照、旧日志：v58 及更早的快照可以直接读入，缺少的新键取缺省值；v58 及更早的日志条目按原有子句重放，
   不产生索引项。
-- 回收命令与策略命令只在机器版本不低于 59 时生效。
-- 滚动升级：v58 成员看到 v59 的升级条目后会停止应用后续条目，直到以新代码重启，所以三个成员应尽快全部升级。
+- 回收命令与策略命令只在有效机器版本不低于 59 时生效。在此之前（例如集群里还有成员运行 v58），
+  `set_retention_policy` 在回复里答 `{error, unsupported_command}`，状态不变。
+- 滚动升级（三成员 v58 → v59）：
+  - Ra 3.3.0 默认 `machine_upgrade_strategy = all`。leader 只有在集群里**所有**成员都上报机器版本不低于 59 之后，
+    才会追加 `{machine_version, 58, 59}` 升级条目并切到 v59 语义（`ra_server.erl` 的
+    `get_max_supported_machine_version/1` 取全体成员支持版本的最小值；leader 的 tick 会重新询问版本落后的成员）。
+    只要还有 v58 成员在集群里，有效版本就停在 58，命令照 v58 语义应用：逐个把成员重启为 v59，**全部成员运行 v59
+    且升级生效之后**再启用保留策略。
+  - 确认方式：`ra:member_overview(Server, Timeout)` 的 `effective_machine_version` 为 59
+    （`imboy_journal:overview/0` 不输出该字段）；或 `set_retention_policy` 的回复不再是 `unsupported_command`。
+  - 如果 v58 成员因故收到了 v59 的升级条目（例如它下线期间集群完成了升级，或把策略改成了 `quorum`），
+    Ra 会把它的有效版本置为 59 并停止应用该条目之后的任何条目：状态冻结在升级条目之前，写入只进日志、调用超时，
+    直到以 v59 代码重启后从日志追平（`ra_server.erl`："unknown machine version ... cannot apply any further
+    entries"）。v59 成员也不会向机器版本仍为 58 的节点发 v59 快照（`ra_server_proc.erl` 的 `send_snapshots`），
+    所以落后的 v58 成员必须先升级。实测见验收报告第 6 节第 5 条。
 - 不能二进制降级：v58 读不懂 v59 的快照。回退二进制必须同时恢复到 v59 之前的快照与日志。
 - 快照大小：满表时幂等表约 423 MB，退役索引另加约 120 MB。真实集群满表时的快照停顿**尚未测量**。
 - 崩溃恢复：一次回收是一条日志条目，要么被应用要么没有，不存在删了一半的状态。
@@ -232,9 +245,26 @@ Journal does not export metrics. The Backend reads `imboy_journal:overview/0` pe
 
 - Old snapshots and logs: a v58 or earlier snapshot is read directly and the missing keys take their defaults;
   v58 or earlier log entries replay through their original clauses and create no index entry.
-- The reclaim and policy commands take effect only from machine version 59.
-- Rolling upgrade: a v58 member stops applying further entries once it sees the v59 upgrade entry, until it is
-  restarted with the new code, so all three members should be upgraded without delay.
+- The reclaim and policy commands take effect only when the effective machine version is at least 59. Before that
+  (for example while a member still runs v58), `set_retention_policy` answers `{error, unsupported_command}` in its
+  reply and changes nothing.
+- Rolling upgrade (three members, v58 → v59):
+  - Ra 3.3.0 defaults to `machine_upgrade_strategy = all`. The leader appends the `{machine_version, 58, 59}`
+    upgrade entry and switches to v59 semantics only once **every** member in the cluster reports machine version 59
+    or higher (`ra_server.erl`, `get_max_supported_machine_version/1`, takes the minimum supported version over all
+    members; the leader's tick asks again about peers whose version is behind). While a v58 member is in the cluster
+    the effective version stays 58 and commands keep applying with v58 semantics: restart the members one by one,
+    and enable the retention policy only after every member runs v59 and the upgrade has taken effect.
+  - How to confirm: `effective_machine_version` in `ra:member_overview(Server, Timeout)` is 59
+    (`imboy_journal:overview/0` does not expose the field); or the reply to `set_retention_policy` is no longer
+    `unsupported_command`.
+  - If a v58 member does see the v59 upgrade entry (for example the cluster upgraded while it was down, or the
+    strategy was changed to `quorum`), Ra sets its effective version to 59 and stops applying any entry after it:
+    the state freezes before the upgrade entry, writes only reach the log and callers time out, until the member is
+    restarted with v59 code and catches up from the log (`ra_server.erl`, "unknown machine version ... cannot apply
+    any further entries"). A v59 member also does not send a v59 snapshot to a node whose machine version is still
+    58 (`ra_server_proc.erl`, `send_snapshots`), so a lagging v58 member has to be upgraded first. Measured in item
+    5 of section 6 of the acceptance report.
 - No binary downgrade: v58 cannot read a v59 snapshot. Reverting the binary requires restoring a pre-v59 snapshot
   and log as well.
 - Snapshot size: about 423 MB for a full idempotency table plus about 120 MB for the retirement index. The snapshot
