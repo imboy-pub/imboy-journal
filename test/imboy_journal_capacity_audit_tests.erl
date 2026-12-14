@@ -3,9 +3,9 @@
 
 %% Audit evidence for docs/engineering/CAPACITY-GOVERNANCE-AUDIT.md (2026-12-14).
 %% The first two cases pin the behaviour that ADR-0006 changes, as it still is on
-%% machine v59 whenever the retention policy is disabled (the default). They are a
+%% machine v60 whenever the retention policy is disabled (the default). They are a
 %% record of the problem, not a specification of the fix; the fix is specified by
-%% imboy_journal_retention_tests. The overview case was rewritten for v59: the
+%% imboy_journal_retention_tests. The overview case was rewritten for v60: the
 %% capacity watermark that the audit found missing is now reported.
 %% The lease-scope (1,000,000) and revision-fence (100,000) caps are compile-time
 %% macros and are therefore reproduced in the audit report by a direct run.
@@ -75,7 +75,7 @@ overview_reports_dedup_capacity_test() ->
     ?assertEqual(1, maps:get(partitions, Overview)),
     ?assertEqual([], maps:get(required_consumers, Overview)),
     ?assertEqual(maps:get(max_pending_payload_bytes, S1), maps:get(max_pending_payload_bytes, Overview)),
-    %% v59 adds the watermark the audit found missing.
+    %% v60 adds the watermark the audit found missing.
     ?assertEqual(false, maps:get(retention_enabled, Overview)),
     ?assertEqual(1, maps:get(idempotency_entries, Overview)),
     ?assertEqual(10, maps:get(max_dedup_entries, Overview)),

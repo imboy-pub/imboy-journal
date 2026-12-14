@@ -1,9 +1,9 @@
 # ADR-0006 验收报告 / ADR-0006 acceptance report
 
 - **日期 / Date：** 2026-12-15
-- **分支 / Branch：** `feat/idempotency-capacity-reclaim`（本地提交，未推送 / local commits, not pushed），
-  自 `main` 的 `44816b9` 起；提交清单见 `git log`
-- **范围 / Scope：** 机器 v59 的幂等墓碑、删除见证与围栏退役，对照 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)
+- **分支 / Branch：** `feat/idempotency-capacity-reclaim-v60`（本地提交，未推送 / local commits, not pushed），
+  基于租约上限 v59 的 `d8a3e77`（设计基线 `main` `44816b9`）；提交清单见 `git log`
+- **范围 / Scope：** 机器 v60 的幂等墓碑、删除见证与围栏退役，对照 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)
   第八节的验收清单与文末的实施记录 / the acceptance list in section 8 of ADR-0006 and the implementation record at its end
 - **设计 / Design：** [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)；
   根因审计 / root-cause audit：[CAPACITY-GOVERNANCE-AUDIT](../engineering/CAPACITY-GOVERNANCE-AUDIT.md)；
@@ -13,7 +13,7 @@
 
 ### 1. 结论
 
-1. **本机测试通过。** `rebar3 eunit` 181 例 0 失败，`rebar3 xref` 无告警。其中 ADR-0006 新增 38 例：
+1. **本机测试通过。** `rebar3 eunit` 183 例 0 失败，`rebar3 xref` 无告警。其中 ADR-0006 新增 38 例：
    免集群 28 例（`test/imboy_journal_retention_tests.erl`），真实 Ra 10 例
    （`test/imboy_journal_retention_cluster_tests.erl`，9 例单成员、1 例三成员）。
    另做了一次性滚动升级实测（用单独的 v58 构建打开含升级条目的存储，第 6 节第 5 条），不在 CI 套件里。
@@ -46,7 +46,7 @@
 | 命令 | 结果 |
 |---|---|
 | `rebar3 compile` | 通过 |
-| `rebar3 eunit` | **181 tests, 0 failures**（56.4 秒） |
+| `rebar3 eunit` | **183 tests, 0 failures**（55.1 秒） |
 | `rebar3 xref` | 无输出，无告警 |
 | `rebar3 eunit --module=imboy_journal_retention_tests` | 28 tests, 0 failures |
 | `rebar3 eunit --module=imboy_journal_retention_cluster_tests` | 10 tests, 0 failures（约 30 秒） |
@@ -71,7 +71,7 @@
 | 7 | S2C 删除见证关联 | `retention_tests`：`witness_waits_for_its_source_body_and_for_live_delete_events`、`c2c_message_witness_and_delete_retire_in_order`、`c2g_message_witness_and_delete_retire_in_order`；`cluster_tests`：`c2c_and_delete_lanes…` | 直接 | 源正文未回收时不退役（`reclaim_skipped_body_live`）；仍有存活删除事件引用时不退役（`reclaim_skipped_witness_referenced`）；引用释放且窗口到期后退役。真实机器上见证与引用由公开接口产生。两条完整生命周期用例里，见证退役后对该源消息的删除命令真实执行并答 `delete_source_witness_unavailable`（单聊与群聊各一次），随后在库的删除事件墓碑也退役 |
 | 8 | 滞后的消费方 checkpoint | `retention_tests`：`lagging_consumer_keeps_tombstone_until_it_catches_up`、`fresh_tombstone_waits_for_checkpoint_and_horizon`；`cluster_tests`：`lagging_consumer_keeps_its_tombstone_until_it_catches_up`；第 5 节浸泡 | 直接 | 真实 Ra：时限已过而正文仍可重放，墓碑不退役，重发仍答 `duplicate`；消费方追平后退役，重发 `request_expired`，`read_partition_page` 答 `{sequence_reclaimed, 1}`。浸泡里消费方停摆 1,800 秒 |
 | 9 | Leader 切换 | `cluster_tests`：`leader_transfer_and_leader_crash_keep_retention_state`；`retention_tests`：`leader_clock_regression_deletes_nothing` | **部分** | 三成员真实 Ra：主动转让 leadership 之后 `overview` 与转让前相同，已退役的请求仍 `request_expired`，已受理的仍 `duplicate`，新 leader 的 tick 继续回收；再停掉 leader 节点，选出新 leader，计数不变，回收继续。**缺口**：新 leader 时钟落后只在机器级用显式时间验证，没有在真实集群上拨动时钟 |
-| 10 | 快照恢复 | `cluster_tests`：`snapshot_restart_preserves_retention_state`、`previous_release_store_reopens`；`retention_tests`：`old_log_entries_and_old_snapshots_add_no_new_state`、`disabling_the_policy_restores_v58_behaviour` | 直接 | 快照并压缩之后日志只剩快照；重启后幂等表、水位、策略、`idempotency_reclaimed` 与重启前逐项相等，已退役的仍 `request_expired`，在库的 `duplicate`，回收继续。v58 日志条目由 v59 重放得到与 v58 逐项相同的状态，不产生新键。`test/fixtures/v58/` 的两份存储由 v58 构建写出（生成脚本 `test/upgrade/previous_store.escript`）：只有日志的一份和“快照 + 日志”的一份，v59 重开时追加升级条目（`machine_versions` 分别为 `[{15,59},{1,58},{0,0}]` 与 `[{21,59},{15,58}]`），旧请求全部 `duplicate`，序号接续，启用策略后补建并退役全部存量墓碑（日志夹具 12 条，快照夹具 17 条）。v58 成员遇到 v59 升级条目的行为另用 v58 构建实测（第 6 节第 5 条） |
+| 10 | 快照恢复 | `cluster_tests`：`snapshot_restart_preserves_retention_state`、`previous_release_store_reopens`；`retention_tests`：`old_log_entries_and_old_snapshots_add_no_new_state`、`disabling_the_policy_restores_v58_behaviour` | 直接 | 快照并压缩之后日志只剩快照；重启后幂等表、水位、策略、`idempotency_reclaimed` 与重启前逐项相等，已退役的仍 `request_expired`，在库的 `duplicate`，回收继续。v58 日志条目由 v60 重放得到与 v58 逐项相同的状态，不产生新键。`test/fixtures/v58/` 的两份存储由 v58 构建写出（生成脚本 `test/upgrade/previous_store.escript`）：只有日志的一份和“快照 + 日志”的一份，v60 重开时追加升级条目（`machine_versions` 分别为 `[{15,60},{1,58},{0,0}]` 与 `[{21,60},{15,58}]`），旧请求全部 `duplicate`，序号接续，启用策略后补建并退役全部存量墓碑（日志夹具 12 条，快照夹具 17 条）。v58 成员遇到 v60 升级条目的行为另用 v58 构建实测（第 6 节第 5 条） |
 | 11 | 强制结束 VM 后恢复 | `cluster_tests`：`vm_halt_after_reclaims_recovers_consistently`、`sigkill_after_reclaims_recovers_consistently` | 直接 | 三次回收之后、一条墓碑在库时，两次运行分别以节点内 `erlang:halt(77)` 和另一进程发 `kill -9`（SIGKILL）结束节点，同一数据目录重新打开：索引、水位、计数、策略与停机前一致，没有墓碑复活，没有重复删除，回收继续。两次都不执行监督树的终止回调 |
 | 12 | 围栏退役与旧版本重放 | `retention_tests`：`only_a_resolved_revision_fence_retires`、`retired_fence_refuses_the_command_with_the_old_revision`、`revision_fence_watermarks` | 直接 | `pending` 的键退役答 `{error, revision_fence_pending}`，键保留；`resolved` 之后可退役，读答 `missing`；旧三元组不再匹配（判定函数 `imboy_journal_fenced_append:matches/3` 返回 `false`）；重复退役答 `ok`；退役后新 revision 可用。命令级重放：围栏退役后带旧三元组的 `append_fenced_event` 答 `{error, revision_precondition_failed}`，状态与分区序号逐项不变；prepare/resolve 新 revision 后同一命令提交。水位 80% `warning`、95% `critical`、满表 `full`，满表时新键被拒且不驱逐。**说明**：围栏退役仍是显式命令，由 Backend 在实体生命周期终点发出（R3 未实施）；对已退役的键 `prepare` 接受任意正 revision，这一点不变 |
 | 13 | PostgreSQL 停机 30 分钟 | 第 5 节浸泡 | **部分** | Journal 级：开启回收后，30 分钟停摆期间持续受理（S1）或撞墙后自动恢复（S2），恢复后追平，无丢失、无重复。**缺口**：Backend 接入与真实 PostgreSQL 的端到端没有做 |
@@ -154,11 +154,12 @@ escript test/soak/retention_soak.escript <lib 目录> <数据目录> <报告文�
 4. **既有重放窗限制了真实用例的观察范围。** 因为同一个 1 小时窗口，这些车道的墓碑与见证最早在 checkpoint
    后 1 小时退役，秒级的真实用例观察不到，只能靠显式时间的机器级用例证明。
 5. **滚动升级行为用 v58 构建实测。** Ra 3.3.0 默认 `machine_upgrade_strategy = all`，leader 只在全体成员都上报
-   机器版本不低于 59 之后才追加 `{machine_version, 58, 59}` 升级条目（`ra_server.erl`）；只要还有 v58 成员在集群里，
-   有效版本停在 58，`set_retention_policy` 等 v59 命令答 `{error, unsupported_command}`。另用单独的 v58 构建
-   （`main` 的 `44816b9`）打开一份含升级条目的 v59 存储：`effective_machine_version` 变为 59，`last_applied`
-   停在快照索引 14，日志已到 22；冻结期间一次写入只进日志、调用超时；换回 v59 重启后该写入被应用，重试得到
-   `duplicate`。原始记录在证据目录的 `rolling-upgrade-probe.txt`。这条不在 CI 套件里，因为套件只含 v59 代码。
+   机器版本不低于 60 之后才追加 `{machine_version, 58, 60}`（或 `{machine_version, 59, 60}`）升级条目（`ra_server.erl`）；
+   只要还有低于 v60 的成员在集群里，有效版本就停在较低值，`set_retention_policy` 等 v60 命令答
+   `{error, unsupported_command}`。另用单独的 v58 构建（`main` 的 `44816b9`）打开一份含更新升级条目的存储
+   （当时容量分支的 v59 存储，Ra 的版本升级路径与 v60 相同）：`effective_machine_version` 变为 59，`last_applied`
+   停在快照索引 14，日志已到 22；冻结期间一次写入只进日志、调用超时；换回该版本重启后该写入被应用，重试得到
+   `duplicate`。原始记录在证据目录的 `rolling-upgrade-probe.txt`。这条不在 CI 套件里，因为套件只含 v60 代码。
 
 ### 7. 没有覆盖的范围
 
@@ -181,7 +182,7 @@ escript test/soak/retention_soak.escript <lib 目录> <数据目录> <报告文�
 2. 与产品确认 S2C 删除的时限，得到 `witness_retention_ms`；它必须不小于 `mutation` 时限加余量。
 3. 确认实施记录里的 P-4：未来容差是 `margin_ms − future_skew_ms`（默认 55 分钟），设计原文是 5 分钟。
 4. 确认 D-2：创建后超过时限仍未被受理的消息会被拒绝，客户端需要处理 `request_expired`。
-5. 全部成员升级到机器 v59、确认 `effective_machine_version` 为 59 之后再下发策略；v58 读不懂 v59 的快照，
+5. 全部成员升级到机器 v60、确认 `effective_machine_version` 为 60 之后再下发策略；v58 读不懂 v60 的快照，
    不能只回退二进制。
 
 操作顺序、指标与告警见运维手册。
@@ -190,7 +191,7 @@ escript test/soak/retention_soak.escript <lib 目录> <数据目录> <报告文�
 
 ### 1. Verdict
 
-1. **The local test run passes.** `rebar3 eunit` ran 181 tests with 0 failures; `rebar3 xref` reports nothing.
+1. **The local test run passes.** `rebar3 eunit` ran 183 tests with 0 failures; `rebar3 xref` reports nothing.
    38 of them are new for ADR-0006: 28 without a cluster (`test/imboy_journal_retention_tests.erl`) and 10 on real Ra
    (`test/imboy_journal_retention_cluster_tests.erl`: 9 single-member, 1 three-member). A one-off rolling-upgrade
    probe (a separate v58 build opening a store with the upgrade entry, section 6 item 5) is not part of the CI suite.
@@ -227,7 +228,7 @@ Run on the tree of the commits this report belongs to (`src/` is unchanged since
 | Command | Result |
 |---|---|
 | `rebar3 compile` | passes |
-| `rebar3 eunit` | **181 tests, 0 failures** (56.4 s) |
+| `rebar3 eunit` | **183 tests, 0 failures** (55.1 s) |
 | `rebar3 xref` | no output, no warning |
 | `rebar3 eunit --module=imboy_journal_retention_tests` | 28 tests, 0 failures |
 | `rebar3 eunit --module=imboy_journal_retention_cluster_tests` | 10 tests, 0 failures (about 30 s) |
@@ -253,7 +254,7 @@ passes and the gap is stated. In the "Cases" column `retention_tests` is `imboy_
 | 7 | S2C delete witness association | `retention_tests`: `witness_waits_for_its_source_body_and_for_live_delete_events`, `c2c_message_witness_and_delete_retire_in_order`, `c2g_message_witness_and_delete_retire_in_order`; `cluster_tests`: `c2c_and_delete_lanes…` | Direct | Not retired while the source body is retained (`reclaim_skipped_body_live`); not retired while a live delete event references it (`reclaim_skipped_witness_referenced`); retired once the reference is released and the window has passed. On the real machine the witness and the reference are created through the public API. In both full-lane cases a delete of that source is executed after the witness retired and answers `delete_source_witness_unavailable` (C2C and C2G once each); the stored delete tombstone also retires afterwards |
 | 8 | Lagging consumer checkpoint | `retention_tests`: `lagging_consumer_keeps_tombstone_until_it_catches_up`, `fresh_tombstone_waits_for_checkpoint_and_horizon`; `cluster_tests`: `lagging_consumer_keeps_its_tombstone_until_it_catches_up`; the soaks in section 5 | Direct | Real Ra: the horizon has passed but the body is still replayable, so the tombstone stays and a retry still gets `duplicate`; once the consumer catches up the tombstone retires, a retry gets `request_expired` and `read_partition_page` answers `{sequence_reclaimed, 1}`. The soaks stalled the consumer for 1,800 s |
 | 9 | Leader change | `cluster_tests`: `leader_transfer_and_leader_crash_keep_retention_state`; `retention_tests`: `leader_clock_regression_deletes_nothing` | **Partial** | Three members, real Ra: after a deliberate leadership transfer `overview` equals the value before it, a retired request still gets `request_expired`, an admitted one still `duplicate`, and the new leader's tick keeps reclaiming; after the leader node is stopped a new leader is elected, the counters are unchanged and reclamation continues. **Gap:** a new leader with a clock behind the old one is verified only at machine level with explicit times, not by moving a clock on a real cluster |
-| 10 | Snapshot restore | `cluster_tests`: `snapshot_restart_preserves_retention_state`, `previous_release_store_reopens`; `retention_tests`: `old_log_entries_and_old_snapshots_add_no_new_state`, `disabling_the_policy_restores_v58_behaviour` | Direct | After a snapshot and compaction the log starts at the snapshot; after the restart the idempotency map, the floor, the policy and `idempotency_reclaimed` equal the values before it, retired requests still get `request_expired`, the live tombstone `duplicate`, and reclamation continues. v58 log entries replayed by v59 give exactly the v58 state with no new key. The two stores under `test/fixtures/v58/` were written by the v58 build (generator `test/upgrade/previous_store.escript`): one holds only a log and one a snapshot followed by log entries; reopening them with v59 appends the upgrade entry (`machine_versions` `[{15,59},{1,58},{0,0}]` and `[{21,59},{15,58}]` respectively), every old request answers `duplicate`, the sequence continues, and enabling the policy backfills and retires all legacy tombstones (12 in the log fixture, 17 in the snapshot fixture). What a v58 member does on seeing the v59 upgrade entry was measured separately with a v58 build (section 6 item 5) |
+| 10 | Snapshot restore | `cluster_tests`: `snapshot_restart_preserves_retention_state`, `previous_release_store_reopens`; `retention_tests`: `old_log_entries_and_old_snapshots_add_no_new_state`, `disabling_the_policy_restores_v58_behaviour` | Direct | After a snapshot and compaction the log starts at the snapshot; after the restart the idempotency map, the floor, the policy and `idempotency_reclaimed` equal the values before it, retired requests still get `request_expired`, the live tombstone `duplicate`, and reclamation continues. v58 log entries replayed by v60 give exactly the v58 state with no new key. The two stores under `test/fixtures/v58/` were written by the v58 build (generator `test/upgrade/previous_store.escript`): one holds only a log and one a snapshot followed by log entries; reopening them with v60 appends the upgrade entry (`machine_versions` `[{15,60},{1,58},{0,0}]` and `[{21,60},{15,58}]` respectively), every old request answers `duplicate`, the sequence continues, and enabling the policy backfills and retires all legacy tombstones (12 in the log fixture, 17 in the snapshot fixture). What a v58 member does on seeing the v60 upgrade entry was measured separately with a v58 build (section 6 item 5) |
 | 11 | Recovery after the VM is killed | `cluster_tests`: `vm_halt_after_reclaims_recovers_consistently`, `sigkill_after_reclaims_recovers_consistently` | Direct | After three retirements and with one tombstone live, two runs end the node respectively with `erlang:halt(77)` inside it and with `kill -9` (SIGKILL) from another process; the same data directory is reopened: index, floor, counters and policy equal the values before the halt, no tombstone came back, nothing was deleted twice, reclamation continues. Neither run executes the supervisor tree's terminate callbacks |
 | 12 | Revision fence retirement and old-version replay | `retention_tests`: `only_a_resolved_revision_fence_retires`, `retired_fence_refuses_the_command_with_the_old_revision`, `revision_fence_watermarks` | Direct | Retiring a `pending` key answers `{error, revision_fence_pending}` and keeps the key; after `resolve` it retires and a read answers `missing`; the old triple no longer matches (the predicate `imboy_journal_fenced_append:matches/3` returns `false`); retiring again answers `ok`; a new revision works after retirement. At the command level: after a fence retired, an `append_fenced_event` carrying the old triple answers `{error, revision_precondition_failed}`, with the state and partition sequence unchanged; after prepare/resolve of a new revision the same command commits. Watermarks: 80% `warning`, 95% `critical`, full `full`; at the cap a new key is refused and nothing is evicted. **Note:** fences still retire only by explicit command, sent by the Backend at the end of an entity's life (R3 is not implemented); `prepare` keeps accepting any positive revision for a retired key |
 | 13 | 30-minute PostgreSQL outage | The soaks in section 5 | **Partial** | Journal level: with reclamation on, a 30-minute outage is absorbed (S1) or recovered from automatically after the wall (S2); the consumer catches up with no loss and no duplicate. **Gap:** no end-to-end run with the Backend and a real PostgreSQL |
@@ -350,14 +351,15 @@ through the pressure band only during the 800 s its table was full).
    earlier than one hour after the checkpoint, so a case that runs in seconds cannot watch it; machine-level cases with
    explicit times stand in.
 5. **The rolling-upgrade behaviour was measured with a v58 build.** Ra 3.3.0 defaults to
-   `machine_upgrade_strategy = all`, so the leader appends the `{machine_version, 58, 59}` upgrade entry only after
-   every member reports machine version 59 or higher (`ra_server.erl`); while a v58 member is in the cluster the
-   effective version stays 58 and v59-only commands such as `set_retention_policy` answer
-   `{error, unsupported_command}`. A separate v58 build (`main` `44816b9`) was also used to open a v59 store holding
-   the upgrade entry: `effective_machine_version` became 59, `last_applied` stayed at snapshot index 14 while the log
-   reached 22, one write made while frozen only reached the log and the call timed out, and after reopening with v59
-   that write was applied and its retry answered `duplicate`. The raw record is `rolling-upgrade-probe.txt` in the
-   evidence directory. It is not in the CI suite because the suite contains v59 code only.
+   `machine_upgrade_strategy = all`, so the leader appends the `{machine_version, 58, 60}` (or `{machine_version, 59, 60}`)
+   upgrade entry only after every member reports machine version 60 or higher (`ra_server.erl`); while a member below v60
+   is in the cluster the effective version stays at that lower value and v60-only commands such as
+   `set_retention_policy` answer `{error, unsupported_command}`. A separate v58 build (`main` `44816b9`) was also used
+   to open a store holding a newer upgrade entry (a v59 store from the retention branch; the Ra version-upgrade path
+   is the same as for v60): `effective_machine_version` became 59, `last_applied` stayed at snapshot index 14 while the
+   log reached 22, one write made while frozen only reached the log and the call timed out, and after reopening with
+   that version the write was applied and its retry answered `duplicate`. The raw record is `rolling-upgrade-probe.txt`
+   in the evidence directory. It is not in the CI suite because the suite contains v60 code only.
 
 ### 7. What is not covered
 
@@ -385,7 +387,7 @@ The retention policy is disabled by default. Before enabling it:
    default); the design text says 5 minutes.
 4. D-2 is confirmed: a message created more than one horizon ago and still not admitted is refused, and the client has to
    handle `request_expired`.
-5. Every member runs machine v59 and `effective_machine_version` is 59 before the policy is set; v58 cannot read a
-   v59 snapshot, so reverting the binary alone is not possible.
+5. Every member runs machine v60 and `effective_machine_version` is 60 before the policy is set; v58 cannot read a
+   v60 snapshot, so reverting the binary alone is not possible.
 
 The operating sequence, the metrics and the alerts are in the operations guide.

@@ -27,7 +27,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 59).
+-define(MACHINE_VERSION, 60).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -189,7 +189,7 @@ apply(#{machine_version := V} = Meta, {cs_conversation_replay, Request, Proof, R
     cs_conversation_replay(Meta, Request, Proof, ReplyTo, Ref, State);
 apply(#{machine_version := V, system_time := Now} = Meta,
       {cs_legacy_reservation, Tenant, Scope, {reserve_batch, _, Ids} = Operation}, State)
-  when V >= 59, is_integer(Now), Now > 0, is_list(Ids), length(Ids) =< 128 ->
+  when V >= 60, is_integer(Now), Now > 0, is_list(Ids), length(Ids) =< 128 ->
     %% New cutover reservations join the retention index with their own reservation time.
     Seen = maps:get(idempotency, State),
     {Next, Entry} = imboy_journal_cs_legacy:apply(Tenant, Scope, Operation, State),
@@ -790,7 +790,7 @@ apply(#{machine_version := V, system_time := Now, index := Index} = Meta, reclai
 %% the authoritative state exclusively through this replicated command.
 apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
       {reclaim_expired_idempotency, Limit}, State)
-  when V >= 59, is_integer(Now), Now > 0, is_integer(Limit), Limit > 0 ->
+  when V >= 60, is_integer(Now), Now > 0, is_integer(Limit), Limit > 0 ->
     case Limit > imboy_journal_retention:max_reclaim_limit() of
         true -> {State, {error, invalid_reclaim_limit}};
         false ->
@@ -800,7 +800,7 @@ apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
                 false -> {Next, {ok, 0}}
             end
     end;
-apply(#{machine_version := V} = Meta, {set_retention_policy, Policy}, State) when V >= 59 ->
+apply(#{machine_version := V} = Meta, {set_retention_policy, Policy}, State) when V >= 60 ->
     case imboy_journal_retention:set_policy(Policy, maps:get(system_time, Meta, 0), State) of
         {ok, Next, _Restarted} -> control_result(Meta, {Next, ok});
         {error, _} = Error -> {State, Error}
@@ -3331,7 +3331,7 @@ rtc_remove_metadata({_Seq, Id, Key, Position}, State) ->
 append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, State0) ->
     %% ADR-0006 1.6: at the critical watermark one bounded reclaim step runs before
     %% the capacity gate, so expired entries free capacity instead of waiting for a tick.
-    State = case Version >= 59 andalso imboy_journal_retention:critical(State0) of
+    State = case Version >= 60 andalso imboy_journal_retention:critical(State0) of
                 true -> element(1, imboy_journal_retention:reclaim(Meta, 256, State0));
                 false -> State0
             end,
@@ -3359,7 +3359,7 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
         {false, false, _, _} ->
             {State, {error, {capacity_exceeded, payload_bytes}}};
         {false, true, {rejected, _}, _} ->
-            Rejected = case Version >= 59 of
+            Rejected = case Version >= 60 of
                            true -> imboy_journal_retention:bump_rejected(Class, State);
                            false -> State
                        end,
@@ -3421,7 +3421,7 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
             end,
             %% ADR-0006: the fresh tombstone joins the retention index and keeps the
             %% links that its later retirement has to release with it.
-            Tracked = case Version >= 59 of
+            Tracked = case Version >= 60 of
                           true ->
                               imboy_journal_retention:tracked(Meta#{machine_version => Version}, Event,
                                                                   Class, {EventId, IdemKey, Partition, Seq},

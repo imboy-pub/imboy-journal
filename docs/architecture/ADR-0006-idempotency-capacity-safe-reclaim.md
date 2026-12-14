@@ -1,13 +1,16 @@
 # ADR-0006 幂等墓碑与围栏的容量安全回收 / Safe capacity reclamation for idempotency tombstones and fences
 
-> 状态：**已按本设计在 Journal 机器 v59 实现，待属主验收与合并；Backend 一侧未动。** 设计基线 Journal `44816b9`
-> （机器 v58）、Backend `9ceac174d`。实现与设计的差异、被实测更正的数字见文末[实施记录](#实施记录--implementation-record)，
+> 状态：**已按本设计在 Journal 机器 v60 实现，待属主验收与合并；Backend 一侧未动。** 设计基线 Journal `44816b9`
+> （机器 v58）、Backend `9ceac174d`。机器版本 59 已由普通租约上限 2040 秒占用（`d8a3e77`），
+> 本设计在 v60 落地。实现与设计的差异、被实测更正的数字见文末[实施记录](#实施记录--implementation-record)，
 > 证据见[验收报告](../testing/ADR-0006-acceptance-report.md)。
 > 事实依据见 [容量审计](../engineering/CAPACITY-GOVERNANCE-AUDIT.md)。本文延续 ADR-0004 的待办
 > "Dedup tombstone 容量上限和后续安全治理"与 ADR-0005 的"墓碑压缩必须连同见证及重试合同共同设计"。
 >
-> Status: **Implemented in the Journal machine v59 as designed, awaiting the owner's acceptance and merge;
-> the Backend side is untouched.** Design baseline Journal `44816b9` (machine v58), Backend `9ceac174d`.
+> Status: **Implemented in the Journal machine v60 as designed, awaiting the owner's acceptance and merge;
+> the Backend side is untouched.** Design baseline Journal `44816b9` (machine v58), Backend `9ceac174d`;
+> machine version 59 is already taken by the ordinary lease ceiling of 2040 s (`d8a3e77`), so this design
+> lands at v60.
 > Deviations from the design and numbers corrected by measurement are in the
 > [implementation record](#实施记录--implementation-record) at the end; the evidence is in the
 > [acceptance report](../testing/ADR-0006-acceptance-report.md).
@@ -62,7 +65,7 @@
 
 #### 1.1 保留类别与默认时限
 
-每条 v59 起写入的墓碑归入一个类别，类别在受理时由命令与墓碑形状确定。时限从 Ra 受理时刻起算，
+每条 v60 起写入的墓碑归入一个类别，类别在受理时由命令与墓碑形状确定。时限从 Ra 受理时刻起算，
 沿用 `wal_machine.erl:3413` 的既定原则：与客户端时间戳无关。
 
 | 类别 | 车道 | 默认时限 | 依据 |
@@ -77,7 +80,7 @@
 | `fenced` | 通用 fenced 事件与其回执 | 7 天 | 回执查询窗口；流量小 |
 | `cs` | 客服会话回执、坐席回执、widget 回执 | 7 天 | 同上 |
 | `enterprise` | `enterprise_source_v51` | 24 小时 | nonce 窗口 5 分钟，另有 authority revision 守卫 |
-| `legacy` | v59 之前写入的全部墓碑，以及客服切换预占墓碑 | 升级时刻起 30 天 | 它们没有自己的受理时间，或受理时间早于升级 |
+| `legacy` | v60 之前写入的全部墓碑，以及客服切换预占墓碑 | 升级时刻起 30 天 | 它们没有自己的受理时间，或受理时间早于升级 |
 
 所有时限另加余量 `margin_ms`，默认 1 小时，用于吸收换主后的时钟倒退。
 
@@ -89,11 +92,11 @@
 | `idem_links` | map，`EventId => 关联索引的键` | 该事件在 `c2c_wire_ack_targets`、`delete_source_witnesses` 里的键；没有关联记录的事件不占条目 |
 | `idem_reclaim_floor` | 整数 | 单调时间水位 |
 | `retention_policy` | map | 保留策略，只经 Ra 命令修改 |
-| `retention_upgrade_time` | 整数 | v59 升级命令的 `system_time` |
+| `retention_upgrade_time` | 整数 | v60 升级命令的 `system_time` |
 | `capacity_counters` | map | 被拒、已回收、跳过、时钟倒退、无时间戳追加的计数 |
 
 现有墓碑形状一个都不改。存量形状在 12 处以上被模式匹配，改形状的回归面远大于收益。
-新增键在旧快照里缺省为空，v58 的快照可以被 v59 直接读入。
+新增键在旧快照里缺省为空，v58 的快照可以被 v60 直接读入。
 
 #### 1.3 退役判定
 
@@ -184,9 +187,9 @@
 
 v58 的墓碑没有退役索引项，也没有可以直接使用的受理时间。规则：
 
-1. v59 的升级命令 `{machine_version, 58, 59}` 到来时，把其 `Meta.system_time` 记为 `retention_upgrade_time`。
+1. v60 的升级命令 `{machine_version, 58, 60}` 到来时，把其 `Meta.system_time` 记为 `retention_upgrade_time`。
    Ra 在最高支持版本高于生效版本时提出带 `ts` 的 noop（`ra_server.erl:4266–4283`），升级命令的时间取自它
-   （`ra_server.erl:3422`），所以这个时刻是复制的、确定的。以 v59 代码打开 v58 快照时走的也是这条路。
+   （`ra_server.erl:3422`），所以这个时刻是复制的、确定的。以 v60 代码打开 v58 快照时走的也是这条路。
    若该命令没有时间，则取其后第一条带时间的命令。
 2. 存量墓碑在首次回收命令时按批补建索引项，`RetireAt = retention_upgrade_time + 类别时限 + margin`。
    类别由墓碑形状推断；自身带时间的 guarded 形状用其自己的时间。
@@ -304,10 +307,10 @@ Journal 没有指标导出模块。Backend 需要定期读取 `imboy_journal:ove
 | 崩溃恢复 | 回收命令是一条日志条目：要么被应用要么没有，不存在"删了一半"的状态 |
 | 快照成本 | 幂等表满表约 423 MB，本机测得一次交接复制约 0.19 秒；默认上限的在库事件部分最多约 103 MB、约 0.04 秒。新增索引按实测每条 120 字节计，满表约增加 28%。真实集群上的停顿需要在测试阶段测量 |
 
-**升级与降级限制。** v58 的节点看到 v59 的升级 noop 后会停止应用后续条目，直到以新代码重启
-（`ra_server.erl` 对未知机器版本的处理），所以滚动升级期间全部成员必须尽快运行 v59。
-反向不行：v58 的节点读不懂 v59 的快照。关闭保留策略能让行为回到 v58，但不能把二进制直接降级；
-回滚必须恢复到 v59 之前的快照。
+**升级与降级限制。** v58 的节点看到 v60 的升级 noop 后会停止应用后续条目，直到以新代码重启
+（`ra_server.erl` 对未知机器版本的处理），所以滚动升级期间全部成员必须尽快运行 v60。
+反向不行：v58 的节点读不懂 v60 的快照。关闭保留策略能让行为回到 v58，但不能把二进制直接降级；
+回滚必须恢复到 v60 之前的快照。
 
 ### 八、测试计划
 
@@ -335,7 +338,7 @@ Journal 没有指标导出模块。Backend 需要定期读取 `imboy_journal:ove
 
 ### 九、发布与回滚
 
-1. Journal 合入机器 v59，保留策略默认关闭。此时行为与 v58 一致，只多了 `overview` 字段。
+1. Journal 合入机器 v60，保留策略默认关闭。此时行为与 v58 一致，只多了 `overview` 字段。
 2. Backend 读取并暴露新的 `overview` 字段；各追加调用点带上 `request_time_ms`；处理
    `request_expired` 等新错误码。
 3. 观察 `untimed_appends` 归零后，经 Ra 命令 `{set_retention_policy, …}` 启用回收，先把 `untimed`
@@ -423,7 +426,7 @@ are unrelated to capacity.
 
 #### 1.1 Retention classes and default horizons
 
-Every tombstone written from v59 on belongs to a class, determined at admission from the command and the
+Every tombstone written from v60 on belongs to a class, determined at admission from the command and the
 tombstone shape. The horizon starts at Ra admission, following the existing principle at
 `wal_machine.erl:3413`: it is independent of client timestamps.
 
@@ -439,7 +442,7 @@ tombstone shape. The horizon starts at Ra admission, following the existing prin
 | `fenced` | generic fenced events and their receipts | 7 d | the receipt query window; low volume |
 | `cs` | customer-service conversation, seat and widget receipts | 7 d | same |
 | `enterprise` | `enterprise_source_v51` | 24 h | the nonce window is 5 minutes and authority revisions guard as well |
-| `legacy` | every tombstone written before v59, and the customer-service cutover reservations | 30 days from the upgrade time | they have no admission time of their own, or were admitted before the upgrade |
+| `legacy` | every tombstone written before v60, and the customer-service cutover reservations | 30 days from the upgrade time | they have no admission time of their own, or were admitted before the upgrade |
 
 A margin `margin_ms`, default 1 hour, is added to every horizon to absorb a clock step backwards after a
 leader change.
@@ -452,12 +455,12 @@ leader change.
 | `idem_links` | map, `EventId => keys of associated indexes` | the event's keys in `c2c_wire_ack_targets` and `delete_source_witnesses`; events without associated records take no entry |
 | `idem_reclaim_floor` | integer | monotonic time floor |
 | `retention_policy` | map | the retention policy, modified only through a Ra command |
-| `retention_upgrade_time` | integer | the `system_time` of the v59 upgrade command |
+| `retention_upgrade_time` | integer | the `system_time` of the v60 upgrade command |
 | `capacity_counters` | map | rejections, reclamation, skips, clock regressions, appends without a request time |
 
 No existing tombstone shape changes. The existing shapes are pattern-matched in more than twelve places, so
 changing them has a far larger regression surface than benefit. New keys default to empty in an old snapshot,
-so a v58 snapshot is read by v59 as it is.
+so a v58 snapshot is read by v60 as it is.
 
 #### 1.3 Retirement predicate
 
@@ -565,10 +568,10 @@ with `allow`, and to switch to `reject` once every Backend call site carries the
 
 Tombstones written by v58 have no index entry and no readily usable admission time. The rule:
 
-1. When the v59 upgrade command `{machine_version, 58, 59}` arrives, record its `Meta.system_time` as
+1. When the v60 upgrade command `{machine_version, 58, 60}` arrives, record its `Meta.system_time` as
    `retention_upgrade_time`. Ra proposes a `noop` carrying `ts` when the highest supported version is above
    the effective one (`ra_server.erl:4266–4283`), and the upgrade command takes its time from it
-   (`ra_server.erl:3422`), so this moment is replicated and deterministic. Opening a v58 snapshot with v59
+   (`ra_server.erl:3422`), so this moment is replicated and deterministic. Opening a v58 snapshot with v60
    code takes the same path. If the command has no time, take the first later command that has one.
 2. Existing tombstones get their index entries in batches during the first reclamation commands, with
    `RetireAt = retention_upgrade_time + the class horizon + margin`. The class is inferred from the tombstone
@@ -700,11 +703,11 @@ expose it to Prometheus; that is a Backend change. Suggested alerts:
 | Crash recovery | a reclaim command is one log entry: it is either applied or not; there is no half-deleted state |
 | Snapshot cost | about 423 MB for a full idempotency map, copied in about 0.19 s on the test machine; the live events allowed by the default `max_events` add at most about 103 MB and about 0.04 s. The new index adds about 28% for a full table at the measured 120 bytes per entry. The pause on a real cluster is to be measured in the test stage |
 
-**Upgrade and downgrade limits.** A v58 node stops applying further entries once it sees the v59 upgrade noop,
+**Upgrade and downgrade limits.** A v58 node stops applying further entries once it sees the v60 upgrade noop,
 until it is restarted with the new code (Ra's handling of an unknown machine version in `ra_server.erl`), so
-every member must move to v59 promptly during a rolling upgrade. The reverse is not possible: a v58 node cannot
-read a v59 snapshot. Disabling the retention policy restores v58 behaviour but does not allow a binary
-downgrade; a rollback must restore a snapshot from before v59.
+every member must move to v60 promptly during a rolling upgrade. The reverse is not possible: a v58 node cannot
+read a v60 snapshot. Disabling the retention policy restores v58 behaviour but does not allow a binary
+downgrade; a rollback must restore a snapshot from before v60.
 
 ### 8. Test plan
 
@@ -733,7 +736,7 @@ rewritten against the new contract one by one, not deleted.
 
 ### 9. Rollout and rollback
 
-1. Journal merges machine v59 with the retention policy disabled by default. Behaviour is that of v58; only
+1. Journal merges machine v60 with the retention policy disabled by default. Behaviour is that of v58; only
    the `overview` fields are added.
 2. The Backend reads and exposes the new `overview` fields; every append call site carries `request_time_ms`;
    the new error codes such as `request_expired` are handled.
@@ -773,7 +776,7 @@ rewritten against the new contract one by one, not deleted.
 
 ## 实施记录 / Implementation record
 
-本节记录机器 v59 的实现相对上文设计的差异，以及被实测更正的数字。判定逻辑在 `src/imboy_journal_retention.erl`
+本节记录机器 v60 的实现相对上文设计的差异，以及被实测更正的数字。判定逻辑在 `src/imboy_journal_retention.erl`
 （纯函数，只读复制状态与命令自带的 `system_time`），接线在 `src/imboy_journal_wal_machine.erl`。
 保留策略默认关闭；关闭时不产生任何索引项，行为与 v58 一致。
 
@@ -792,7 +795,7 @@ rewritten against the new contract one by one, not deleted.
 
 | 编号 | 设计 | 实现 | 原因 |
 |---|---|---|---|
-| P-1 | 1.2 索引元素 `{RetireAt, IdemKey}`；`retention_upgrade_time` 取自版本升级命令 | 元素 `{RetireAt, idem \| witness, Key}`，见证与墓碑共用一个索引；`idem_epoch_time` 取自**启用策略的命令** | 策略显式启用。升级到 v59 本身不改变行为，所以纪元不能取在升级命令上 |
+| P-1 | 1.2 索引元素 `{RetireAt, IdemKey}`；`retention_upgrade_time` 取自版本升级命令 | 元素 `{RetireAt, idem \| witness, Key}`，见证与墓碑共用一个索引；`idem_epoch_time` 取自**启用策略的命令** | 策略显式启用。升级到 v60 本身不改变行为，所以纪元不能取在升级命令上 |
 | P-2 | 1.8 存量在首次回收命令时按批补建索引 | 每条回收命令（每个 tick）补一个桶。桶数按存量条数自适应，约 15,625 条一桶，最多 64 桶；空表不补建；补建完成前不退役任何条目；`horizons_ms`、`margin_ms`、`witness_retention_ms` 任一变更时清空索引并以该命令的时间重新开始 | 实测一次建满 100 万条的 `gb_sets` 索引约 5 秒（按 20 万条 741 毫秒推算），单条命令不可接受；固定 64 桶又让小表在启用后白等一分钟 |
 | P-3 | 1.5 重查间隔是常量 | 策略项 `recheck_interval_ms`，默认 60000，范围 1000 毫秒到 1 天；变更它不重排索引 | 真实集群用例等不了 60 秒。默认值不变 |
 | P-4 | 1.7 未来容差是 `future_skew`（5 分钟） | 未来容差 = `margin_ms − future_skew_ms`，默认 55 分钟 | `request_time_ms` 来自客户端时钟，快几分钟的手机不该发不出消息。充分性证明只要求容差小于余量。**待属主确认** |
@@ -855,7 +858,7 @@ rewritten against the new contract one by one, not deleted.
 
 ### English
 
-This section records how the machine v59 implementation differs from the design above, and the numbers
+This section records how the machine v60 implementation differs from the design above, and the numbers
 that measurement corrected. The decisions are pure functions in `src/imboy_journal_retention.erl` over the
 replicated state and the command's own `system_time`; the wiring is in `src/imboy_journal_wal_machine.erl`.
 The policy is disabled by default, and while it is disabled no index entry is created and behaviour equals v58.
@@ -873,7 +876,7 @@ the end of an entity's life.
 
 | No. | Design | Implementation | Why |
 |---|---|---|---|
-| P-1 | 1.2 index elements `{RetireAt, IdemKey}`; `retention_upgrade_time` from the version upgrade command | elements `{RetireAt, idem \| witness, Key}`, one index for tombstones and witnesses; `idem_epoch_time` from **the command that enables the policy** | The policy is enabled explicitly. Upgrading to v59 changes nothing, so the epoch cannot be the upgrade command |
+| P-1 | 1.2 index elements `{RetireAt, IdemKey}`; `retention_upgrade_time` from the version upgrade command | elements `{RetireAt, idem \| witness, Key}`, one index for tombstones and witnesses; `idem_epoch_time` from **the command that enables the policy** | The policy is enabled explicitly. Upgrading to v60 changes nothing, so the epoch cannot be the upgrade command |
 | P-2 | 1.8 legacy entries indexed in batches by the first reclaim command | one bucket per reclaim command (per tick). The bucket count follows the table size, about 15,625 entries per bucket and at most 64; an empty table skips the pass; nothing retires until the pass completes; a change to `horizons_ms`, `margin_ms` or `witness_retention_ms` empties the index and restarts from that command's time | building a full 1,000,000-entry `gb_sets` index takes about 5 s (741 ms measured at 200,000), too long for one command; a fixed 64 buckets made a small table wait a minute for nothing |
 | P-3 | 1.5 a constant recheck interval | the policy item `recheck_interval_ms`, default 60000, range 1000 ms to 1 day; changing it does not reschedule the index | real-cluster cases cannot wait 60 s. The default is unchanged |
 | P-4 | 1.7 the future tolerance is `future_skew` (5 minutes) | tolerance = `margin_ms − future_skew_ms`, 55 minutes by default | `request_time_ms` comes from client clocks and a phone a few minutes fast must still be able to send. The sufficiency proof only needs the tolerance below the margin. **For the owner to confirm** |

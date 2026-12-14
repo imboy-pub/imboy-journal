@@ -1,10 +1,10 @@
 # 幂等保留运维手册 / Idempotency retention operations
 
-> 适用 Journal 机器 v59。设计与证明见 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)，
+> 适用 Journal 机器 v60。设计与证明见 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)，
 > 接口见 [API 参考](../api/API.md) 的"幂等保留与容量回收"，实测数字见
 > [验收报告](../testing/ADR-0006-acceptance-report.md)。
 >
-> Applies to Journal machine v59. Design and proof are in
+> Applies to Journal machine v60. Design and proof are in
 > [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md), the interface is in the
 > [API reference](../api/API.md) under "Idempotency retention and capacity reclamation", and measured values
 > are in the [acceptance report](../testing/ADR-0006-acceptance-report.md).
@@ -80,7 +80,7 @@ Journal 不导出指标。Backend 定期读取 `imboy_journal:overview/0`，把�
 
 ### 5. 启用顺序
 
-1. 全部成员运行机器 v59（见第 6 节）。策略保持关闭，确认第 3 节的字段已经采集。
+1. 全部成员运行机器 v60（见第 6 节）。策略保持关闭，确认第 3 节的字段已经采集。
 2. Backend 给每个会写幂等表的调用点带上 `request_time_ms`，并处理 `request_expired`、
    `request_time_in_future`、`request_time_required`。观察 `untimed_appends` 停止增长。
 3. 与产品确认 S2C 删除的时限，得到 `witness_retention_ms`。它必须不小于 `mutation` 时限加余量，否则策略被拒。
@@ -107,22 +107,23 @@ Journal 不导出指标。Backend 定期读取 `imboy_journal:overview/0`，把�
 
 - 旧快照、旧日志：v58 及更早的快照可以直接读入，缺少的新键取缺省值；v58 及更早的日志条目按原有子句重放，
   不产生索引项。
-- 回收命令与策略命令只在有效机器版本不低于 59 时生效。在此之前（例如集群里还有成员运行 v58），
+- 机器版本 59 已用于普通租约上限 2040 秒（`d8a3e77`）；本手册的容量回收集成在它之上，从有效机器版本 60 开始生效。
+- 回收命令与策略命令只在有效机器版本不低于 60 时生效。在此之前（例如集群里还有成员运行 v58 或 v59），
   `set_retention_policy` 在回复里答 `{error, unsupported_command}`，状态不变。
-- 滚动升级（三成员 v58 → v59）：
-  - Ra 3.3.0 默认 `machine_upgrade_strategy = all`。leader 只有在集群里**所有**成员都上报机器版本不低于 59 之后，
-    才会追加 `{machine_version, 58, 59}` 升级条目并切到 v59 语义（`ra_server.erl` 的
+- 滚动升级（三成员 v58 → v60；若此前已发布 v59 租约版本，则为 v59 → v60）：
+  - Ra 3.3.0 默认 `machine_upgrade_strategy = all`。leader 只有在集群里**所有**成员都上报机器版本不低于 60 之后，
+    才会追加 `{machine_version, 58, 60}` 或 `{machine_version, 59, 60}` 升级条目并切到 v60 语义（`ra_server.erl` 的
     `get_max_supported_machine_version/1` 取全体成员支持版本的最小值；leader 的 tick 会重新询问版本落后的成员）。
-    只要还有 v58 成员在集群里，有效版本就停在 58，命令照 v58 语义应用：逐个把成员重启为 v59，**全部成员运行 v59
+    只要还有成员运行低于 60 的版本，有效版本就停在较低值，命令照原语义应用：逐个把成员重启为 v60，**全部成员运行 v60
     且升级生效之后**再启用保留策略。
-  - 确认方式：`ra:member_overview(Server, Timeout)` 的 `effective_machine_version` 为 59
+  - 确认方式：`ra:member_overview(Server, Timeout)` 的 `effective_machine_version` 为 60
     （`imboy_journal:overview/0` 不输出该字段）；或 `set_retention_policy` 的回复不再是 `unsupported_command`。
-  - 如果 v58 成员因故收到了 v59 的升级条目（例如它下线期间集群完成了升级，或把策略改成了 `quorum`），
-    Ra 会把它的有效版本置为 59 并停止应用该条目之后的任何条目：状态冻结在升级条目之前，写入只进日志、调用超时，
-    直到以 v59 代码重启后从日志追平（`ra_server.erl`："unknown machine version ... cannot apply any further
-    entries"）。v59 成员也不会向机器版本仍为 58 的节点发 v59 快照（`ra_server_proc.erl` 的 `send_snapshots`），
-    所以落后的 v58 成员必须先升级。实测见验收报告第 6 节第 5 条。
-- 不能二进制降级：v58 读不懂 v59 的快照。回退二进制必须同时恢复到 v59 之前的快照与日志。
+  - 如果低于 v60 的成员因故收到了 v60 的升级条目（例如它下线期间集群完成了升级，或把策略改成了 `quorum`），
+    Ra 会把它的有效版本置为 60 并停止应用该条目之后的任何条目：状态冻结在升级条目之前，写入只进日志、调用超时，
+    直到以 v60 代码重启后从日志追平（`ra_server.erl`："unknown machine version ... cannot apply any further
+    entries"）。v60 成员也不会向机器版本低于 60 的节点发 v60 快照（`ra_server_proc.erl` 的 `send_snapshots`），
+    所以落后的成员必须先升级。Ra 层的滚动升级行为用 v58 构建打开一份含更新升级条目的存储实测过，见验收报告第 6 节第 5 条。
+- 不能二进制降级：v58/v59 读不懂 v60 的快照。回退二进制必须同时恢复到 v60 之前的快照与日志。
 - 快照大小：满表时幂等表约 423 MB，退役索引另加约 120 MB。真实集群满表时的快照停顿**尚未测量**。
 - 崩溃恢复：一次回收是一条日志条目，要么被应用要么没有，不存在删了一半的状态。
 
@@ -215,7 +216,7 @@ Journal does not export metrics. The Backend reads `imboy_journal:overview/0` pe
 
 ### 5. Enabling sequence
 
-1. Every member runs machine v59 (see section 6). Keep the policy off and confirm the fields of section 3 are collected.
+1. Every member runs machine v60 (see section 6). Keep the policy off and confirm the fields of section 3 are collected.
 2. The Backend stamps `request_time_ms` at every call site that writes an idempotency entry and handles
    `request_expired`, `request_time_in_future` and `request_time_required`. Watch `untimed_appends` stop growing.
 3. Agree the S2C delete time limit with the product owner to get `witness_retention_ms`. It must be at least the
@@ -245,27 +246,31 @@ Journal does not export metrics. The Backend reads `imboy_journal:overview/0` pe
 
 - Old snapshots and logs: a v58 or earlier snapshot is read directly and the missing keys take their defaults;
   v58 or earlier log entries replay through their original clauses and create no index entry.
-- The reclaim and policy commands take effect only when the effective machine version is at least 59. Before that
-  (for example while a member still runs v58), `set_retention_policy` answers `{error, unsupported_command}` in its
-  reply and changes nothing.
-- Rolling upgrade (three members, v58 → v59):
-  - Ra 3.3.0 defaults to `machine_upgrade_strategy = all`. The leader appends the `{machine_version, 58, 59}`
-    upgrade entry and switches to v59 semantics only once **every** member in the cluster reports machine version 59
-    or higher (`ra_server.erl`, `get_max_supported_machine_version/1`, takes the minimum supported version over all
-    members; the leader's tick asks again about peers whose version is behind). While a v58 member is in the cluster
-    the effective version stays 58 and commands keep applying with v58 semantics: restart the members one by one,
-    and enable the retention policy only after every member runs v59 and the upgrade has taken effect.
-  - How to confirm: `effective_machine_version` in `ra:member_overview(Server, Timeout)` is 59
+- Machine version 59 is used by the ordinary lease ceiling of 2040 s (`d8a3e77`); this guide's retention work sits
+  on top of it and takes effect from effective machine version 60.
+- The reclaim and policy commands take effect only when the effective machine version is at least 60. Before that
+  (for example while a member still runs v58 or v59), `set_retention_policy` answers `{error, unsupported_command}`
+  in its reply and changes nothing.
+- Rolling upgrade (three members, v58 → v60; or v59 → v60 when the v59 lease release is already deployed):
+  - Ra 3.3.0 defaults to `machine_upgrade_strategy = all`. The leader appends the `{machine_version, 58, 60}` or
+    `{machine_version, 59, 60}` upgrade entry and switches to v60 semantics only once **every** member in the cluster
+    reports machine version 60 or higher (`ra_server.erl`, `get_max_supported_machine_version/1`, takes the minimum
+    supported version over all members; the leader's tick asks again about peers whose version is behind). While any
+    member runs a version below 60 the effective version stays at that lower value and commands keep applying with its
+    semantics: restart the members one by one, and enable the retention policy only after every member runs v60 and
+    the upgrade has taken effect.
+  - How to confirm: `effective_machine_version` in `ra:member_overview(Server, Timeout)` is 60
     (`imboy_journal:overview/0` does not expose the field); or the reply to `set_retention_policy` is no longer
     `unsupported_command`.
-  - If a v58 member does see the v59 upgrade entry (for example the cluster upgraded while it was down, or the
-    strategy was changed to `quorum`), Ra sets its effective version to 59 and stops applying any entry after it:
+  - If a member below v60 does see the v60 upgrade entry (for example the cluster upgraded while it was down, or the
+    strategy was changed to `quorum`), Ra sets its effective version to 60 and stops applying any entry after it:
     the state freezes before the upgrade entry, writes only reach the log and callers time out, until the member is
-    restarted with v59 code and catches up from the log (`ra_server.erl`, "unknown machine version ... cannot apply
-    any further entries"). A v59 member also does not send a v59 snapshot to a node whose machine version is still
-    58 (`ra_server_proc.erl`, `send_snapshots`), so a lagging v58 member has to be upgraded first. Measured in item
-    5 of section 6 of the acceptance report.
-- No binary downgrade: v58 cannot read a v59 snapshot. Reverting the binary requires restoring a pre-v59 snapshot
+    restarted with v60 code and catches up from the log (`ra_server.erl`, "unknown machine version ... cannot apply
+    any further entries"). A v60 member also does not send a v60 snapshot to a node whose machine version is below
+    60 (`ra_server_proc.erl`, `send_snapshots`), so a lagging member has to be upgraded first. The Ra-level rolling
+    upgrade behaviour was measured with a v58 build opening a store holding a newer upgrade entry; see item 5 of
+    section 6 of the acceptance report.
+- No binary downgrade: v58/v59 cannot read a v60 snapshot. Reverting the binary requires restoring a pre-v60 snapshot
   and log as well.
 - Snapshot size: about 423 MB for a full idempotency table plus about 120 MB for the retirement index. The snapshot
   pause on a real cluster with a full table **has not been measured**.

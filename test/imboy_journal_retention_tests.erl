@@ -823,7 +823,7 @@ revision_fence_watermarks_test() ->
 %%--------------------------------------------------------------------
 
 old_log_entries_and_old_snapshots_add_no_new_state_test() ->
-    %% A v58 log entry replayed by v59 code must produce exactly the v58 state.
+    %% A v58 log entry replayed by v60 code must produce exactly the v58 state.
     S0 = init(#{max_dedup_entries => 1}),
     Old = #{index => 1, term => 1, system_time => ?T0, machine_version => 58},
     {S1, {ok, committed, _, _, 1}} = ?WAL_MACHINE:apply(Old, {append, event(1)}, S0),
@@ -833,7 +833,7 @@ old_log_entries_and_old_snapshots_add_no_new_state_test() ->
     {S2, {error, dedup_capacity_exceeded}} =
         ?WAL_MACHINE:apply(Old#{index := 2, system_time := ?T0 + ?HOUR}, {append, event(2)}, S1),
     ?assertEqual(S1, S2),
-    %% v59 reads that state, reports the wall, and reclaims nothing until told to.
+    %% v60 reads that state, reports the wall, and reclaims nothing until told to.
     ?assertEqual(full, maps:get(idempotency_watermark, ?WAL_MACHINE:overview(S2))),
     ?assertEqual(false, maps:get(retention_enabled, ?WAL_MACHINE:overview(S2))),
     ?assertEqual([], ?WAL_MACHINE:tick(?T0 + 48 * ?HOUR, S2)),

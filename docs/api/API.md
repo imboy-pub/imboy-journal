@@ -55,18 +55,18 @@ Ra files live under `<data_dir>/ra`; the Ra WAL is in its `wal` subdirectory. Us
 | `disk_guard_enabled` | `false` | 启用 Leader 磁盘水位准入 / enable Leader disk admission |
 | `disk_max_bytes` / `disk_min_free_bytes` | `undefined` / `undefined` | 目录预算/最小可用空间，Byte / directory budget and free-space floor |
 
-`max_events`、`max_pending_payload_bytes`、`max_dedup_entries` 和 `max_partitions` 是硬上限。达到上限时拒绝新 durable append；不得回收尚未被所有必要消费者 checkpoint 的正文。幂等墓碑在正文回收后继续保留。默认没有自动过期，`max_dedup_entries` 耗尽后只能人工治理；机器 v59 起可以启用下文的容量安全回收。
+`max_events`、`max_pending_payload_bytes`、`max_dedup_entries` 和 `max_partitions` 是硬上限。达到上限时拒绝新 durable append；不得回收尚未被所有必要消费者 checkpoint 的正文。幂等墓碑在正文回收后继续保留。默认没有自动过期，`max_dedup_entries` 耗尽后只能人工治理；机器 v60 起可以启用下文的容量安全回收。
 
-The event, pending-byte, deduplication-tombstone, and partition limits are hard caps. New durable appends are rejected at a cap; payloads not checkpointed by every required consumer must never be reclaimed. Idempotency tombstones remain after payload reclamation. Expiry is off by default, so an exhausted `max_dedup_entries` needs manual intervention; from machine v59 the safe reclamation below can be enabled.
+The event, pending-byte, deduplication-tombstone, and partition limits are hard caps. New durable appends are rejected at a cap; payloads not checkpointed by every required consumer must never be reclaimed. Idempotency tombstones remain after payload reclamation. Expiry is off by default, so an exhausted `max_dedup_entries` needs manual intervention; from machine v60 the safe reclamation below can be enabled.
 
 ### 幂等保留与容量回收 / Idempotency retention and capacity reclamation
 
-机器 v59 起可以启用幂等墓碑与删除见证的容量安全回收。策略默认关闭；关闭时行为与之前完全一致，只多了下文的
+机器 v60 起可以启用幂等墓碑与删除见证的容量安全回收。策略默认关闭；关闭时行为与之前完全一致，只多了下文的
 `overview` 字段。一条墓碑只在它的类别时限加余量到期、正文已被全部必需消费者回收之后，才由一条复制命令删除；
 删除它的同一条命令也删除它的 `event_ids`、线别名与群动作目标。设计与充分性证明见
 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)，差异与实测见该文末尾的实施记录。
 
-From machine v59 the capacity-safe reclamation of idempotency tombstones and delete witnesses can be enabled.
+From machine v60 the capacity-safe reclamation of idempotency tombstones and delete witnesses can be enabled.
 The policy is off by default, and while it is off behaviour is unchanged apart from the `overview` fields below.
 A tombstone is removed by one replicated command only after its class horizon plus margin has passed and its
 body has been reclaimed for every required consumer; the same command removes its `event_ids` entry, its wire

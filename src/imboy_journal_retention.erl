@@ -243,7 +243,7 @@ track_reservations(_Now, _Ids, State) ->
 
 -spec track_witness(non_neg_integer(), map(), term(), term(), map()) -> map().
 track_witness(V, #{system_time := Now}, Key, Witness, State)
-  when V >= 59, is_integer(Now), Now > 0, Now =< ?MAX_TIME ->
+  when V >= 60, is_integer(Now), Now > 0, Now =< ?MAX_TIME ->
     case enabled(State) of
         false ->
             State;
@@ -257,7 +257,7 @@ track_witness(_V, _Meta, _Key, _Witness, State) ->
     State.
 
 -spec link_wire_target(non_neg_integer(), map(), term(), binary()) -> map().
-link_wire_target(V, State, WireKey, Target) when V >= 59 ->
+link_wire_target(V, State, WireKey, Target) when V >= 60 ->
     case enabled(State) of
         false ->
             State;
