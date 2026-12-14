@@ -1,0 +1,15 @@
+#{id => {imboy_journal,nonode@nohost},
+  machine =>
+      {module,imboy_journal_wal_machine,
+              #{name => imboy_journal,
+                required_consumers => [<<"pg">>],
+                snapshot_interval => 100000,
+                max_pending_payload_bytes => 1073741824,
+                max_dedup_entries => 1000000,max_partitions => 100000,
+                max_events => 100000,max_payload_bytes => 1048576,
+                max_read_page_size => 1000}},
+  cluster_name => imboy_journal,uid => <<"IMBOY_7V3JEXEPZ6M3">>,
+  initial_members => [{imboy_journal,nonode@nohost}],
+  log_init_args => #{uid => <<"IMBOY_7V3JEXEPZ6M3">>},
+  broadcast_time => 100,tick_timeout => 1000,
+  install_snap_rpc_timeout => 120000,await_condition_timeout => 30000}.

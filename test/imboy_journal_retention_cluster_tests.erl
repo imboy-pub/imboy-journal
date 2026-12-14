@@ -11,7 +11,7 @@
 %% in imboy_journal_retention_tests.
 
 -export([tick_reclaims/1, lagging_consumer/1, reserve/1, lanes/1, auth/1, before_restart/1,
-         after_restart/1, reopen/1, reopen/2, enable/0, enable/1]).
+         after_restart/1, reopen/1, reopen/2, enable/0, enable/1, after_upgrade/2]).
 
 -define(HORIZON, 400).
 -define(TABLE, retention_cluster_fixture).
@@ -47,6 +47,115 @@ snapshot_restart_preserves_retention_state_test_() ->
 
 vm_halt_after_reclaims_recovers_consistently_test_() ->
     {timeout, 90, fun() -> recovery("halt") end}.
+
+%% The same facts, with the VM killed by another process (SIGKILL), not from inside.
+sigkill_after_reclaims_recovers_consistently_test_() ->
+    {timeout, 90, fun() -> recovery("kill") end}.
+
+%%--------------------------------------------------------------------
+%% A store written by the previous release
+%%--------------------------------------------------------------------
+
+%% The fixtures under test/fixtures/v58 were written by release v58 (main
+%% 44816b9) with test/upgrade/previous_store.escript: one store holds only a log,
+%% the other holds a snapshot followed by log entries, the log before the
+%% snapshot having been compacted away. This release reads both, moves the
+%% effective version to 59, keeps answering the old requests, continues the
+%% sequence, and retires the legacy tombstones once the policy is enabled.
+previous_release_store_reopens_test_() ->
+    {timeout, 120,
+     fun() ->
+             Root = filename:join(project_dir(), "test/fixtures/v58"),
+             Wild = fun(Name) -> filelib:wildcard(filename:join([Root | Name])) end,
+             %% One store was written without any snapshot ...
+             ?assertEqual([], Wild(["log", "ra", "*", "snapshots", "*", "snapshot.dat"])),
+             ?assertEqual([], Wild(["log", "ra", "*", "*.segment"])),
+             %% ... and one with a snapshot whose earlier log was compacted away.
+             ?assertEqual([], Wild(["snapshot", "ra", "*", "0000000000000001.segment"])),
+             ?assertMatch([_], Wild(["snapshot", "ra", "*", "snapshots", "*", "snapshot.dat"])),
+             %% Written at v58. On reopening, this release appends the upgrade entry
+             %% after everything v58 wrote. A log holds the history from the first
+             %% entry; a snapshot holds it from the snapshot's own index.
+             [reopen_store(filename:join(Root, "log"), 12, [{15, 59}, {1, 58}, {0, 0}]),
+              reopen_store(filename:join(Root, "snapshot"), 17, [{21, 59}, {15, 58}])]
+     end}.
+
+after_upgrade(Events, Versions) ->
+    {ok, Server} = imboy_journal:server_id(),
+    await(fun() -> member_field(Server, effective_machine_version) =:= imboy_journal_wal_machine:version() end,
+          20000),
+    %% This release appended the upgrade entry; everything before it was written at 58.
+    ?assertEqual(Versions, member_field(Server, machine_versions)),
+    Before = query([idempotency, event_ids, partition_seq, capacity_counters, idem_expiry, retention_policy]),
+    ?assertEqual(Events, map_size(maps:get(idempotency, Before))),
+    ?assertEqual(Events, map_size(maps:get(event_ids, Before))),
+    ?assertEqual(#{<<"p">> => Events}, maps:get(partition_seq, Before)),
+    ?assertNot(maps:is_key(capacity_counters, Before)),
+    ?assertNot(maps:is_key(idem_expiry, Before)),
+    ?assertEqual(false, maps:get(retention_enabled, overview())),
+    %% Every old request is still answered from its tombstone, and the sequence goes on.
+    [?assertMatch({ok, {ok, duplicate, _, <<"p">>, N}, _}, append_store(N)) || N <- lists:seq(1, Events)],
+    {ok, {ok, committed, _, <<"p">>, Last}, _} = append_store(Events + 1),
+    ?assertEqual(Events + 1, Last),
+    ck(Events),
+    %% The policy schedules the legacy tombstones from the enabling command: one bucket.
+    ok = enable(),
+    ok = await(fun() -> maps:get(retention_backfill_buckets_left, overview()) =:= 0 end, 20000),
+    ?assertEqual(Events + 1, maps:get(idempotency_index_entries, overview())),
+    %% The legacy horizon of this suite is short, so they retire; the new event,
+    %% whose body was not checkpointed, is all that stays.
+    ok = await(fun() -> entries() =:= 1 end, 20000),
+    ?assertEqual(Events, counter(idempotency_reclaimed)),
+    Left = maps:keys(maps:get(idempotency, query([idempotency]))),
+    ?assertEqual([iolist_to_binary(["store-", integer_to_binary(Events + 1)])], Left).
+
+member_field(Server, Field) ->
+    case ra:member_overview(Server, 5000) of
+        {ok, Map, _} -> maps:get(Field, Map, undefined);
+        _ -> undefined
+    end.
+
+append_store(N) ->
+    Id = iolist_to_binary(["store-", integer_to_binary(N)]),
+    imboy_journal:append(#{event_id => Id, idempotency_key => Id, partition_key => <<"p">>,
+                           schema_version => 1, event_type => <<"message.created">>,
+                           payload => <<"ciphertext">>},
+                         5000).
+
+%% The fixture is copied so that the committed files are never written to. The
+%% store was written with a snapshot interval of 100000 and has to be reopened
+%% with it.
+reopen_store(From, Events, Versions) ->
+    Dir = dir("v58-" ++ filename:basename(From)),
+    ok = file:make_dir(Dir),
+    try
+        ok = copy_tree(From, Dir),
+        peer_run(Dir, fun(Peer) ->
+                             ok = peer:call(Peer, ?MODULE, reopen, [Dir, [{snapshot_interval, 100000}]], 20000),
+                             ok = peer:call(Peer, ?MODULE, after_upgrade, [Events, Versions], 60000)
+                     end)
+    after file:del_dir_r(Dir) end.
+
+copy_tree(From, To) ->
+    {ok, Names} = file:list_dir(From),
+    lists:foreach(
+        fun(Name) ->
+                Source = filename:join(From, Name),
+                Target = filename:join(To, Name),
+                case filelib:is_dir(Source) of
+                    true -> ok = file:make_dir(Target), copy_tree(Source, Target);
+                    false -> {ok, _} = file:copy(Source, Target)
+                end
+        end,
+        Names),
+    ok.
+
+%% rebar3 runs the tests with the project directory as the working directory.
+project_dir() ->
+    case os:getenv("REBAR_PROJECT_DIR") of
+        false -> filename:absname("");
+        Dir -> Dir
+    end.
 
 %%--------------------------------------------------------------------
 %% Three members
@@ -201,7 +310,8 @@ recovery(Mode) ->
                                   Facts = peer:call(Peer, ?MODULE, before_restart, [Dir], 40000),
                                   case Mode of
                                       "clean" -> ok = peer:call(Peer, application, stop, [imboy_journal], 20000);
-                                      "halt" -> ok = peer:cast(Peer, erlang, halt, [77]), wait_halt(Peer, 200)
+                                      "halt" -> ok = peer:cast(Peer, erlang, halt, [77]), wait_halt(Peer, 200);
+                                      "kill" -> sigkill(Peer)
                                   end,
                                   Facts
                           end),
@@ -509,6 +619,21 @@ wait_halt(Peer, Attempts) ->
     case peer:get_state(Peer) of
         {down, _} -> ok;
         _ -> timer:sleep(25), wait_halt(Peer, Attempts - 1)
+    end.
+
+%% SIGKILL sent by this node's shell to the peer's OS process.
+sigkill(Peer) ->
+    OsPid = string:trim(peer:call(Peer, os, getpid, [])),
+    _ = os:cmd("kill -9 " ++ OsPid),
+    wait_gone(OsPid, 200),
+    wait_halt(Peer, 200).
+
+wait_gone(_OsPid, 0) ->
+    error(peer_process_alive);
+wait_gone(OsPid, Attempts) ->
+    case string:trim(os:cmd("kill -0 " ++ OsPid ++ " 2>/dev/null; echo $?")) of
+        "0" -> timer:sleep(25), wait_gone(OsPid, Attempts - 1);
+        _ -> ok
     end.
 
 proof(Uid, Aud) ->

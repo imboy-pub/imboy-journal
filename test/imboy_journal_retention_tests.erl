@@ -574,6 +574,167 @@ witness_waits_for_its_source_body_and_for_live_delete_events_test() ->
     %% Re-releasing the same reference changes nothing.
     ?assertEqual(S5, ?RETENTION:release_witnesses(#{Key => 1}, #{}, S5)).
 
+%% The C2C lane through the commands the public API sends, with no state built
+%% by hand. A message creates its tombstone, its source witness and its wire
+%% alias; a delete takes a reference on the witness. Each record retires only
+%% once its own conditions hold, and afterwards nothing can revive the message
+%% or authorise another delete for it.
+c2c_message_witness_and_delete_retire_in_order_test() ->
+    Tenant = <<"t">>, P = <<"c2c:11:12">>,
+    S0 = enabled(#{}),
+    T0 = ?T0 + 1000,
+    {S1, {ok, _}} = run(?META(1, T0), {activate_partition_cutover, P, Tenant, 1, 1, 1, 0}, S0),
+    Sender = #{tenant => Tenant, actor => 11, device => <<"d">>, session => <<"s">>, subject => 12},
+    {S2, {ok, Versions}} = run(?META(2, T0), {ensure_lease_versions, c2c_send, Sender}, S1),
+    At = fun(Time) -> Sender#{aud => c2c_send, issued_at_ms => Time, expires_at_ms => Time + 1000,
+                              versions => Versions} end,
+    %% A canonical envelope: the witness is only made for the derived event id.
+    Message = fun(Target) ->
+                     Id = <<"c2c:11:1:d:", (integer_to_binary(byte_size(Target)))/binary, ":",
+                            Target/binary>>,
+                     #{event_id => Id, idempotency_key => Id, partition_key => P, schema_version => 1,
+                       event_type => <<"message.c2c.accepted">>, producer_id => <<"11">>,
+                       request_time_ms => T0,
+                       payload => iolist_to_binary(json:encode(#{<<"msg_id">> => Target, <<"from_id">> => 11,
+                                                                  <<"to_id">> => 12,
+                                                                  <<"sender_did">> => <<"d">>}))}
+              end,
+    M1 = Message(<<"m1">>), M2 = Message(<<"m2">>),
+    I1 = maps:get(event_id, M1), I2 = maps:get(event_id, M2),
+    K1 = {Tenant, 1, P, <<"m1">>}, K2 = {Tenant, 1, P, <<"m2">>},
+    Send = fun(Meta, Msg, Proof, State) ->
+                  run(Meta, {append_if_owner_and_lease, 1, Proof, Msg}, State)
+          end,
+    {S3, {ok, committed, I1, P, 1}} = Send(?META(3, T0), M1, At(T0), S2),
+    {S4, {ok, committed, I2, P, 2}} = Send(?META(4, T0 + 5), M2, At(T0 + 5), S3),
+    S5 = checkpoint(S4, P, 2, T0 + 10, 5),
+    ?assertEqual([K1, K2], lists:sort(maps:keys(maps:get(delete_source_witnesses, S5)))),
+    Links = maps:get(idem_links, S5),
+    ?assertEqual(#{wire => {Tenant, 12, <<"m1">>}}, maps:with([wire], maps:get(I1, Links))),
+    ?assertEqual(#{wire => {Tenant, 12, <<"m2">>}}, maps:with([wire], maps:get(I2, Links))),
+    %% Inside the window an exact retry gets the original receipt.
+    {_, {ok, duplicate, I1, P, 1}} = Send(?META(6, T0 + 100), M1, At(T0 + 100), S5),
+    %% A delete for m2 once its witness window has passed: the witness is still
+    %% there because the source body is, so the delete is accepted and holds it.
+    Td = T0 + 2 * (?HORIZON + ?MARGIN),
+    Delete = fun(Proof) -> {prepare_s2c_delete, <<"C2C_DEL_EVERYONE">>, 12, <<"m2">>, 1, Proof} end,
+    {S6, {ok, Prepared}} = run(?META(7, Td), Delete(At(Td)), S5),
+    Append = erlang:append_element(setelement(1, Delete(At(Td)), append_s2c_delete), Prepared),
+    {S7, {ok, committed, DelId, DP, 1}} = run(?META(8, Td), Append, S6),
+    ?assertEqual(#{DelId => K2}, maps:get(idem_delete_refs, S7)),
+    ?assertEqual(#{K2 => 1}, maps:get(witness_refs, S7)),
+    S8 = checkpoint(S7, DP, 1, Td + 10, 9),
+    %% Everything but the delete tombstone is due, but every body is still inside
+    %% its replay window: nothing retires.
+    {S9, {ok, 0}} = run(?META(10, Td + 20), reclaim(256), S8),
+    ?assertEqual(3, entries(S9)),
+    ?assertEqual([K1, K2], lists:sort(maps:keys(maps:get(delete_source_witnesses, S9)))),
+    ?assertEqual(0, counter(idempotency_reclaimed, S9)),
+    %% The replay window of the source partition passes: both message bodies go.
+    Tb = T0 + 10 + ?HOUR + 100,
+    {S10, ok, _} = apply_raw(?META(11, Tb), {reclaim_expired_c2c, P}, S9),
+    %% m1 retires with its witness and wire alias. m2's tombstone retires too, but
+    %% its witness is held by the live delete.
+    {S11, {ok, 3}} = run(?META(12, Tb + 1), reclaim(256), S10),
+    ?assertEqual([DelId], maps:keys(maps:get(idempotency, S11))),
+    ?assertEqual([DelId], maps:keys(maps:get(event_ids, S11))),
+    ?assertEqual([K2], lists:sort(maps:keys(maps:get(delete_source_witnesses, S11)))),
+    ?assertEqual(#{K2 => 1}, maps:get(witness_refs, S11)),
+    ?assertEqual(#{}, maps:get(c2c_wire_ack_targets, S11, #{})),
+    ?assertEqual(2, counter(idempotency_reclaimed, S11)),
+    ?assertEqual(1, counter(delete_witnesses_reclaimed, S11)),
+    ?assert(counter(reclaim_skipped_witness_referenced, S11) >= 1),
+    %% m1 can no longer be deleted, and its retry is an old request.
+    {_, {error, delete_source_witness_unavailable}} =
+        run(?META(13, Tb + 2),
+            {prepare_s2c_delete, <<"C2C_DEL_EVERYONE">>, 12, <<"m1">>, 1, At(Tb + 2)}, S11),
+    {S12, {error, request_expired}} = Send(?META(14, Tb + 2), M1, At(Tb + 2), S11),
+    ?assertEqual(2, maps:get(P, maps:get(partition_seq, S12))),
+    %% The delete's replay window passes: its body goes, the reference is released,
+    %% and the last witness retires together with the delete's own tombstone.
+    Tend = Td + 10 + ?HOUR + 100,
+    {S13, ok, _} = apply_raw(?META(15, Tend), {reclaim_expired_group, DP}, S12),
+    {S14, {ok, 2}} = run(?META(16, Tend + 1), reclaim(256), S13),
+    ?assertEqual(#{}, maps:get(idempotency, S14)),
+    ?assertEqual(#{}, maps:get(event_ids, S14)),
+    ?assertEqual(#{}, maps:get(delete_source_witnesses, S14)),
+    ?assertEqual(#{}, maps:get(c2c_wire_ack_targets, S14, #{})),
+    ?assertEqual(#{}, maps:get(idem_links, S14, #{})),
+    ?assertNot(maps:is_key(idem_delete_refs, S14)),
+    ?assertEqual(#{}, maps:get(witness_refs, S14, #{})),
+    ?assertEqual(gb_sets:empty(), maps:get(idem_expiry, S14)),
+    ?assertEqual(3, counter(idempotency_reclaimed, S14)),
+    ?assertEqual(2, counter(delete_witnesses_reclaimed, S14)),
+    %% No witness is left to authorise a delete for either message.
+    {_, {error, delete_source_witness_unavailable}} = run(?META(17, Tend + 2), Delete(At(Tend + 2)), S14),
+    {_, {error, delete_source_witness_unavailable}} =
+        run(?META(18, Tend + 2),
+            {prepare_s2c_delete, <<"C2C_DEL_EVERYONE">>, 12, <<"m1">>, 1, At(Tend + 2)}, S14).
+
+%% The C2G lane the same way, through the commands the public API sends: the
+%% group message keeps its action target and its source witness, a delete holds
+%% the witness, and everything retires in order.
+c2g_message_witness_and_delete_retire_in_order_test() ->
+    Tenant = <<"t">>, G = 31, E = 1, Id = <<"src">>, U = 11, B = 12,
+    GPart = <<"c2g:31">>,
+    EvId = <<"c2g:", (binary:encode_hex(crypto:hash(sha256, Id)))/binary>>,
+    S0 = enabled(#{}),
+    T0 = ?T0 + 1000,
+    Member = #{version => 1, status => active, muted_until_ms => 0},
+    {S1, {ok, _}} = run(?META(1, T0), {activate_group_baseline, G, Tenant, E, 0, #{U => Member, B => Member}}, S0),
+    Who = #{tenant => Tenant, actor => U, device => <<"d">>, session => <<"s">>},
+    {S2, {ok, Versions}} = run(?META(2, T0), {ensure_lease_versions, session, Who}, S1),
+    At = fun(Time) -> Who#{aud => session, issued_at_ms => Time, expires_at_ms => Time + 1000,
+                           versions => Versions} end,
+    Source = #{event_type => <<"message.c2g.accepted">>, schema_version => 1, partition_key => GPart,
+               event_id => EvId, idempotency_key => EvId, producer_id => <<"11">>,
+               recipient_uids => [U, B], request_time_ms => T0,
+               payload => iolist_to_binary(json:encode(#{<<"msg_id">> => Id, <<"from_id">> => U,
+                                                          <<"group_id">> => G, <<"text">> => <<"x">>}))},
+    Send = fun(Meta, Proof, State) -> run(Meta, {append_group, G, E, 1, Proof, Source}, State) end,
+    {S3, {ok, committed, EvId, GPart, 1}} = Send(?META(3, T0), At(T0), S2),
+    S4 = checkpoint(S3, GPart, 1, T0 + 10, 4),
+    Key = {Tenant, E, GPart, Id},
+    ?assertEqual([Key], maps:keys(maps:get(delete_source_witnesses, S4))),
+    ?assertEqual([EvId], maps:keys(maps:get(group_action_targets, S4))),
+    {_, {ok, duplicate, EvId, GPart, 1}} = Send(?META(5, T0 + 100), At(T0 + 100), S4),
+    Td = T0 + 2 * (?HORIZON + ?MARGIN),
+    Delete = fun(Proof) -> {prepare_s2c_delete, <<"C2G_DEL_EVERYONE">>, G, Id, E, Proof} end,
+    {S5, {ok, Prepared}} = run(?META(6, Td), Delete(At(Td)), S4),
+    Append = erlang:append_element(setelement(1, Delete(At(Td)), append_s2c_delete), Prepared),
+    {S6, {ok, committed, DelId, DP, 1}} = run(?META(7, Td), Append, S5),
+    ?assertEqual(#{DelId => Key}, maps:get(idem_delete_refs, S6)),
+    S7 = checkpoint(S6, DP, 1, Td + 10, 8),
+    {S8, {ok, 0}} = run(?META(9, Td + 20), reclaim(256), S7),
+    %% The source's replay window passes: its tombstone goes and takes the action
+    %% target with it. The witness waits for the live delete.
+    Tb = T0 + 10 + ?HOUR + 100,
+    {S9, ok, _} = apply_raw(?META(10, Tb), {reclaim_expired_group, GPart}, S8),
+    {S10, {ok, 1}} = run(?META(11, Tb + 1), reclaim(256), S9),
+    ?assertEqual([DelId], maps:keys(maps:get(idempotency, S10))),
+    ?assertEqual(#{}, maps:get(group_action_targets, S10, #{})),
+    ?assertEqual([Key], maps:keys(maps:get(delete_source_witnesses, S10))),
+    ?assertEqual(1, counter(idempotency_reclaimed, S10)),
+    ?assertEqual(0, counter(delete_witnesses_reclaimed, S10)),
+    %% Nothing can target the retired source, and its retry is an old request.
+    Edit = #{kind => edit, target => EvId, id => <<"edit">>, window_ms => 86400000,
+             content => <<"new">>, target_msg_id => Id},
+    {ok, ActionEvent} = imboy_journal_group_auth:action_event(G, E, Edit, At(Tb + 2)),
+    {_, {error, group_action_target_unavailable}} =
+        run(?META(12, Tb + 2), {append_group_action, G, E, Edit, At(Tb + 2), ActionEvent}, S10),
+    {_, {error, request_expired}} = Send(?META(13, Tb + 2), At(Tb + 2), S10),
+    %% The delete's replay window passes: the delete and the witness retire together.
+    Tend = Td + 10 + ?HOUR + 100,
+    {S11, ok, _} = apply_raw(?META(14, Tend), {reclaim_expired_group, DP}, S10),
+    {S12, {ok, 2}} = run(?META(15, Tend + 1), reclaim(256), S11),
+    ?assertEqual(#{}, maps:get(idempotency, S12)),
+    ?assertEqual(#{}, maps:get(event_ids, S12)),
+    ?assertEqual(#{}, maps:get(delete_source_witnesses, S12)),
+    ?assertEqual(gb_sets:empty(), maps:get(idem_expiry, S12)),
+    ?assertEqual(2, counter(idempotency_reclaimed, S12)),
+    ?assertEqual(1, counter(delete_witnesses_reclaimed, S12)),
+    {_, {error, delete_source_witness_unavailable}} = run(?META(16, Tend + 2), Delete(At(Tend + 2)), S12).
+
 %%--------------------------------------------------------------------
 %% Revision fences
 %%--------------------------------------------------------------------
@@ -603,6 +764,40 @@ only_a_resolved_revision_fence_retires_test() ->
     %% Backend precondition, because reading the key answers `missing`.
     {S8, ok} = run(?META(10, ?T0), Fence({prepare, K, 8, <<>>}), S7),
     {_, {pending, 8}} = run(?META(11, ?T0), Fence({read, K}), S8).
+
+%% Through the append command itself, with the policy enabled: once a resolved
+%% fence is retired, a new request that still carries the old revision is refused
+%% before anything is appended, and a request with the next revision commits.
+retired_fence_refuses_the_command_with_the_old_revision_test() ->
+    Tenant = <<"channel-test">>, T = ?T0 + 1000,
+    S0 = enabled(#{}),
+    Identity = #{tenant => Tenant, actor => 11, device => <<"d">>, session => <<"session">>},
+    {S1, {ok, Versions}} = run(?META(1, T), {ensure_lease_versions, session, Identity}, S0),
+    Role = <<"channel-admin:17:11">>, Old = {Role, 1, <<1>>},
+    Fence = fun(Operation) -> {revision_fence, Tenant, Operation} end,
+    {S2, ok} = run(?META(2, T), Fence({prepare, Role, 1, <<>>}), S1),
+    {S3, ok} = run(?META(3, T), Fence({resolve, Role, 1, <<1>>}), S2),
+    Request = fun(Id, Head, Revisions) ->
+                     #{scope => <<"channel:17">>, request_id => Id, payload => <<"opaque">>,
+                       expected_head => Head, expected_revisions => Revisions}
+             end,
+    Send = fun(Index, Time, Req, State) ->
+                  Proof = Identity#{aud => session, versions => Versions, issued_at_ms => Time,
+                                    expires_at_ms => Time + 30000},
+                  {ok, Event} = imboy_journal_fenced_append:event(Req, Proof),
+                  run(?META(Index, Time), {append_fenced_event, Req, Proof, Event}, State)
+          end,
+    {S4, {ok, committed, _, Part, 1}} = Send(4, T, Request(<<"req1">>, 0, [Old]), S3),
+    %% The entity's life ends and its resolved fence is retired.
+    {S5, ok} = run(?META(5, T + 1), Fence({retire, Role}), S4),
+    %% A new request with the old revision is refused and appends nothing.
+    {S6, {error, revision_precondition_failed}} = Send(6, T + 2, Request(<<"req2">>, 1, [Old]), S5),
+    ?assertEqual(S5, S6),
+    ?assertEqual(1, maps:get(Part, maps:get(partition_seq, S6))),
+    %% The next revision is resolved; a request that carries it commits.
+    {S7, ok} = run(?META(7, T + 3), Fence({prepare, Role, 2, <<>>}), S6),
+    {S8, ok} = run(?META(8, T + 3), Fence({resolve, Role, 2, <<2>>}), S7),
+    {_, {ok, committed, _, Part, 2}} = Send(9, T + 4, Request(<<"req3">>, 1, [{Role, 2, <<2>>}]), S8).
 
 revision_fence_watermarks_test() ->
     Cap = imboy_journal_revision_fence:capacity(),
