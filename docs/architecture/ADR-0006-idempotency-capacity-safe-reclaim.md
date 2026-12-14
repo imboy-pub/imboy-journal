@@ -1,11 +1,17 @@
 # ADR-0006 幂等墓碑与围栏的容量安全回收 / Safe capacity reclamation for idempotency tombstones and fences
 
-> 状态：**提议，待属主设计评审；未实施、未测试。** 基线 Journal `44816b9`（机器 v58）、Backend `9ceac174d`。
+> 状态：**已按本设计在 Journal 机器 v59 实现，待属主验收与合并；Backend 一侧未动。** 设计基线 Journal `44816b9`
+> （机器 v58）、Backend `9ceac174d`。实现与设计的差异、被实测更正的数字见文末[实施记录](#实施记录--implementation-record)，
+> 证据见[验收报告](../testing/ADR-0006-acceptance-report.md)。
 > 事实依据见 [容量审计](../engineering/CAPACITY-GOVERNANCE-AUDIT.md)。本文延续 ADR-0004 的待办
 > "Dedup tombstone 容量上限和后续安全治理"与 ADR-0005 的"墓碑压缩必须连同见证及重试合同共同设计"。
 >
-> Status: **Proposed, awaiting the owner's design review; not implemented, not tested.** Baseline Journal
-> `44816b9` (machine v58), Backend `9ceac174d`. The facts are in the
+> Status: **Implemented in the Journal machine v59 as designed, awaiting the owner's acceptance and merge;
+> the Backend side is untouched.** Design baseline Journal `44816b9` (machine v58), Backend `9ceac174d`.
+> Deviations from the design and numbers corrected by measurement are in the
+> [implementation record](#实施记录--implementation-record) at the end; the evidence is in the
+> [acceptance report](../testing/ADR-0006-acceptance-report.md).
+> The facts are in the
 > [capacity audit](../engineering/CAPACITY-GOVERNANCE-AUDIT.md). This continues the ADR-0004 item
 > "dedup tombstone capacity and its safe governance" and the ADR-0005 requirement that "tombstone compaction
 > must account for witnesses and the retry contract together".
@@ -199,7 +205,7 @@ v58 的墓碑没有退役索引项，也没有可以直接使用的受理时间�
 | 72 小时 | 约 3.9 条/秒 | 423 MB |
 
 持续速率更高的部署需要调高上限（内存线性增长），或者启用第五节的压缩层（118 字节每条）。
-新增的退役索引每条约多占 56 字节。
+新增的退役索引实测每条约多占 120 字节（`gb_sets` 每条约 15 个字），满表约 120 MB。
 
 ### 二、删除见证
 
@@ -296,7 +302,7 @@ Journal 没有指标导出模块。Backend 需要定期读取 `imboy_journal:ove
 | 快照安装 | 索引随快照持久化；旧快照缺的新键取缺省值 |
 | 换主 | 新 leader 的时钟可能落后，`idem_reclaim_floor` 保证到期判定只前进不后退 |
 | 崩溃恢复 | 回收命令是一条日志条目：要么被应用要么没有，不存在"删了一半"的状态 |
-| 快照成本 | 幂等表满表约 423 MB，本机测得一次交接复制约 0.19 秒；默认上限的在库事件部分最多约 103 MB、约 0.04 秒。新增索引约增加 13%。真实集群上的停顿需要在测试阶段测量 |
+| 快照成本 | 幂等表满表约 423 MB，本机测得一次交接复制约 0.19 秒；默认上限的在库事件部分最多约 103 MB、约 0.04 秒。新增索引按实测每条 120 字节计，满表约增加 28%。真实集群上的停顿需要在测试阶段测量 |
 
 **升级与降级限制。** v58 的节点看到 v59 的升级 noop 后会停止应用后续条目，直到以新代码重启
 （`ra_server.erl` 对未知机器版本的处理），所以滚动升级期间全部成员必须尽快运行 v59。
@@ -585,7 +591,8 @@ The steady-state number of entries is approximately the event rate times the hor
 | 72 h | about 3.9 entries per second | 423 MB |
 
 A deployment with a higher sustained rate needs a higher cap (memory grows linearly) or the compact tier of
-section 5 (118 bytes per entry). The new retirement index adds about 56 bytes per entry.
+section 5 (118 bytes per entry). The new retirement index was measured at about 120 bytes per entry (about
+15 words in a `gb_sets`), about 120 MB for a full table.
 
 ### 2. Delete witnesses
 
@@ -691,7 +698,7 @@ expose it to Prometheus; that is a Backend change. Suggested alerts:
 | Snapshot install | the indexes persist with the snapshot; keys missing from an old snapshot take their defaults |
 | Leader change | the new leader's clock may be behind; `idem_reclaim_floor` keeps the expiry decision from moving backwards |
 | Crash recovery | a reclaim command is one log entry: it is either applied or not; there is no half-deleted state |
-| Snapshot cost | about 423 MB for a full idempotency map, copied in about 0.19 s on the test machine; the live events allowed by the default `max_events` add at most about 103 MB and about 0.04 s. The new index adds about 13%. The pause on a real cluster is to be measured in the test stage |
+| Snapshot cost | about 423 MB for a full idempotency map, copied in about 0.19 s on the test machine; the live events allowed by the default `max_events` add at most about 103 MB and about 0.04 s. The new index adds about 28% for a full table at the measured 120 bytes per entry. The pause on a real cluster is to be measured in the test stage |
 
 **Upgrade and downgrade limits.** A v58 node stops applying further entries once it sees the v59 upgrade noop,
 until it is restarted with the new code (Ra's handling of an unknown machine version in `ra_server.erl`), so
@@ -761,3 +768,147 @@ rewritten against the new contract one by one, not deleted.
 | D-7 | whether to start the compact tier | not in the first stage |
 | D-8 | whether to raise the partition cap | a separate item |
 | D-9 | implementation order and push authorization | sections 1 and 6 first, then 2 and 3, with section 4 reviewed separately |
+
+---
+
+## 实施记录 / Implementation record
+
+本节记录机器 v59 的实现相对上文设计的差异，以及被实测更正的数字。判定逻辑在 `src/imboy_journal_retention.erl`
+（纯函数，只读复制状态与命令自带的 `system_time`），接线在 `src/imboy_journal_wal_machine.erl`。
+保留策略默认关闭；关闭时不产生任何索引项，行为与 v58 一致。
+
+### 范围
+
+| 节 | 状态 |
+|---|---|
+| 一、幂等墓碑（1.1–1.9） | 已实施 |
+| 二、删除见证 | 已实施，启用条件比设计更严（P-9） |
+| 三、Revision Fence | R1、R2、R4 已实施；R3（空闲退役）未实施，清单为空，未加命令面 |
+| 四、Lease fence | 未实施（D-9：独立评审）。`overview` 只多了租约水位字段，既有的容量判定不变 |
+| 六、监控与告警 | `overview` 字段与计数已实施；导出指标属于 Backend |
+| 九、发布与回滚 | Journal 一侧就绪。Backend 的四项未动：读取并暴露新字段、给调用点打 `request_time_ms`、处理新错误码、在实体生命周期终点发 `retire` |
+
+### 与设计的差异
+
+| 编号 | 设计 | 实现 | 原因 |
+|---|---|---|---|
+| P-1 | 1.2 索引元素 `{RetireAt, IdemKey}`；`retention_upgrade_time` 取自版本升级命令 | 元素 `{RetireAt, idem \| witness, Key}`，见证与墓碑共用一个索引；`idem_epoch_time` 取自**启用策略的命令** | 策略显式启用。升级到 v59 本身不改变行为，所以纪元不能取在升级命令上 |
+| P-2 | 1.8 存量在首次回收命令时按批补建索引 | 每条回收命令（每个 tick）补一个桶。桶数按存量条数自适应，约 15,625 条一桶，最多 64 桶；空表不补建；补建完成前不退役任何条目；`horizons_ms`、`margin_ms`、`witness_retention_ms` 任一变更时清空索引并以该命令的时间重新开始 | 实测一次建满 100 万条的 `gb_sets` 索引约 5 秒（按 20 万条 741 毫秒推算），单条命令不可接受；固定 64 桶又让小表在启用后白等一分钟 |
+| P-3 | 1.5 重查间隔是常量 | 策略项 `recheck_interval_ms`，默认 60000，范围 1000 毫秒到 1 天；变更它不重排索引 | 真实集群用例等不了 60 秒。默认值不变 |
+| P-4 | 1.7 未来容差是 `future_skew`（5 分钟） | 未来容差 = `margin_ms − future_skew_ms`，默认 55 分钟 | `request_time_ms` 来自客户端时钟，快几分钟的手机不该发不出消息。充分性证明只要求容差小于余量。**待属主确认** |
+| P-5 | 1.3 第 3 条：带 hold 或未到期的事件不进入索引 | 定时事件按 `max(受理时刻, not_before_ms) + 1 小时 + 时限 + 余量` 入索引；带 hold 的删除事件因正文未回收而不退役 | 效果相同，不需要在索引之外另设状态 |
+| P-6 | 1.4 联合回收只列两项 | 另删 `idem_links[EventId]` 与 `group_action_targets[EventId]` | 审计漏掉了群动作目标表，它同样只靠去重预算间接有界 |
+| P-7 | 1.1 `ack` 类 6 小时 | 时限不变，另加条件：回执墓碑还须等它的目标正文回收 | 目标仍可重放时，重发的回执会被再执行一次 |
+| P-8 | 二、见证退役要求"源墓碑已经退役" | 判定为：窗口到期、`witness_refs[K] = 0`、源消息正文已回收 | 两者等价；按正文判定不依赖退役顺序 |
+| P-9 | 二、D-3 未确定前见证不退役 | 启用策略**必须**给出 `witness_retention_ms`，且不小于 `mutation` 时限加余量，否则整条策略被拒 | 每条被受理的消息（单聊与群聊）都登记一个源见证，没有窗口时见证无界；窗口短于编辑窗会破坏编辑 |
+| P-10 | 1.6 利用率不低于 95% 时每条追加命令先同步回收一步 | 这一步最多 256 条 | 与设计一致，写明批量 |
+| P-11 | 1.1 各类别时限 | 单聊、群聊、删除分区的事件体在 checkpoint 之后还有固定的 1 小时重放窗，所以这些车道的墓碑与见证最早在 checkpoint 后 1 小时退役 | 既有的重放窗，不在本 ADR 的改动范围 |
+
+### 策略项（实现）
+
+| 项 | 默认 | 取值 | 说明 |
+|---|---|---|---|
+| `enabled` | `false` | 布尔 | 只能经 Ra 命令修改 |
+| `horizons_ms` | 1.1 的表 | 每类 1 毫秒到 366 天，十类必须齐全 | |
+| `margin_ms` | 1 小时 | 1 毫秒到 30 天 | |
+| `future_skew_ms` | 5 分钟 | 0 到 `margin_ms − 1` | 见 P-4 |
+| `clock_tolerance_ms` | 5 分钟 | 0 到 30 天 | |
+| `untimed` | `allow` | `allow`、`reject` | |
+| `reserve_entries` | 0 | 0 到 `max_dedup_entries − 1` | |
+| `reserve_classes` | `[]` | 除 `rtc`、`legacy` 外的类别 | |
+| `witness_retention_ms` | 无 | `mutation` 时限加余量到 366 天 | 启用时必填（P-9） |
+| `recheck_interval_ms` | 60000 | 1000 到 86,400,000 | 见 P-3 |
+
+策略可以只给一部分，其余取默认。`request_time_ms` 目前由通用追加、fenced 追加和单聊变更请求携带；
+收件人通知、S2C 删除、群控制与群动作、客服 widget 与坐席车道还没有。所以 `untimed => reject`
+在 Backend 补齐之前不能开启。
+
+### 新增的接口
+
+- `imboy_journal:set_retention_policy/1,2`：策略不是 map 或校验不过时答 `{error, invalid_retention_policy}`。
+- Ra 命令 `{reclaim_expired_idempotency, Limit}`：只由 leader 的 `tick` 提案，`Limit` 上限 4096。
+- Ra 命令 `{revision_fence, Tenant, {retire, Key}}`：只退役 `resolved`；`pending` 答
+  `{error, revision_fence_pending}`；键不存在答 `ok`。
+- 事件顶层可选字段 `request_time_ms`。新增错误 `request_expired`、`request_time_in_future`、`request_time_required`。
+- `overview/1` 新增字段：`idempotency_entries`、`max_dedup_entries`、`idempotency_utilisation`、
+  `idempotency_watermark`、`reclaimable_idempotency`、`reclaimable_count_capped`、`idempotency_index_entries`、
+  `retention_enabled`、`retention_backfill_buckets_left`、`capacity_counters`、`delete_source_witnesses`、
+  `lease_fence_scopes`、`lease_fence_capacity`、`lease_fence_watermark`、`revision_fence_keys`、
+  `revision_fence_capacity`、`revision_fence_watermark`。
+- `capacity_counters`：`dedup_rejected`、`dedup_rejected_by_class`、`idempotency_reclaimed`、
+  `reclaim_skipped_body_live`、`reclaim_skipped_witness_referenced`、`delete_witnesses_reclaimed`、
+  `untimed_appends`、`request_time_required`、`request_time_in_future`、`request_expired`、`clock_regression`。
+
+### 被实测更正的数字
+
+- 退役索引每条约 120 字节（`gb_sets` 约 15 个字），不是 56 字节。满表 100 万条约 120 MB。
+- 空闲时的回收吞吐只由 tick 决定：低于 85% 每 tick 256 条，不低于 85% 每 tick 1024 条。
+  不低于 95% 时每条追加命令先回收 256 条，所以有流量时恢复更快。实测数字见验收报告。
+- 第二道墙：`max_events`（待消费事件体，默认 100,000）。消费方停摆期间事件体按设计不能回收，
+  按 `max_events / 追加速率` 触顶，与幂等表无关。运维文档给出停摆预算的算法。
+
+### 实施中发现的既有问题（不属于本 ADR）
+
+三成员集群上调用 `ra:consistent_query` 会让 leader 以 `exit:badarg` 终止并重启，客户端收到
+`{error, badarg}`；不设保留策略同样复现。仓库里既有一致性读全部在单成员上，所以此前没有暴露。
+一致性读的查询函数抛异常时 Ra 进程同样终止。三成员用例因此改走 `imboy_journal:overview/0`。
+
+### English
+
+This section records how the machine v59 implementation differs from the design above, and the numbers
+that measurement corrected. The decisions are pure functions in `src/imboy_journal_retention.erl` over the
+replicated state and the command's own `system_time`; the wiring is in `src/imboy_journal_wal_machine.erl`.
+The policy is disabled by default, and while it is disabled no index entry is created and behaviour equals v58.
+
+**Scope.** Section 1 (1.1–1.9) is implemented. Section 2 is implemented with a stricter enabling condition
+(P-9). For revision fences R1, R2 and R4 are implemented; R3 (idle retirement) is not, the list stays empty
+and no command surface was added. Section 4 (lease fences) is not implemented (D-9: reviewed separately);
+`overview` only gained lease watermark fields and the existing capacity check is unchanged. The `overview`
+fields and counters of section 6 are implemented; exporting metrics belongs to the Backend. On the Journal
+side the rollout of section 9 is ready. Four Backend items are untouched: reading and exposing the new
+fields, stamping `request_time_ms` at every call site, handling the new errors, and sending `retire` at
+the end of an entity's life.
+
+**Deviations from the design.**
+
+| No. | Design | Implementation | Why |
+|---|---|---|---|
+| P-1 | 1.2 index elements `{RetireAt, IdemKey}`; `retention_upgrade_time` from the version upgrade command | elements `{RetireAt, idem \| witness, Key}`, one index for tombstones and witnesses; `idem_epoch_time` from **the command that enables the policy** | The policy is enabled explicitly. Upgrading to v59 changes nothing, so the epoch cannot be the upgrade command |
+| P-2 | 1.8 legacy entries indexed in batches by the first reclaim command | one bucket per reclaim command (per tick). The bucket count follows the table size, about 15,625 entries per bucket and at most 64; an empty table skips the pass; nothing retires until the pass completes; a change to `horizons_ms`, `margin_ms` or `witness_retention_ms` empties the index and restarts from that command's time | building a full 1,000,000-entry `gb_sets` index takes about 5 s (741 ms measured at 200,000), too long for one command; a fixed 64 buckets made a small table wait a minute for nothing |
+| P-3 | 1.5 a constant recheck interval | the policy item `recheck_interval_ms`, default 60000, range 1000 ms to 1 day; changing it does not reschedule the index | real-cluster cases cannot wait 60 s. The default is unchanged |
+| P-4 | 1.7 the future tolerance is `future_skew` (5 minutes) | tolerance = `margin_ms − future_skew_ms`, 55 minutes by default | `request_time_ms` comes from client clocks and a phone a few minutes fast must still be able to send. The sufficiency proof only needs the tolerance below the margin. **For the owner to confirm** |
+| P-5 | 1.3 item 3: held or not-yet-due events never enter the index | scheduled events are indexed at `max(admission, not_before_ms) + 1 hour + horizon + margin`; a held delete is not retired because its body is not reclaimed | same effect without state outside the index |
+| P-6 | 1.4 joint reclamation lists two removals | it also removes `idem_links[EventId]` and `group_action_targets[EventId]` | the audit missed the group action target table, which was bounded only by the dedup budget too |
+| P-7 | 1.1 the `ack` class at 6 hours | same horizon, plus a receipt tombstone also waits for its target's body to be reclaimed | while the target is still replayable, a retried receipt would be executed again |
+| P-8 | section 2: a witness retires once "the source tombstone has retired" | the predicate is: window passed, `witness_refs[K] = 0`, source body reclaimed | equivalent, and independent of retirement order |
+| P-9 | section 2 and D-3: witnesses are not retired until the product decides | enabling the policy **requires** `witness_retention_ms`, at least the `mutation` horizon plus the margin, or the whole policy is refused | every accepted message (C2C and group) registers a source witness, so without a window they are unbounded; a window shorter than the edit window breaks edits |
+| P-10 | 1.6 at 95% each append runs one synchronous reclaim step first | the step is at most 256 entries | as designed, with the batch stated |
+| P-11 | 1.1 horizons | bodies on C2C, group and delete partitions stay for a fixed hour after their checkpoint, so tombstones and witnesses of those lanes retire no earlier than one hour after the checkpoint | the existing replay window, outside this ADR's changes |
+
+**Policy items as implemented.** `enabled` (default `false`), `horizons_ms` (the 1.1 table; every class from 1 ms
+to 366 days, all ten required), `margin_ms` (1 hour; 1 ms to 30 days), `future_skew_ms` (5 minutes; 0 to
+`margin_ms − 1`, see P-4), `clock_tolerance_ms` (5 minutes; 0 to 30 days), `untimed` (`allow` or `reject`),
+`reserve_entries` (0; up to `max_dedup_entries − 1`), `reserve_classes` (any class except `rtc` and `legacy`),
+`witness_retention_ms` (none; from the `mutation` horizon plus the margin to 366 days; required to enable, P-9)
+and `recheck_interval_ms` (60000; 1000 to 86,400,000, P-3). A partial policy takes the defaults for the rest.
+`request_time_ms` is stamped today by the generic appends, the fenced append and the C2C mutation request.
+Recipient notices, S2C deletes, group control and actions, and the customer-service widget and seat lanes
+are still untimed, so `untimed => reject` cannot be switched on before the Backend stamps every lane.
+
+**New interfaces.** `imboy_journal:set_retention_policy/1,2` answers `{error, invalid_retention_policy}` for
+a non-map or an invalid policy. The Ra command `{reclaim_expired_idempotency, Limit}` is proposed only by the
+leader's `tick`, with `Limit` at most 4096. The Ra command `{revision_fence, Tenant, {retire, Key}}` retires
+only a `resolved` fence, answers `{error, revision_fence_pending}` for `pending` and `ok` for a missing key.
+The optional top-level event field `request_time_ms` adds the errors `request_expired`,
+`request_time_in_future` and `request_time_required`. `overview/1` gained the fields and counters listed above.
+
+**Numbers corrected by measurement.** The retirement index takes about 120 bytes per entry (about 15 words in a
+`gb_sets`), not 56, so about 120 MB for a full table. An idle member reclaims only what the tick proposes:
+256 entries per tick below 85% utilisation and 1024 at or above it; at or above 95% each append first reclaims
+256 entries, so recovery is faster while traffic flows. Measured values are in the acceptance report.
+A second wall exists: `max_events` (bodies waiting for consumers, default 100,000). During a consumer outage
+bodies cannot be reclaimed by design, so it is reached after `max_events / append rate`; the operations guide
+gives the outage budget. On a three-member cluster `ra:consistent_query` makes the leader terminate with
+`exit:badarg` and restart, whether or not the policy is set; existing consistent queries all ran on single
+members. A consistent query whose function raises also terminates the Ra process, so the three-member case
+reads through `imboy_journal:overview/0` instead.

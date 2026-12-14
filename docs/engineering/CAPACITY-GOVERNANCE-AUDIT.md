@@ -7,6 +7,15 @@
 > Status: factual record, 2026-12-14. Baseline: Journal `44816b9` (machine v58, Ra 3.3.0) and Backend
 > `9ceac174d` (`include/deps.mk:49` pins the same Journal commit). Design, trade-offs and open decisions
 > are in [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md).
+>
+> 更正（2026-12-15，实施 ADR-0006 时发现）：第 5、8、10 节的结构清单漏了 `group_action_targets`，
+> 已在表中补上。每条被受理的单聊与群聊消息都登记一个删除源见证，所以见证数与消息数同阶，
+> 这也是 ADR-0006 把见证保留窗设为启用必填项的原因。本文其余内容是 v58 基线上的事实，未改动。
+>
+> Corrections (2026-12-15, found while implementing ADR-0006): the lists of structures in sections 5, 8
+> and 10 missed `group_action_targets`; the tables now include it. Every accepted C2C and group message
+> registers a delete source witness, so witnesses grow with the message count, which is why ADR-0006 makes
+> the witness retention window mandatory for enabling. Everything else is the v58 baseline and is unchanged.
 
 ## 中文
 
@@ -140,13 +149,14 @@ snapshot 也不能释放。`maybe_release_cursor/3`（3563）与 `control_result
 | `event_ids` | 与墓碑一对一 | 插入点 3332；RTC 回收时一并删除（3276） |
 | `delete_source_witnesses` | 每条源消息一条，靠去重预算间接有界 | `imboy_journal_s2c_delete.erl:53–58`；ADR-0005：`map_size(delete_source_witnesses) <= map_size(idempotency) <= max_dedup_entries` |
 | `c2c_wire_ack_targets` | 每条源消息一条，靠去重预算间接有界 | `wal_machine.erl:1648–1660` |
+| `group_action_targets` | 每条群消息一条，靠去重预算间接有界（2026-12-15 补记） | `wal_machine.erl:2019–2021`、`2025` |
 | 回执查询 | fenced、客服、widget 的回执直接从墓碑读出并返回 `accepted_at_ms`；墓碑缺失时答 `missing`，调用方可以重试 | `imboy_journal_fenced_append.erl:207–218`、`237–266` |
 | 投影器校验 | 投影前回查墓碑；查不到就回滚事务 | Backend `src/msg_s2c_delete_projection.erl:10`、`src/repo/msg_journal_channel_projection.erl:20`、`src/repo/msg_journal_c2c_action_revoke_edit_projection.erl:167` 等 12 处以上 |
 | 重放引用 | 补拉列表用墓碑标注 `acknowledged` | `wal_machine.erl:1578–1580`、`1627` |
 | 设备回执 | 目标正文回收后，回执已被拒绝 | `wal_machine.erl:1514–1523`、`1676–1689` |
 | `cs_legacy_seeds` | 每个客服会话一条，无删除 | `imboy_journal_cs_legacy.erl:126–128` |
 
-结论：墓碑一旦可以退役，`event_ids` 和两个按源消息建立的索引必须在同一条命令里一起删除，
+结论：墓碑一旦可以退役，`event_ids` 和三个按源消息建立的索引必须在同一条命令里一起删除，
 否则它们会从"间接受界"变成真正无界；退役又必须晚于正文回收，否则投影器会把合法事件当作不可信。
 
 ### 6. 容量耗尽的影响面
@@ -212,7 +222,7 @@ checkpoint 和不追加事件的控制命令照常工作。
 | `lease_fences` | 1,000,000 | 每次登录会话 +1，每个设备 +1，每对单聊关系 +2 | `lease_capacity_exceeded`，WebSocket 无法接入 |
 | `lease_partitions` | 100,000 | 每个受保护分区一条租户绑定 | `lease_capacity_exceeded` |
 | `partition_seq` | 100,000 | 每个分区一条，回收正文时不删除 | `partition_capacity_exceeded`，新会话无法开始 |
-| `delete_source_witnesses`、`c2c_wire_ack_targets` | 随去重预算 | 每条源消息一条 | 随幂等表一起耗尽 |
+| `delete_source_witnesses`、`c2c_wire_ack_targets`、`group_action_targets` | 随去重预算 | 每条源消息一条 | 随幂等表一起耗尽 |
 | `cs_legacy_seeds` | `max_partitions` | 每个客服会话一条 | `cs_seed_capacity` |
 | `partition_cutovers`、`partition_owners`、`group_members`、`delete_member_since` | 无显式上限 | 随群与分区 | 快照持续变大 |
 
@@ -262,6 +272,7 @@ Ra 时间语义（与回收设计直接相关）：每条命令的 `system_time`
 | 带回执的 guarded 墓碑 | 不可以，回执体本身就是数据 | 保留期到期，且正文已回收 | 回执查询窗口内 |
 | `event_ids` | — | 与墓碑同一条命令 | 同墓碑 |
 | `c2c_wire_ack_targets` | — | 随源墓碑 | 同源墓碑 |
+| `group_action_targets` | — | 随源墓碑 | 同源墓碑 |
 | `delete_source_witnesses` | 不可以 | 产品的删除时限到期，且没有存活的删除事件引用它 | 时限未到，或仍有引用 |
 | 客服切换预占墓碑 | — | 升级时刻加保留期之后 | — |
 | `revision_fences` 的 `resolved` | 只留 revision 号仍占键位，无意义 | 实体生命周期结束（显式命令），或空闲期到且键族已声明可空闲退役 | `pending`；被读取方长期缓存的实体键 |
@@ -432,13 +443,14 @@ occupy the budget, and have no automatic expiry today.
 | `event_ids` | one-to-one with tombstones | inserted at 3332; removed together by the RTC reclaimer (3276) |
 | `delete_source_witnesses` | one per source message, bounded only through the dedup budget | `imboy_journal_s2c_delete.erl:53–58`; ADR-0005: `map_size(delete_source_witnesses) <= map_size(idempotency) <= max_dedup_entries` |
 | `c2c_wire_ack_targets` | one per source message, bounded only through the dedup budget | `wal_machine.erl:1648–1660` |
+| `group_action_targets` | one per group message, bounded only through the dedup budget (added 2026-12-15) | `wal_machine.erl:2019–2021`, `2025` |
 | Receipt queries | fenced, customer-service and widget receipts are read straight from the tombstone and return `accepted_at_ms`; a missing tombstone answers `missing`, and the caller may retry | `imboy_journal_fenced_append.erl:207–218`, `237–266` |
 | Projector verification | the projector looks the tombstone up before projecting and aborts the transaction when it is missing | Backend `src/msg_s2c_delete_projection.erl:10`, `src/repo/msg_journal_channel_projection.erl:20`, `src/repo/msg_journal_c2c_action_revoke_edit_projection.erl:167` and twelve or more sites |
 | Replay references | offline pull lists mark `acknowledged` from tombstones | `wal_machine.erl:1578–1580`, `1627` |
 | Device receipts | once the target payload is reclaimed, the receipt is already denied | `wal_machine.erl:1514–1523`, `1676–1689` |
 | `cs_legacy_seeds` | one per customer-service conversation, never removed | `imboy_journal_cs_legacy.erl:126–128` |
 
-Conclusion: as soon as a tombstone can be retired, `event_ids` and the two per-source-message indexes must
+Conclusion: as soon as a tombstone can be retired, `event_ids` and the three per-source-message indexes must
 be deleted in the same command, or they turn from "bounded indirectly" into genuinely unbounded. And
 retirement must come after payload reclamation, or the projector will treat a legitimate event as untrusted.
 
@@ -514,7 +526,7 @@ They are two different rule sets.
 | `lease_fences` | 1,000,000 | +1 per login session, +1 per device, +2 per direct-message pair | `lease_capacity_exceeded`; WebSocket attach impossible |
 | `lease_partitions` | 100,000 | one tenant binding per protected partition | `lease_capacity_exceeded` |
 | `partition_seq` | 100,000 | one per partition; not deleted when payloads are reclaimed | `partition_capacity_exceeded`; no new conversation can start |
-| `delete_source_witnesses`, `c2c_wire_ack_targets` | through the dedup budget | one per source message | exhausted together with the idempotency map |
+| `delete_source_witnesses`, `c2c_wire_ack_targets`, `group_action_targets` | through the dedup budget | one per source message | exhausted together with the idempotency map |
 | `cs_legacy_seeds` | `max_partitions` | one per customer-service conversation | `cs_seed_capacity` |
 | `partition_cutovers`, `partition_owners`, `group_members`, `delete_member_since` | no explicit cap | with groups and partitions | snapshots keep growing |
 
@@ -569,6 +581,7 @@ made in `apply/3`.
 | receipt-carrying guarded tombstones | no, the receipt body is the data | the retention horizon has passed and the payload is reclaimed | inside the receipt query window |
 | `event_ids` | — | in the same command as the tombstone | same as the tombstone |
 | `c2c_wire_ack_targets` | — | together with the source tombstone | same as the source tombstone |
+| `group_action_targets` | — | together with the source tombstone | same as the source tombstone |
 | `delete_source_witnesses` | no | the product's delete window has passed and no live delete event references it | window not passed, or still referenced |
 | cutover reservation tombstones | — | after the upgrade time plus the retention horizon | — |
 | `resolved` revision fences | keeping only the revision still occupies the key, so there is nothing to gain | the entity's lifecycle ended (explicit command), or the idle period passed and the key family opted into idle retirement | `pending`; entity keys cached for long by readers |
