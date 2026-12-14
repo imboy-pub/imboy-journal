@@ -132,6 +132,27 @@ require the exact retained original event. An accepted receipt can be retried af
 target body is reclaimed. Widget credentials have no device binding, so they cannot
 issue device receipts.
 
+### 普通租约上限 2040 秒 / Ordinary lease ceiling 2040 s · v59
+
+有效机器版本 v59 起，普通 `session` 与 `c2c_send` 租约的 `expires_at_ms - issued_at_ms`
+上限从 1800000ms 提高到 2040000ms（30 分钟停库窗 + 4×60s 客户端心跳间隔：停库前至多
+一个心跳周期的租约年龄 + 恢复后下一次心跳 + 允许一次心跳失败 + 一个周期余量）。
+有效机器版本 ≤58 的命令回放与混合版本集群仍按 1800000ms 校验，保证确定性。
+签发与校验模型不变：租约只能来自 PostgreSQL 权威事实，围栏吊销立即生效，Ra 时钟
+到期判定不变；企业设备 proof（10 小时）与命令形状不变。旧 Backend 仍可用 ≤1800s
+租约与新 Journal 协作；新 Backend 的 2040s 租约需要 Journal 先升级到 v59。
+
+From effective machine version v59, ordinary `session` and `c2c_send` leases may have
+`expires_at_ms - issued_at_ms` up to 2040000ms (30 min outage + 4 x 60 s client heartbeat
+interval: up to one heartbeat of age before the outage, the next heartbeat after recovery,
+one tolerated miss and one interval of slack). Commands applied at effective machine
+version <=58 keep the 1800000ms ceiling for deterministic replay and mixed clusters.
+Issuance and verification are otherwise unchanged: leases come only from authoritative
+PostgreSQL facts, fence revocation still takes effect immediately and Ra-time expiry is
+unchanged; enterprise device proofs (10 h) and command shapes are unchanged. An old
+Backend still interoperates with a v59 Journal using <=1800 s leases; v59 Journal must be
+rolled out before a Backend issues 2040 s leases.
+
 ### 自退与群主转让 / Self-leave and ownership transfer · v48
 
 后续候选 `pg30_bound5_v48_20261212` 在同一隔离节点加载 v48，复用 v47 数据目录。

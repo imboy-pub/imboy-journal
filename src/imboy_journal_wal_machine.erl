@@ -27,7 +27,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 58).
+-define(MACHINE_VERSION, 59).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -2774,7 +2774,7 @@ check_rtc_sibling_leases(_, _, _, _, _) ->
     {error, lease_event_identity_mismatch}.
 
 check_rtc_sender_at_head(#{tenant := Tenant, actor := Actor, subject := Peer} = Proof, Sequence, Meta, State) ->
-    case imboy_journal_lease:valid_proof(c2c_send, Proof) of
+    case imboy_journal_lease:valid_for_command(c2c_send, Proof, Meta) of
         true ->
             Partition = imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
             case maps:get(Partition, maps:get(partition_seq, State), 0) of
@@ -2800,7 +2800,7 @@ check_rtc_leases_at_head(Tenant, Actor, Peer, First, Second, Sequence, Meta, Sta
 append_rtc_signal(Meta, ExpectedSeq, #{tenant := Tenant, actor := Actor, subject := Peer} = Proof,
         #{event_type := <<"rtc.signal.accepted">>, schema_version := 1,
           partition_key := Partition, producer_id := Producer} = Event, State) ->
-    IdentityMatches = imboy_journal_lease:valid_proof(c2c_send, Proof) andalso
+    IdentityMatches = imboy_journal_lease:valid_for_command(c2c_send, Proof, Meta) andalso
         Producer =:= integer_to_binary(Actor) andalso
         Partition =:= imboy_journal_lease:rtc_partition(Tenant, Actor, Peer),
     case {IdentityMatches, imboy_journal_lease:protected(Partition, State)} of

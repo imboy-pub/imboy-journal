@@ -446,3 +446,56 @@ enterprise_long_lease_is_versioned_and_keeps_revocation_test() ->
         c2c_send, Lease, Meta#{system_time := Issued + 3600000}, State)),
     {Revoked, ok} = imboy_journal_lease:publish({user, ?T, 101}, maps:get(actor, Versions) + 1, revoked, State),
     ?assertEqual({error, lease_fence_mismatch}, imboy_journal_lease:check(c2c_send, Lease, Meta, Revoked)).
+
+ordinary_long_lease_is_versioned_and_keeps_revocation_test() ->
+    {State, {ok, Versions}} = imboy_journal_lease:ensure_versions(c2c_send, identity(), initial()),
+    Issued = 1000,
+    Long = 2040000,
+    Lease = (identity())#{aud => c2c_send, versions => Versions, issued_at_ms => Issued,
+        expires_at_ms => Issued + Long},
+    Meta = #{machine_version => 59, system_time => Issued + 1999999},
+    %% 2040 s is accepted only by the new effective machine version...
+    ?assertEqual(ok, imboy_journal_lease:check(c2c_send, Lease, Meta, State)),
+    %% ...while v58 keeps its 1800 s ceiling for replay determinism.
+    ?assertEqual({error, invalid_lease_proof}, imboy_journal_lease:check(
+        c2c_send, Lease, Meta#{machine_version := 58}, State)),
+    %% One millisecond over the new ceiling is still rejected.
+    ?assertEqual({error, invalid_lease_proof}, imboy_journal_lease:check(
+        c2c_send, Lease#{expires_at_ms := Issued + Long + 1}, Meta, State)),
+    %% Expiry follows the replicated Ra admission time.
+    ?assertEqual({error, lease_expired}, imboy_journal_lease:check(
+        c2c_send, Lease, Meta#{system_time := Issued + Long}, State)),
+    %% Revocation still invalidates the longer lease immediately.
+    {Revoked, ok} = imboy_journal_lease:publish({user, ?T, 101}, maps:get(actor, Versions) + 1, revoked, State),
+    ?assertEqual({error, lease_fence_mismatch}, imboy_journal_lease:check(c2c_send, Lease, Meta, Revoked)).
+
+lease_ceiling_is_versioned_in_wal_machine_test() ->
+    S0 = new_state(),
+    Proof = (proof())#{issued_at_ms => 1000, expires_at_ms => 1000 + 2040000},
+    Meta59 = #{machine_version => 59, index => 30, system_time => 1000 + 1999999},
+    ?assertEqual({S0, ok}, imboy_journal_wal_machine:apply(Meta59, {check_lease, c2c_send, Proof}, S0)),
+    ?assertEqual(
+        {S0, {error, invalid_lease_proof}},
+        imboy_journal_wal_machine:apply(Meta59#{machine_version := 58}, {check_lease, c2c_send, Proof}, S0)
+    ),
+    ?assertEqual(
+        {S0, {error, invalid_lease_proof}},
+        imboy_journal_wal_machine:apply(
+            Meta59#{index := 31},
+            {check_lease, c2c_send, Proof#{expires_at_ms := 1000 + 2040001}},
+            S0
+        )
+    ),
+    ?assertEqual(
+        {S0, {error, lease_expired}},
+        imboy_journal_wal_machine:apply(
+            Meta59#{index := 32, system_time := 1000 + 2040000},
+            {check_lease, c2c_send, Proof},
+            S0
+        )
+    ),
+    {Revoked, ok} = run({set_lease_fence, {relation, ?T, 101, 202}, 6, revoked}, S0),
+    ?assertEqual(
+        {Revoked, {error, lease_fence_mismatch}},
+        imboy_journal_wal_machine:apply(Meta59#{index := 33}, {check_lease, c2c_send, Proof}, Revoked)
+    ).
