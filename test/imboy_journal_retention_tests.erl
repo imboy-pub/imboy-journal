@@ -40,7 +40,9 @@ policy_is_validated_and_enabled_only_with_a_witness_window_test() ->
         #{untimed => sometimes},
         #{horizons_ms => horizons(#{message => 0})},
         #{margin_ms => 0},
-        #{witness_retention_ms => 367 * 24 * ?HOUR}
+        #{witness_retention_ms => 367 * 24 * ?HOUR},
+        #{recheck_interval_ms => 999},
+        #{recheck_interval_ms => 86400001}
     ],
     S4 = lists:foldl(
         fun(Overrides, Acc) ->
@@ -52,20 +54,21 @@ policy_is_validated_and_enabled_only_with_a_witness_window_test() ->
         Bad
     ),
     ?assertEqual(S0, S4),
-    %% A partial policy is completed from the defaults and starts a backfill pass.
+    %% A partial policy is completed from the defaults. An empty table needs no
+    %% backfill pass: every later tombstone is indexed when it is accepted.
     {S5, ok} = run(?META(5, T), {set_retention_policy, policy(#{})}, S4),
-    ?assertEqual(#{next => 0, left => 64}, maps:get(idem_backfill, S5)),
+    ?assertNot(maps:is_key(idem_backfill, S5)),
     ?assertEqual(T, maps:get(idem_epoch_time, S5)),
     ?assertEqual(true, maps:get(retention_enabled, ?WAL_MACHINE:overview(S5))),
     %% Re-applying the same scheduling changes nothing; a horizon change restarts it.
     {S6, ok} = run(?META(6, T + 1), {set_retention_policy, policy(#{untimed => reject})}, S5),
-    ?assertEqual(#{next => 0, left => 64}, maps:get(idem_backfill, S6)),
+    ?assertNot(maps:is_key(idem_backfill, S6)),
     ?assertEqual(reject, maps:get(untimed, maps:get(retention_policy, S6))),
     S7 = finish_backfill(S6, T + 2, 7),
-    ?assertNot(maps:is_key(idem_backfill, S7)),
+    ?assertEqual(S6, S7),
     Changed = policy(#{horizons_ms => horizons(#{message => 2 * ?HORIZON})}),
     {S8, ok} = run(?META(80, T + 3), {set_retention_policy, Changed}, S7),
-    ?assertEqual(#{next => 0, left => 64}, maps:get(idem_backfill, S8)),
+    ?assertNot(maps:is_key(idem_backfill, S8)),
     %% The command needs replicated time.
     NoClock = maps:remove(system_time, ?META(81, T)),
     ?assertEqual({S8, {error, admission_clock_unavailable}},
@@ -96,11 +99,13 @@ enabling_backfills_legacy_tombstones_and_recovers_capacity_test() ->
     S6 = checkpoint(S5, <<"partition-1">>, 4, ?T0 + 10, 6),
     T1 = ?T0 + ?HOUR,
     {S7, ok} = run(?META(7, T1), {set_retention_policy, policy(#{})}, S6),
-    %% One canonical bucket per command, and nothing retires until the pass is done.
+    %% A small table is a single bucket: one command indexes all of it, and
+    %% nothing retires until the pass is done.
+    ?assertEqual(#{next => 0, left => 1, buckets => 1}, maps:get(idem_backfill, S7)),
     {S8, {ok, 0}} = run(?META(8, T1 + 1), reclaim(256), S7),
-    ?assertEqual(63, maps:get(left, maps:get(idem_backfill, S8))),
+    ?assertNot(maps:is_key(idem_backfill, S8)),
     ?assertEqual(4, entries(S8)),
-    S9 = finish_backfill(S8, T1 + 2, 9),
+    S9 = S8,
     ?assertNot(maps:is_key(idem_backfill, S9)),
     ?assertEqual(0, maps:get(retention_backfill_buckets_left, ?WAL_MACHINE:overview(S9))),
     %% Legacy entries have no usable admission time, so they are scheduled from the
@@ -123,6 +128,32 @@ enabling_backfills_legacy_tombstones_and_recovers_capacity_test() ->
     {S11, {ok, committed, <<"event-5">>, <<"partition-1">>, 5}} =
         run(?META(11, ?DUE(T1) + 1000), {append, event(5)}, S10),
     ?assertEqual(1, entries(S11)).
+
+backfill_pass_is_sized_from_the_table_test() ->
+    Epoch = ?T0,
+    Tombstone = {<<>>, {canonical_etf_v1, <<>>}, <<"p">>, 1},
+    %% Just over one bucket: two commands, each indexing one deterministic slice.
+    Large = maps:from_list([{<<N:64>>, Tombstone} || N <- lists:seq(1, 15626)]),
+    S1 = run_policy(Epoch, 1, Large),
+    ?assertEqual(#{next => 0, left => 2, buckets => 2}, maps:get(idem_backfill, S1)),
+    {S2, {ok, 0}} = run(?META(2, Epoch + 1), reclaim(256), S1),
+    ?assertEqual(#{next => 1, left => 1, buckets => 2}, maps:get(idem_backfill, S2)),
+    Indexed = gb_sets:size(maps:get(idem_expiry, S2)),
+    ?assert(Indexed > 0 andalso Indexed < 15626),
+    {S3, {ok, 0}} = run(?META(3, Epoch + 2), reclaim(256), S2),
+    ?assertNot(maps:is_key(idem_backfill, S3)),
+    ?assertEqual(15626, gb_sets:size(maps:get(idem_expiry, S3))),
+    ?assertEqual([{?DUE(Epoch), idem, <<1:64>>}],
+                 [Entry || {_, _, <<1:64>>} = Entry <- gb_sets:to_list(maps:get(idem_expiry, S3))]),
+    %% The default full table still takes at most 64 commands.
+    Full = maps:from_list([{<<N:64>>, Tombstone} || N <- lists:seq(1, 1000000)]),
+    S5 = run_policy(Epoch, 4, Full),
+    ?assertEqual(#{next => 0, left => 64, buckets => 64}, maps:get(idem_backfill, S5)).
+
+run_policy(Epoch, Index, Idempotency) ->
+    S0 = (init(#{}))#{idempotency => Idempotency},
+    {S1, ok} = run(?META(Index, Epoch), {set_retention_policy, policy(#{})}, S0),
+    S1.
 
 one_command_examines_at_most_limit_entries_test() ->
     S0 = enabled(#{max_dedup_entries => 10}),
@@ -224,6 +255,25 @@ lagging_consumer_keeps_tombstone_until_it_catches_up_test() ->
     ?assert(maps:is_key(Id, maps:get(idempotency, S5))),
     {S6, {ok, 1}} = run(?META(16, ?DUE(T) + 2 * ?HORIZON), reclaim(256), S5),
     ?assertEqual(#{}, maps:get(idempotency, S6)).
+
+recheck_interval_is_a_policy_item_test() ->
+    S0 = enabled(#{max_dedup_entries => 10}, #{recheck_interval_ms => 5000}),
+    ?assertEqual(5000, maps:get(recheck_interval_ms, maps:get(retention_policy, S0))),
+    ?assertEqual(60000, maps:get(recheck_interval_ms, ?RETENTION:default_policy())),
+    T = ?T0 + 1000,
+    {S1, {ok, committed, Id, _, 1}} = run(?META(10, T), {append, timed(1, T - 500)}, S0),
+    %% Due but live: re-queued for the configured interval instead of the default minute.
+    {S2, {ok, 0}} = run(?META(11, ?DUE(T)), reclaim(256), S1),
+    ?assertEqual([{?DUE(T) + 5000, idem, Id}], gb_sets:to_list(maps:get(idem_expiry, S2))),
+    ?assertEqual([], ?WAL_MACHINE:tick(?DUE(T) + 4999, S2)),
+    ?assertMatch([{append, {reclaim_expired_idempotency, _}, noreply}],
+                 ?WAL_MACHINE:tick(?DUE(T) + 5000, S2)),
+    %% Changing it does not reschedule the index: only the scheduling items do.
+    Shorter = policy(#{recheck_interval_ms => 1000}),
+    {S3, ok} = run(?META(12, ?DUE(T) + 1), {set_retention_policy, Shorter}, S2),
+    ?assertEqual(gb_sets:to_list(maps:get(idem_expiry, S2)),
+                 gb_sets:to_list(maps:get(idem_expiry, S3))),
+    ?assertEqual(1000, maps:get(recheck_interval_ms, maps:get(retention_policy, S3))).
 
 joint_reclamation_removes_related_indexes_in_the_same_command_test() ->
     S0 = enabled(#{max_dedup_entries => 10}),

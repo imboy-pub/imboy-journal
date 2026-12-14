@@ -46,13 +46,17 @@ tombstones and witnesses are removed exclusively when the replicated
 -define(CLASSES, [ack, message, action, mutation, notice, delete, fenced, cs, enterprise, legacy]).
 -define(RESERVABLE_CLASSES, [ack, message, action, mutation, notice, delete, fenced, cs, enterprise]).
 -define(POLICY_KEYS, [enabled, horizons_ms, margin_ms, future_skew_ms, clock_tolerance_ms, untimed,
-                      reserve_entries, reserve_classes, witness_retention_ms]).
+                      reserve_entries, reserve_classes, witness_retention_ms, recheck_interval_ms]).
 %% Changing any of these invalidates the schedule of every indexed entry.
 -define(SCHEDULING_KEYS, [horizons_ms, margin_ms, witness_retention_ms]).
-%% A bucket function must give the same answer on every member. The machine already
-%% derives replicated partition keys from erlang:phash2/2 (C2C and S2C receipts, RTC
-%% shards), so it is the established choice here too.
+%% A legacy table is indexed one bucket per command, at most ?BACKFILL_BUCKETS
+%% buckets in a pass, so each command adds about ?BACKFILL_ENTRIES_PER_BUCKET
+%% entries at the full default table size. A bucket function must give the same
+%% answer on every member. The machine already derives replicated partition keys
+%% from erlang:phash2/2 (C2C and S2C receipts, RTC shards), so it is the
+%% established choice here too.
 -define(BACKFILL_BUCKETS, 64).
+-define(BACKFILL_ENTRIES_PER_BUCKET, 15625).
 -define(RECLAIM_LIMIT, 256).
 -define(PRESSURE_LIMIT, 1024).
 -define(MAX_RECLAIM_LIMIT, 4096).
@@ -90,7 +94,8 @@ default_policy() ->
         untimed => allow,
         reserve_entries => 0,
         reserve_classes => [],
-        witness_retention_ms => undefined
+        witness_retention_ms => undefined,
+        recheck_interval_ms => ?MINUTE_MS
     }.
 
 -spec policy(map()) -> map().
@@ -345,13 +350,22 @@ set_policy(Input, Now, State) when is_integer(Now), Now > 0, Now =< ?MAX_TIME ->
                     %% Every tombstone present now was accepted before this command, so the
                     %% command's replicated time is a safe schedule origin for all of them.
                     Epoch = max(Now, maps:get(idem_reclaim_floor, State, 0)),
-                    Restarted = State#{
+                    Base = State#{
                         retention_policy => Policy,
                         idem_expiry => gb_sets:empty(),
                         idem_links => #{},
-                        idem_epoch_time => Epoch,
-                        idem_backfill => #{next => 0, left => ?BACKFILL_BUCKETS}
+                        idem_epoch_time => Epoch
                     },
+                    %% An empty store has nothing to index: every later tombstone is
+                    %% indexed when it is accepted, so reclamation can start at once.
+                    Legacy = map_size(maps:get(idempotency, State)) +
+                        map_size(maps:get(delete_source_witnesses, State, #{})) +
+                        map_size(maps:get(c2c_wire_ack_targets, State, #{})),
+                    Restarted = case backfill_buckets(Legacy) of
+                                    0 -> maps:remove(idem_backfill, Base);
+                                    Buckets -> Base#{idem_backfill => #{next => 0, left => Buckets,
+                                                                         buckets => Buckets}}
+                                end,
                     {ok, Restarted, true};
                 {false, _} ->
                     Stopped = maps:remove(idem_backfill,
@@ -407,8 +421,9 @@ validate_policy(Input, MaxDedupEntries) when is_map(Input) ->
          in_range(Margin, 1, ?MAX_MARGIN_MS) andalso
          in_range(maps:get(future_skew_ms, Policy), 0, Margin - 1) andalso
          in_range(maps:get(clock_tolerance_ms, Policy), 0, ?MAX_MARGIN_MS) andalso
-         lists:member(maps:get(untimed, Policy), [allow, reject]) andalso
-         in_range(maps:get(reserve_entries, Policy), 0, MaxDedupEntries - 1) andalso
+    lists:member(maps:get(untimed, Policy), [allow, reject]) andalso
+    in_range(maps:get(recheck_interval_ms, Policy), 1000, ?DAY_MS) andalso
+    in_range(maps:get(reserve_entries, Policy), 0, MaxDedupEntries - 1) andalso
          valid_classes(maps:get(reserve_classes, Policy)) andalso
          valid_witness_retention(Policy) of
         true ->
@@ -504,7 +519,9 @@ drain(T, Limit, State, Retired) ->
                                  requeue ->
                                      %% The body is still retained: look again later instead
                                      %% of blocking the queue head.
-                                     index(State1, max(At, T + ?RECHECK_INTERVAL_MS), Kind, Key);
+                                     Recheck = maps:get(recheck_interval_ms, policy(State),
+                                                        ?RECHECK_INTERVAL_MS),
+                                     index(State1, max(At, T + Recheck), Kind, Key);
                                  _ ->
                                      State1
                              end,
@@ -627,38 +644,48 @@ witness_time(_, Default) -> Default.
 %%--------------------------------------------------------------------
 
 %% Tombstones that predate the policy have no index entry yet. One command scans
-%% one of ?BACKFILL_BUCKETS buckets, so a full table costs many short commands
-%% instead of one long one. Every member derives the same buckets, and no entry is
-%% retired until the whole pass has finished.
-backfill(#{next := Bucket, left := Left}, T, State) ->
+%% one bucket of ?BACKFILL_BUCKETS at most, so a full table costs many short
+%% commands instead of one long one. Every member derives the same buckets, and
+%% no entry is retired until the whole pass has finished.
+backfill(#{next := Bucket} = Pending, T, State) ->
     Policy = policy(State),
+    Of = maps:get(buckets, Pending, ?BACKFILL_BUCKETS),
     Epoch = maps:get(idem_epoch_time, State, T),
     WithTombstones = maps:fold(
-        fun(Key, Tombstone, Acc) -> index_legacy_tombstone(Key, Tombstone, Bucket, Epoch, Policy, Acc) end,
+        fun(Key, Tombstone, Acc) -> index_legacy_tombstone(Key, Tombstone, Bucket, Of, Epoch, Policy, Acc) end,
         maps:get(idem_expiry, State, gb_sets:empty()),
         maps:get(idempotency, State)
     ),
     WithWitnesses = maps:fold(
-        fun(Key, Witness, Acc) -> index_legacy_witness(Key, Witness, Bucket, Epoch, Policy, Acc) end,
+        fun(Key, Witness, Acc) -> index_legacy_witness(Key, Witness, Bucket, Of, Epoch, Policy, Acc) end,
         WithTombstones,
         maps:get(delete_source_witnesses, State, #{})
     ),
     Links = maps:fold(
-        fun(WireKey, Target, Acc) -> link_legacy_target(WireKey, Target, Bucket, Acc) end,
+        fun(WireKey, Target, Acc) -> link_legacy_target(WireKey, Target, Bucket, Of, Acc) end,
         maps:get(idem_links, State, #{}),
         maps:get(c2c_wire_ack_targets, State, #{})
     ),
     Tracked = put_links(Links, State#{idem_expiry => WithWitnesses}),
-    case Left of
+    case maps:get(left, Pending) of
         1 -> maps:remove(idem_backfill, Tracked);
-        _ -> Tracked#{idem_backfill => #{next => Bucket + 1, left => Left - 1}}
+        Left -> Tracked#{idem_backfill => Pending#{next => Bucket + 1, left => Left - 1}}
     end.
 
-in_bucket(Key, Bucket) ->
-    erlang:phash2(Key, ?BACKFILL_BUCKETS) =:= Bucket.
+%% The number of buckets is a function of the replicated table sizes, so every
+%% member derives the same pass from the command that enabled the policy.
+-spec backfill_buckets(non_neg_integer()) -> non_neg_integer().
+backfill_buckets(0) ->
+    0;
+backfill_buckets(Legacy) ->
+    Full = (Legacy + ?BACKFILL_ENTRIES_PER_BUCKET - 1) div ?BACKFILL_ENTRIES_PER_BUCKET,
+    max(1, min(?BACKFILL_BUCKETS, Full)).
 
-index_legacy_tombstone(Key, Tombstone, Bucket, Epoch, Policy, Index) ->
-    case in_bucket(Key, Bucket) of
+in_bucket(Key, Bucket, Of) ->
+    erlang:phash2(Key, Of) =:= Bucket.
+
+index_legacy_tombstone(Key, Tombstone, Bucket, Of, Epoch, Policy, Index) ->
+    case in_bucket(Key, Bucket, Of) of
         false ->
             Index;
         true ->
@@ -674,8 +701,8 @@ legacy_retire_at(Tombstone, Epoch, Policy) ->
            end,
     Base + horizon(tombstone_class(Tombstone), Policy) + maps:get(margin_ms, Policy).
 
-index_legacy_witness(Key, Witness, Bucket, Epoch, Policy, Index) ->
-    case in_bucket(Key, Bucket) of
+index_legacy_witness(Key, Witness, Bucket, Of, Epoch, Policy, Index) ->
+    case in_bucket(Key, Bucket, Of) of
         false ->
             Index;
         true ->
@@ -684,10 +711,10 @@ index_legacy_witness(Key, Witness, Bucket, Epoch, Policy, Index) ->
             index_add(Index, At, witness, Key)
     end.
 
-link_legacy_target(_WireKey, ambiguous, _Bucket, Acc) ->
+link_legacy_target(_WireKey, ambiguous, _Bucket, _Of, Acc) ->
     Acc;
-link_legacy_target(WireKey, Target, Bucket, Acc) ->
-    case in_bucket(WireKey, Bucket) of
+link_legacy_target(WireKey, Target, Bucket, Of, Acc) ->
+    case in_bucket(WireKey, Bucket, Of) of
         false -> Acc;
         true -> maps:update_with(Target, fun(L) -> L#{wire => WireKey} end, #{wire => WireKey}, Acc)
     end.
