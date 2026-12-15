@@ -180,7 +180,7 @@ escript test/soak/retention_soak.escript <lib 目录> <数据目录> <报告文�
 1. Backend 给**每一个**写幂等表的调用点带上 `request_time_ms`，并处理 `request_expired`、`request_time_in_future`、
    `request_time_required`。否则被退役的不带时间的请求，晚到的重试会再次提交（第 4 节第 3 行）。
 2. 与产品确认 S2C 删除的时限，得到 `witness_retention_ms`；它必须不小于 `mutation` 时限加余量。
-3. 确认实施记录里的 P-4：未来容差是 `margin_ms − future_skew_ms`（默认 55 分钟），设计原文是 5 分钟。
+3. P-4 已由属主确认（2026-12-15）：未来容差保持 `margin_ms − future_skew_ms`（默认 55 分钟；设计原文是 5 分钟）。
 4. 确认 D-2：创建后超过时限仍未被受理的消息会被拒绝，客户端需要处理 `request_expired`。
 5. 全部成员升级到机器 v60、确认 `effective_machine_version` 为 60 之后再下发策略；v58 读不懂 v60 的快照，
    不能只回退二进制。
@@ -383,8 +383,8 @@ The retention policy is disabled by default. Before enabling it:
    whose tombstone was retired commits again (row 3 of section 4).
 2. The S2C delete time limit is agreed with the product owner to give `witness_retention_ms`, which must be at least the
    `mutation` horizon plus the margin.
-3. P-4 of the implementation record is confirmed: the future tolerance is `margin_ms − future_skew_ms` (55 minutes by
-   default); the design text says 5 minutes.
+3. P-4 of the implementation record is confirmed by the owner (2026-12-15): the future tolerance is
+   `margin_ms − future_skew_ms` (55 minutes by default); the design text says 5 minutes.
 4. D-2 is confirmed: a message created more than one horizon ago and still not admitted is refused, and the client has to
    handle `request_expired`.
 5. Every member runs machine v60 and `effective_machine_version` is 60 before the policy is set; v58 cannot read a
