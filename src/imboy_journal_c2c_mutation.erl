@@ -4,7 +4,7 @@
 
 -define(TYPE, <<"message.c2c.mutation.v1">>).
 
-event(Epoch, #{kind := Kind, target := Target, request_id := RequestId, content := Content},
+event(Epoch, #{kind := Kind, target := Target, request_id := RequestId, content := Content} = Request,
       #{tenant := Tenant, actor := Actor, subject := Peer, device := Device})
   when is_integer(Epoch), Epoch > 0, Epoch =< 16#7fffffffffffffff,
        is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128,
@@ -17,7 +17,7 @@ event(Epoch, #{kind := Kind, target := Target, request_id := RequestId, content 
     case normalize_target(Kind, Target, Content) of
         {ok, Validated} ->
             Body = case Kind of read -> Device; _ -> Content end,
-            build_event({Tenant, Epoch, Actor, Peer, Kind, Validated, RequestId}, Body);
+            build_event({Tenant, Epoch, Actor, Peer, Kind, Validated, RequestId}, Body, Request);
         error -> {error, invalid_c2c_mutation}
     end;
 event(_, _, _) ->
@@ -47,13 +47,15 @@ bounded_targets(_, _) -> false.
 valid_target(Target) ->
     is_binary(Target) andalso byte_size(Target) > 0 andalso byte_size(Target) =< 40.
 
-build_event({_, _, Actor, Peer, _, _, _} = Identity, Content) ->
+%% ADR-0006 1.7: an optional `request_time_ms` in the request travels into the
+%% event, so it takes part in the fingerprint and a retry has to repeat it.
+build_event({_, _, Actor, Peer, _, _, _} = Identity, Content, Request) ->
     Digest = crypto:hash(sha256, encode(Identity)),
     Id = <<"c2cmut:", (binary:encode_hex(Digest))/binary>>,
     Partition = iolist_to_binary([<<"c2cmut:">>, integer_to_binary(Actor), $:, integer_to_binary(Peer)]),
-    {ok, #{event_id => Id, idempotency_key => Id, partition_key => Partition,
+    {ok, maps:merge(#{event_id => Id, idempotency_key => Id, partition_key => Partition,
            event_type => ?TYPE, schema_version => 1, producer_id => integer_to_binary(Actor),
-           payload => encode({Identity, Content})}}.
+           payload => encode({Identity, Content})}, imboy_journal_retention:request_time_field(Request))}.
 
 encode(Term) -> term_to_binary(Term, [deterministic, {minor_version, 2}]).
 

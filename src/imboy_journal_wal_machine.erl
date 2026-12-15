@@ -27,7 +27,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 59).
+-define(MACHINE_VERSION, 60).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -187,8 +187,16 @@ apply(#{machine_version := V} = Meta, {cs_response_state, Request, Proof}, State
 apply(#{machine_version := V} = Meta, {cs_conversation_replay, Request, Proof, ReplyTo, Ref}, State)
     when V >= 55 ->
     cs_conversation_replay(Meta, Request, Proof, ReplyTo, Ref, State);
+apply(#{machine_version := V, system_time := Now} = Meta,
+      {cs_legacy_reservation, Tenant, Scope, {reserve_batch, _, Ids} = Operation}, State)
+  when V >= 60, is_integer(Now), Now > 0, is_list(Ids), length(Ids) =< 128 ->
+    %% New cutover reservations join the retention index with their own reservation time.
+    Seen = maps:get(idempotency, State),
+    {Next, Entry} = imboy_journal_cs_legacy:apply(Tenant, Scope, Operation, State),
+    Reserved = [Id || Id <- Ids, maps:is_key(Id, maps:get(idempotency, Next)), not maps:is_key(Id, Seen)],
+    control_result(Meta, {imboy_journal_retention:track_reservations(Now, Reserved, Next), Entry});
 apply(#{machine_version := V} = Meta, {cs_legacy_reservation, Tenant, Scope, Operation}, State)
-    when V >= 54 ->
+  when V >= 54 ->
     control_result(Meta, imboy_journal_cs_legacy:apply(Tenant, Scope, Operation, State));
 apply(#{machine_version := V}, {append_fenced_event, #{scope := <<"cs-conversation:", _/binary>>}, _, _}, State)
     when V >= 53 ->
@@ -777,6 +785,25 @@ apply(#{machine_version := V, system_time := Now, index := Index} = Meta, reclai
     case Count > 0 andalso imboy_journal_expiring_grant:empty(Next) of
         true -> {Next, {ok, Count}, [{release_cursor, Index, Next}]};
         false -> control_result(Meta, {Next, {ok, Count}})
+    end;
+%% ADR-0006: the leader tick only proposes. Tombstones and delete witnesses leave
+%% the authoritative state exclusively through this replicated command.
+apply(#{machine_version := V, system_time := Now, index := Index} = Meta,
+      {reclaim_expired_idempotency, Limit}, State)
+  when V >= 60, is_integer(Now), Now > 0, is_integer(Limit), Limit > 0 ->
+    case Limit > imboy_journal_retention:max_reclaim_limit() of
+        true -> {State, {error, invalid_reclaim_limit}};
+        false ->
+            {Next, Count} = imboy_journal_retention:reclaim(Meta, Limit, State),
+            case Count > 0 of
+                true -> {Next, {ok, Count}, [{release_cursor, Index, Next}]};
+                false -> {Next, {ok, 0}}
+            end
+    end;
+apply(#{machine_version := V} = Meta, {set_retention_policy, Policy}, State) when V >= 60 ->
+    case imboy_journal_retention:set_policy(Policy, maps:get(system_time, Meta, 0), State) of
+        {ok, Next, _Restarted} -> control_result(Meta, {Next, ok});
+        {error, _} = Error -> {State, Error}
     end;
 apply(#{index := Index}, snapshot, State) ->
     {State, ok, [{release_cursor, Index, State}]};
@@ -1516,13 +1543,13 @@ append_authorized_s2c_ack(Target, #{tenant := Tenant, actor := Actor}, Event, Me
         {ok, #{s2c_delete_inbox_keys := Keys, s2c_delete_scope := Scope}} ->
             case lists:any(fun({T, U, _}) -> T =:= Tenant andalso U =:= Actor end, Keys)
                  andalso s2c_replay_visible(Scope, Tenant, Actor, Meta, State) of
-                true -> commit_s2c_ack(Event, Meta, State);
+                true -> commit_s2c_ack(Target, Event, Meta, State);
                 false -> {State, {error, s2c_delivery_denied}}
             end;
         _ -> {State, {error, s2c_delivery_denied}}
     end.
 
-commit_s2c_ack(#{event_id := Id, partition_key := Partition} = Event, Meta, State) ->
+commit_s2c_ack(Target, #{event_id := Id, partition_key := Partition} = Event, Meta, State) ->
     case maps:find(Id, maps:get(idempotency, State)) of
         {ok, {Id, {guarded_s2c_ack_v30, Hash}, Partition, Seq}} ->
             {State, compare_fingerprint(30, Event, {canonical_etf_v1, Hash},
@@ -1530,7 +1557,7 @@ commit_s2c_ack(#{event_id := Id, partition_key := Partition} = Event, Meta, Stat
         {ok, _} -> {State, {error, s2c_receipt_conflict}};
         error ->
             case validate_event(Event, State) of
-                ok -> append_valid_event(Meta#{s2c_receipt => true}, Event, State);
+                ok -> append_valid_event(Meta#{s2c_receipt => true, ack_target => Target}, Event, State);
                 Error -> {State, Error}
             end
     end.
@@ -1647,7 +1674,8 @@ c2c_ack_target(_, _, _, _) ->
 
 %% Keep ambiguity after payload reclamation. There is at most one alias key
 %% per source event already charged to the Journal deduplication budget.
-remember_c2c_wire_target(#{delete_source := {Tenant, _, Sender, Recipient, {c2c, Did}}},
+remember_c2c_wire_target(#{delete_source := {Tenant, _, Sender, Recipient, {c2c, Did}},
+                           machine_version := V},
         #{c2c_inbox_key := {Tenant, Recipient, _}, event_id := Target}, Event, State) ->
     case imboy_journal_c2c_receipt:wire_message_id(Event, Sender, Recipient, Did) of
         {ok, MsgId} ->
@@ -1657,7 +1685,12 @@ remember_c2c_wire_target(#{delete_source := {Tenant, _, Sender, Recipient, {c2c,
                 Target -> Target;
                 _ -> ambiguous
             end,
-            State#{c2c_wire_ack_targets => Targets#{Key => Binding}};
+            Bound = State#{c2c_wire_ack_targets => Targets#{Key => Binding}},
+            case Binding of
+                %% An ambiguous alias is not owned by this event alone.
+                ambiguous -> Bound;
+                _ -> imboy_journal_retention:link_wire_target(V, Bound, Key, Target)
+            end;
         error -> State
     end;
 remember_c2c_wire_target(_, _, _, State) ->
@@ -1693,7 +1726,7 @@ append_indexed_c2c_receipt(Key, Target, Event, Meta, State) ->
     case gb_trees:lookup(Key, Inbox) of
         {value, #{event_id := Target}} ->
             case validate_event(Event, State) of
-                ok -> append_valid_event(Meta#{c2c_receipt => true}, Event, State);
+                ok -> append_valid_event(Meta#{c2c_receipt => true, ack_target => Target}, Event, State);
                 Error -> {State, Error}
             end;
         _ -> {State, {error, c2c_delivery_denied}}
@@ -2067,11 +2100,15 @@ append_checked_group_receipt(Meta, Group, Epoch, Target, Proof, Event, State) ->
     case imboy_journal_group_auth:receipt_event(Group, Epoch, Target, Proof) of
         {ok, Event} ->
             case validate_event(Event, State) of
-                ok -> append_valid_event(Meta, Event, State);
+                %% ADR-0006: an indexed device receipt also waits for its target body.
+                ok -> append_valid_event(ack_target_meta(Meta, Target), Event, State);
                 Error -> {State, Error}
             end;
         _ -> {State, {error, invalid_group_device_ack}}
     end.
+
+ack_target_meta(Meta, #{event_id := TargetId}) -> Meta#{ack_target => TargetId};
+ack_target_meta(Meta, _) -> Meta.
 
 check_group_delivery(V, Meta, Group, Epoch, Event, Proof, State) ->
     case committed_group_delivery(V, Group, Epoch, Event, State) of
@@ -2984,7 +3021,14 @@ append_valid_event(Meta, Event, State) ->
         error ->
             case maps:is_key(EventId, maps:get(event_ids, State)) of
                 true -> {State, {error, event_id_conflict}};
-                false -> append_new_event(Meta, Event, Version, State)
+                false ->
+                    %% ADR-0006 1.7: without a tombstone, only a request still inside its
+                    %% class horizon may be a new request; a later retry is expired.
+                    case imboy_journal_retention:admit(Meta, Event,
+                                                       imboy_journal_retention:class(Meta, Event), State) of
+                        {ok, Admitted} -> append_new_event(Meta, Event, Version, Admitted);
+                        {{error, _} = Error, Counted} -> {Counted, Error}
+                    end
             end
     end.
 
@@ -3180,7 +3224,14 @@ rtc_budget_count(_, Shards, State) ->
 %% replicated reclaim command decides eligibility with its own admission time.
 -spec tick(non_neg_integer(), map()) -> [ra_machine:effect()].
 tick(Now, State) ->
-    group_reclaim_tick(Now, State) ++ rtc_reclaim_tick(Now, State) ++ expiring_grant_tick(Now, State).
+    group_reclaim_tick(Now, State) ++ rtc_reclaim_tick(Now, State) ++ expiring_grant_tick(Now, State) ++
+        idem_reclaim_tick(Now, State).
+
+idem_reclaim_tick(Now, State) ->
+    case imboy_journal_retention:due(Now, State) of
+        true -> [{append, {reclaim_expired_idempotency, imboy_journal_retention:limit(State)}, noreply}];
+        false -> []
+    end.
 
 expiring_grant_tick(Now, State) ->
     case imboy_journal_expiring_grant:due(Now, State) of
@@ -3277,7 +3328,13 @@ rtc_remove_metadata({_Seq, Id, Key, Position}, State) ->
         idempotency := maps:remove(Key, maps:get(idempotency, State))
     }.
 
-append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, State) ->
+append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, State0) ->
+    %% ADR-0006 1.6: at the critical watermark one bounded reclaim step runs before
+    %% the capacity gate, so expired entries free capacity instead of waiting for a tick.
+    State = case Version >= 60 andalso imboy_journal_retention:critical(State0) of
+                true -> element(1, imboy_journal_retention:reclaim(Meta, 256, State0));
+                false -> State0
+            end,
     PendingCount = maps:get(pending_count, State),
     PendingBytes = maps:get(pending_payload_bytes, State),
     MaxEvents = maps:get(max_events, State),
@@ -3290,22 +3347,28 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
     Idempotency = maps:get(idempotency, State),
     Partition = maps:get(partition_key, Event),
     PartitionSeqs = maps:get(partition_seq, State),
-    DedupFull = map_size(Idempotency) >= maps:get(max_dedup_entries, State, 1000000),
+    Class = imboy_journal_retention:class(Meta#{machine_version => Version}, Event),
     NewPartition = not maps:is_key(Partition, PartitionSeqs),
     PartitionFull = NewPartition andalso
         map_size(PartitionSeqs) >= maps:get(max_partitions, State, 100000),
     case {PendingCount >= MaxEvents,
           PendingBytes + PayloadBytes =< MaxPendingBytes,
-          DedupFull, PartitionFull} of
+          imboy_journal_retention:capacity(Meta, State, Class), PartitionFull} of
         {true, _, _, _} ->
             {State, {error, {capacity_exceeded, event_count}}};
         {false, false, _, _} ->
             {State, {error, {capacity_exceeded, payload_bytes}}};
-        {false, true, true, _} ->
-            {State, {error, dedup_capacity_exceeded}};
-        {false, true, false, true} ->
+        {false, true, {rejected, _}, _} ->
+            Rejected = case Version >= 60 of
+                           true -> imboy_journal_retention:bump_rejected(Class, State);
+                           false -> State
+                       end,
+            {Rejected, {error, dedup_capacity_exceeded}};
+        {false, true, {error, _} = ClockError, _} ->
+            {State, ClockError};
+        {false, true, allowed, true} ->
             {State, {error, partition_capacity_exceeded}};
-        {false, true, false, false} ->
+        {false, true, allowed, false} ->
             Seqs = maps:get(partition_seq, State),
             Seq = maps:get(Partition, Seqs, 0) + 1,
             EventId = maps:get(event_id, Event),
@@ -3356,8 +3419,17 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
                     remember_recipient_hint(Stored, remember_s2c_delete_replay(Stored, Indexed)));
                 false -> Indexed
             end,
+            %% ADR-0006: the fresh tombstone joins the retention index and keeps the
+            %% links that its later retirement has to release with it.
+            Tracked = case Version >= 60 of
+                          true ->
+                              imboy_journal_retention:tracked(Meta#{machine_version => Version}, Event,
+                                                                  Class, {EventId, IdemKey, Partition, Seq},
+                                                                  State2);
+                          false -> State2
+                      end,
             maybe_release_cursor(
-                RaftIndex, State2, {ok, committed, EventId, Partition, Seq}
+                RaftIndex, Tracked, {ok, committed, EventId, Partition, Seq}
             )
     end.
 
@@ -4172,8 +4244,9 @@ reclaim_through(Partition, ThroughSeq, State) ->
     C2C = maps:get(c2c_replay_inbox, State, gb_trees:empty()),
     S2C = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
     Hints = maps:get(recipient_due_hints, State, gb_trees:empty()),
-    {Index1, Events1, {C2C1, S2C1, Hints1}, CountRemoved, BytesRemoved} =
-        reclaim_index_through(ThroughSeq, Index, Events0, {C2C, S2C, Hints}, 0, 0),
+    {Index1, Events1, {C2C1, S2C1, Hints1}, CountRemoved, BytesRemoved, Released, DeleteRefs} =
+        reclaim_index_through(ThroughSeq, Index, Events0, {C2C, S2C, Hints}, 0, 0, #{},
+                              maps:get(idem_delete_refs, State, #{})),
     Next = update_replay_inbox(s2c_delete_replay_inbox, S2C, S2C1,
         update_replay_inbox(c2c_replay_inbox, C2C, C2C1, put_recipient_hints(Hints1, State))),
     PartitionIndex0 = maps:get(partition_index, State),
@@ -4186,37 +4259,47 @@ reclaim_through(Partition, ThroughSeq, State) ->
         Partition, fun(Current) -> erlang:max(Current, ThroughSeq) end,
         ThroughSeq, Reclaimed0
     ),
-    {Next#{
+    {imboy_journal_retention:release_witnesses(Released, DeleteRefs, Next#{
         events => Events1,
         partition_index => PartitionIndex1,
         reclaimed_through => Reclaimed1,
         pending_count => maps:get(pending_count, State) - CountRemoved,
         pending_payload_bytes => maps:get(pending_payload_bytes, State) - BytesRemoved
-    }, CountRemoved > 0}.
+    }), CountRemoved > 0}.
 
-reclaim_index_through(ThroughSeq, Index, Events, Inbox, Count, Bytes) ->
+reclaim_index_through(ThroughSeq, Index, Events, Inbox, Count, Bytes, Released, DeleteRefs) ->
     case gb_trees:is_empty(Index) of
         true ->
-            {Index, Events, Inbox, Count, Bytes};
+            {Index, Events, Inbox, Count, Bytes, Released, DeleteRefs};
         false ->
             {SmallestSeq, _} = gb_trees:smallest(Index),
             case SmallestSeq =< ThroughSeq of
                 false ->
-                    {Index, Events, Inbox, Count, Bytes};
+                    {Index, Events, Inbox, Count, Bytes, Released, DeleteRefs};
                 true ->
                     {_Seq, {EventId, _RaIndex}, Index1} = gb_trees:take_smallest(Index),
                     case maps:take(EventId, Events) of
                         {Metadata, Events1} ->
+                            %% ADR-0006: the body of a delete event was the last thing
+                            %% keeping its source witness referenced.
+                            {Released1, DeleteRefs1} = case maps:take(EventId, DeleteRefs) of
+                                error -> {Released, DeleteRefs};
+                                {WitnessKey, Rest} ->
+                                    {maps:update_with(WitnessKey, fun(N) -> N + 1 end, 1, Released), Rest}
+                            end,
                             reclaim_index_through(
                                 ThroughSeq,
                                 Index1,
                                 Events1,
                                 remove_replay_refs(Metadata, Inbox),
                                 Count + 1,
-                                Bytes + maps:get(payload_bytes, Metadata)
+                                Bytes + maps:get(payload_bytes, Metadata),
+                                Released1,
+                                DeleteRefs1
                             );
                         error ->
-                            reclaim_index_through(ThroughSeq, Index1, Events, Inbox, Count, Bytes)
+                            reclaim_index_through(ThroughSeq, Index1, Events, Inbox, Count, Bytes,
+                                                  Released, DeleteRefs)
                     end
             end
     end.
@@ -4399,14 +4482,14 @@ query_partitions(State) ->
 
 -spec overview(map()) -> map().
 overview(State) ->
-    #{
+    maps:merge(#{
         pending_count => maps:get(pending_count, State),
         pending_payload_bytes => maps:get(pending_payload_bytes, State),
         max_pending_payload_bytes => maps:get(max_pending_payload_bytes, State),
         retained_events => map_size(maps:get(events, State)),
         partitions => map_size(maps:get(partition_seq, State)),
         required_consumers => maps:get(required_consumers, State)
-    }.
+    }, imboy_journal_retention:overview(State)).
 
 validate_event(Event, _State) ->
     Required = [event_id, idempotency_key, partition_key, schema_version, event_type, payload],

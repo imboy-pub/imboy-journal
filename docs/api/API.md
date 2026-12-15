@@ -55,9 +55,87 @@ Ra files live under `<data_dir>/ra`; the Ra WAL is in its `wal` subdirectory. Us
 | `disk_guard_enabled` | `false` | 启用 Leader 磁盘水位准入 / enable Leader disk admission |
 | `disk_max_bytes` / `disk_min_free_bytes` | `undefined` / `undefined` | 目录预算/最小可用空间，Byte / directory budget and free-space floor |
 
-`max_events`、`max_pending_payload_bytes`、`max_dedup_entries` 和 `max_partitions` 是硬上限。达到上限时拒绝新 durable append；不得回收尚未被所有必要消费者 checkpoint 的正文。幂等墓碑在正文回收后继续保留，当前没有自动过期策略，因此 `max_dedup_entries` 耗尽后需要人工容量治理或后续安全墓碑压缩方案。
+`max_events`、`max_pending_payload_bytes`、`max_dedup_entries` 和 `max_partitions` 是硬上限。达到上限时拒绝新 durable append；不得回收尚未被所有必要消费者 checkpoint 的正文。幂等墓碑在正文回收后继续保留。默认没有自动过期，`max_dedup_entries` 耗尽后只能人工治理；机器 v60 起可以启用下文的容量安全回收。
 
-The event, pending-byte, deduplication-tombstone, and partition limits are hard caps. New durable appends are rejected at a cap; payloads not checkpointed by every required consumer must never be reclaimed. Idempotency tombstones remain after payload reclamation and currently have no automatic expiry policy. Exhausting `max_dedup_entries` therefore requires capacity intervention or a separately validated tombstone compaction policy.
+The event, pending-byte, deduplication-tombstone, and partition limits are hard caps. New durable appends are rejected at a cap; payloads not checkpointed by every required consumer must never be reclaimed. Idempotency tombstones remain after payload reclamation. Expiry is off by default, so an exhausted `max_dedup_entries` needs manual intervention; from machine v60 the safe reclamation below can be enabled.
+
+### 幂等保留与容量回收 / Idempotency retention and capacity reclamation
+
+机器 v60 起可以启用幂等墓碑与删除见证的容量安全回收。策略默认关闭；关闭时行为与之前完全一致，只多了下文的
+`overview` 字段。一条墓碑只在它的类别时限加余量到期、正文已被全部必需消费者回收之后，才由一条复制命令删除；
+删除它的同一条命令也删除它的 `event_ids`、线别名与群动作目标。设计与充分性证明见
+[ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)，差异与实测见该文末尾的实施记录。
+
+From machine v60 the capacity-safe reclamation of idempotency tombstones and delete witnesses can be enabled.
+The policy is off by default, and while it is off behaviour is unchanged apart from the `overview` fields below.
+A tombstone is removed by one replicated command only after its class horizon plus margin has passed and its
+body has been reclaimed for every required consumer; the same command removes its `event_ids` entry, its wire
+alias and its group action target. The design and the sufficiency proof are in
+[ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md), with deviations and measurements in
+the implementation record at its end.
+
+`imboy_journal:set_retention_policy/1,2` 改变复制状态里的策略，单成员与三成员同一合同。策略可以只给一部分，
+其余取默认；不是 map 或校验不过时答 `{error, invalid_retention_policy}`，状态不变。
+
+`imboy_journal:set_retention_policy/1,2` changes the replicated policy, with one contract for single-member and
+three-member clusters. A partial policy takes the defaults for the rest; a non-map or an invalid policy answers
+`{error, invalid_retention_policy}` and changes nothing.
+
+| 项 / Item | 默认 / Default | 取值 / Range |
+|---|---:|---|
+| `enabled` | `false` | 布尔 / boolean |
+| `horizons_ms` | ADR-0006 1.1 / the table in ADR-0006 1.1 | 十类齐全，每类 1 毫秒到 366 天 / all ten classes, 1 ms to 366 days each |
+| `margin_ms` | `3600000` | 1 毫秒到 30 天 / 1 ms to 30 days |
+| `future_skew_ms` | `300000` | 0 到 `margin_ms - 1` / 0 to `margin_ms - 1` |
+| `clock_tolerance_ms` | `300000` | 0 到 30 天 / 0 to 30 days |
+| `untimed` | `allow` | `allow` / `reject` |
+| `reserve_entries` | `0` | 0 到 `max_dedup_entries - 1` / 0 to `max_dedup_entries - 1` |
+| `reserve_classes` | `[]` | 除 `rtc`、`legacy` 外的类别 / any class but `rtc` and `legacy` |
+| `witness_retention_ms` | 无 / none | 启用时必填，不小于 `mutation` 时限加余量 / required to enable, at least the `mutation` horizon plus the margin |
+| `recheck_interval_ms` | `60000` | 1000 到 86400000 / 1000 to 86400000 |
+
+**启用之后的变化。**
+
+- 事件顶层可选字段 `request_time_ms`（整数毫秒）是发起方创建请求的时刻。它进入规范指纹，重试必须带同一个值。
+  墓碑还在时重试照旧得到 `duplicate` 或 `idempotency_conflict`；墓碑回收之后：
+  `T - request_time_ms > 时限` 答 `{error, request_expired}`，`request_time_ms` 超出未来容差答
+  `{error, request_time_in_future}`。`T` 是复制时间与回收水位两者较大者，所以换主后的时钟倒退不会让旧请求重新生效。
+- 没有 `request_time_ms` 的事件：`untimed => allow`（默认）照旧受理并计数 `untimed_appends`；
+  `untimed => reject` 答 `{error, request_time_required}`。回执类与 RTC 不受此项影响。
+- 容量门：策略启用后，表达到 `max_dedup_entries - reserve_entries` 时只允许 `reserve_classes` 中的类别追加，
+  其余类别提前得到 `dedup_capacity_exceeded`；达到 95% 时每条追加命令先执行一步回收再判定容量。
+  达到 100% 时照旧拒绝，不驱逐任何未到期的条目。
+- `{revision_fence, Tenant, {retire, Key}}` 退役一个已 `resolved` 的修订围栏；`pending` 答
+  `{error, revision_fence_pending}`，键不存在答 `ok`。
+
+**What changes once it is enabled.**
+
+- The optional top-level event field `request_time_ms` (integer milliseconds) is when the sender created the
+  request. It is part of the canonical fingerprint, so a retry must carry the same value. While the tombstone
+  exists a retry is answered as before, `duplicate` or `idempotency_conflict`. After the tombstone was reclaimed,
+  `T - request_time_ms > horizon` answers `{error, request_expired}` and a `request_time_ms` beyond the future
+  tolerance answers `{error, request_time_in_future}`. `T` is the greater of replicated time and the reclaim
+  floor, so a clock that steps back after a leader change cannot revive an old request.
+- Events without `request_time_ms`: `untimed => allow` (default) admits them and counts `untimed_appends`;
+  `untimed => reject` answers `{error, request_time_required}`. Receipts and RTC are exempt from this item.
+- Capacity gate: once the policy is enabled, a table at `max_dedup_entries - reserve_entries` admits only the
+  classes in `reserve_classes` and answers `dedup_capacity_exceeded` to the others early. At 95% each append
+  runs one reclaim step before the gate. At 100% writes are refused as before and no entry inside its horizon
+  is evicted.
+- `{revision_fence, Tenant, {retire, Key}}` retires a `resolved` revision fence; a `pending` fence answers
+  `{error, revision_fence_pending}` and a missing key answers `ok`.
+
+`imboy_journal:overview/0` 新增字段 / new fields：
+
+| 字段 / Field | 含义 / Meaning |
+|---|---|
+| `idempotency_entries`、`max_dedup_entries`、`idempotency_utilisation` | 条数、上限、利用率 / entries, cap, utilisation |
+| `idempotency_watermark` | `ok`、`notice`（70%）、`warning`（85%）、`critical`（95%）、`full` / the watermark |
+| `reclaimable_idempotency`、`reclaimable_count_capped` | 已到期但尚未回收的条数；超过 65536 时只计数并置 true / due but not yet reclaimed; counted only up to 65536 |
+| `idempotency_index_entries`、`retention_enabled`、`retention_backfill_buckets_left` | 索引条数、策略是否启用、存量补建剩余桶数 / index size, whether enabled, backfill buckets left |
+| `capacity_counters` | 拒绝、回收、跳过、时钟倒退与请求时间相关计数 / rejection, reclamation, skip, clock and request-time counters |
+| `delete_source_witnesses`、`lease_fence_scopes`、`lease_fence_capacity`、`lease_fence_watermark` | 见证条数与租约水位 / witness count and lease watermarks |
+| `revision_fence_keys`、`revision_fence_capacity`、`revision_fence_watermark` | 围栏条数、上限（100000）与水位 / fence count, cap (100000) and watermark |
 
 ### 存储格式与迁移 / Storage format and migration
 
@@ -102,7 +180,8 @@ Only the six required top-level fields are accepted. Business and authorization 
 | `checkpoint(Consumer, Partition, ThroughSeq[, Timeout])` | 单调推进消费者分区游标；所有必要消费者越过后允许回收 / monotonic per-consumer partition cursor |
 | `checkpoint_position(Consumer, Partition)` | 查询已提交分区 checkpoint / read committed partition checkpoint |
 | `list_partitions()` | 查询分区与最新分区序号 / list partition heads |
-| `overview()` | 查询待消费事件、正文字节和消费者配置 / pending count, payload bytes, and consumers |
+| `overview()` | 查询待消费事件、正文字节、消费者配置，以及幂等容量、保留策略水位与计数 / pending count, payload bytes, consumers, idempotency capacity, retention watermarks and counters |
+| `set_retention_policy/1,2` | 设置复制状态里的幂等保留策略；见"幂等保留与容量回收" / set the replicated idempotency retention policy; see "Idempotency retention and capacity reclamation" |
 | `snapshot(Timeout)` | 请求 Ra Snapshot/release cursor；成功响应不等于物理回收完成 / request snapshot and release cursor; success is not proof of physical reclamation |
 | `health()` | Ra 成员和 Leader 信息，不代表 PG、磁盘或业务健康 / Ra membership and leader, not PG/disk/business health |
 

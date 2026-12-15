@@ -153,6 +153,25 @@ unchanged; enterprise device proofs (10 h) and command shapes are unchanged. An 
 Backend still interoperates with a v59 Journal using <=1800 s leases; v59 Journal must be
 rolled out before a Backend issues 2040 s leases.
 
+### 幂等墓碑与删除见证容量安全回收 / Idempotency tombstone and witness reclamation · v60
+
+有效机器版本 v60 起，可按 ADR-0006 启用的保留策略退役过期幂等墓碑、删除见证及其关联索引，
+冻结容量仍由 `max_dedup_entries` 等硬上限保护；策略默认关闭。v59 已用于普通租约上限 2040 秒，
+本功能在其之上只占用 v60，v58 日志与快照可被 v60 直接读入，旧命令按原机器版本重放。
+混合版本集群中有效版本低于 v60 时，策略与回收命令答 `{error, unsupported_command}`。
+滚动升级与快照兼容细节见 [ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md)
+和[运维手册](IDEMPOTENCY-RETENTION-OPERATIONS.md)。
+
+From effective machine version v60, the retention policy of ADR-0006 can retire expired idempotency
+tombstones, delete witnesses and their related indexes; the frozen capacity stays protected by the
+hard caps such as `max_dedup_entries`, and the policy is off by default. v59 is already used by the
+ordinary lease ceiling of 2040 s, so this feature takes v60 on top of it; v58 logs and snapshots are
+read directly by v60 and old commands replay under their original machine version. In a mixed
+cluster whose effective version is below v60, policy and reclamation commands answer
+`{error, unsupported_command}`. Rolling-upgrade and snapshot compatibility details are in
+[ADR-0006](../architecture/ADR-0006-idempotency-capacity-safe-reclaim.md) and the
+[operations guide](IDEMPOTENCY-RETENTION-OPERATIONS.md).
+
 ### 自退与群主转让 / Self-leave and ownership transfer · v48
 
 后续候选 `pg30_bound5_v48_20261212` 在同一隔离节点加载 v48，复用 v47 数据目录。

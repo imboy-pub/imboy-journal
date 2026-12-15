@@ -1,6 +1,10 @@
 -module(imboy_journal_m02_leader_change_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+%% The cluster scaffolding is shared with imboy_journal_retention_cluster_tests.
+-export([ensure_distribution/0, start_peer/1, start_remote_journal/6, configure_local_journal/5,
+         wait_for_leader/3, wait_for_new_leader/3]).
+
 %% M02 fault-injection leg: WAL reads, idempotent retries, and new appends must
 %% all survive a deliberate leadership transfer and a hard leader crash, using
 %% the same public API consumers use (real three-member Ra cluster, no mocks).

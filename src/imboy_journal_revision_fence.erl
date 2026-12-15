@@ -1,10 +1,27 @@
 -module(imboy_journal_revision_fence).
 -moduledoc "Tenant-scoped revision fences for externally resolved state transitions.".
--export([apply/3]).
+-export([apply/3, capacity/0]).
 
 -define(MAX_KEYS, 100000).
 -define(MAX_REVISION, 16#7fffffffffffffff).
 
+-spec capacity() -> pos_integer().
+capacity() ->
+    ?MAX_KEYS.
+
+%% ADR-0006 R1/R2: only a resolved fence may retire, and only on an explicit
+%% command from the owner of the entity's lifecycle. A pending fence must stay so
+%% that a late resolve still finds it. Revisions come from a PostgreSQL sequence
+%% and are never reused, so a retired key cannot revive an old revision.
+apply(Tenant, {retire, Key}, State) when is_binary(Tenant), byte_size(Tenant) > 0,
+        byte_size(Tenant) =< 256, is_binary(Key), byte_size(Key) > 0, byte_size(Key) =< 256 ->
+    Fences = maps:get(revision_fences, State, #{}),
+    case maps:take({Tenant, Key}, Fences) of
+        error -> {State, ok};
+        {{resolved, _, _}, Remaining} -> {State#{revision_fences => Remaining}, ok};
+        {{pending, _}, _} -> {State, {error, revision_fence_pending}};
+        _ -> {State, {error, revision_fence_conflict}}
+    end;
 apply(Tenant, {read, Key}, State) when is_binary(Tenant), byte_size(Tenant) > 0,
         byte_size(Tenant) =< 256, is_binary(Key), byte_size(Key) > 0, byte_size(Key) =< 256 ->
     Fences = maps:get(revision_fences, State, #{}),
