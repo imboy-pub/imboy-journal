@@ -7,6 +7,12 @@
 -define(MAX_INT, 16#7fffffffffffffff).
 -define(MAX_EPOCH, ?MAX_INT).
 -define(MAX_LEASE_MS, 1800000).
+%% Effective machine version 59: 30 min PostgreSQL outage + 4 x 60 s client
+%% heartbeat interval (up to one interval of age before the outage, the next
+%% heartbeat after recovery, one tolerated miss, one interval of slack).
+%% Commands at older machine versions keep MAX_LEASE_MS for replay determinism.
+-define(MAX_LEASE_MS_V2, 2040000).
+-define(MAX_LEASE_MS_V2_VERSION, 59).
 -define(MAX_ENTERPRISE_LEASE_MS, 36000000).
 %% Fixed in machine version 2; divergent per-node limits would break replay.
 -define(MAX_SCOPES, 1000000).
@@ -29,24 +35,29 @@ valid_binding(Partition, Tenant) -> identifier(Partition, 256) andalso identifie
 
 -spec valid_proof(session | c2c_send, term()) -> boolean().
 valid_proof(Aud, Proof) ->
-    valid_proof(Aud, Proof, ?MAX_LEASE_MS).
+    %% Shape bound for callers that do not carry a machine version (command
+    %% intake prechecks). The replicated command still enforces the versioned
+    %% ceiling in valid_for_command/3.
+    valid_proof(Aud, Proof, ?MAX_LEASE_MS_V2).
 
 valid_enterprise_proof(#{device := <<"enterprise-http:v1">>} = Proof) ->
     valid_proof(c2c_send, Proof, ?MAX_ENTERPRISE_LEASE_MS);
 valid_enterprise_proof(Proof) ->
-    valid_proof(c2c_send, Proof).
+    valid_proof(c2c_send, Proof, ?MAX_LEASE_MS).
 
 valid_enterprise_group_proof(#{device := <<"enterprise-http:v1">>} = Proof) ->
     valid_proof(session, Proof, ?MAX_ENTERPRISE_LEASE_MS);
 valid_enterprise_group_proof(Proof) ->
-    valid_proof(session, Proof).
+    valid_proof(session, Proof, ?MAX_LEASE_MS).
 
 valid_for_command(session, Proof, #{machine_version := V, enterprise_bound_group_lease := true}) when V >= 51 ->
     valid_enterprise_group_proof(Proof);
 valid_for_command(c2c_send, Proof, #{machine_version := V, enterprise_bound_lease := true}) when V >= 51 ->
     valid_enterprise_proof(Proof);
+valid_for_command(Aud, Proof, #{machine_version := V}) when V >= ?MAX_LEASE_MS_V2_VERSION ->
+    valid_proof(Aud, Proof, ?MAX_LEASE_MS_V2);
 valid_for_command(Aud, Proof, _) ->
-    valid_proof(Aud, Proof).
+    valid_proof(Aud, Proof, ?MAX_LEASE_MS).
 
 valid_proof(Aud, #{aud := Aud, tenant := T, actor := U, device := D, session := S,
                    issued_at_ms := Issued, expires_at_ms := Expires, versions := Versions} = Proof, Limit)
