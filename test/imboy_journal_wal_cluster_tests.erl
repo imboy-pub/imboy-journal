@@ -7,6 +7,7 @@ three_member_wal_checkpoint_and_follower_restart_test_() ->
 three_member_wal_checkpoint_and_follower_restart() ->
     ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
+    {ok, _} = application:ensure_all_started(ra),
     EnvKeys = [mode, ra_system, cluster_name, cluster_members,
                cluster_seed_node, cluster_bootstrap_timeout, cluster_allow_bootstrap, data_dir,
                required_consumers, max_pending_payload_bytes, snapshot_interval,
@@ -37,6 +38,13 @@ three_member_wal_checkpoint_and_follower_restart() ->
                                     filename:join(BaseDir, "local")),
         ok = assert_member_identity(Node1, ClusterName, SystemName, Members, Peer1Dir),
         ok = assert_member_identity(Node2, ClusterName, SystemName, Members, Peer2Dir),
+        Tenant = <<"cluster-test">>,
+        Member = #{version => 1, status => active, muted_until_ms => 0},
+        {ok, {ok, _}, _} = imboy_journal:activate_group_baseline(19, Tenant, 1, 0, #{101 => Member}, 15000),
+        {ok, ok, _} = imboy_journal:record_personal_group_scope(Tenant, 19, 1, 15000),
+        {ok, ok, _} = imboy_journal:bind_group_moderation_roles(Tenant, 19, 1, #{101 => {1, 5}}, 15000),
+        {ok, {ok, committed, ModeId, <<"c2gctl:19">>, 1}, _} =
+            imboy_journal:enable_group_encryption(Tenant, 19, 1, 101, 15000),
         Event1 = event(<<"wal-cluster-event-1">>, <<"wal-cluster-key-1">>, <<"payload-one">>),
         Event2 = event(<<"wal-cluster-event-2">>, <<"wal-cluster-key-2">>, <<"payload-two">>),
         {ok, {ok, committed, <<"wal-cluster-event-1">>, <<"conversation-1">>, 1}, _} =
@@ -85,6 +93,11 @@ three_member_wal_checkpoint_and_follower_restart() ->
             {ok, {error, {sequence_reclaimed, 2}}, _} =
                 rpc:call(RestartedNode, imboy_journal, read_partition_page,
                          [<<"conversation-1">>, 1, 10, 10000], 15000),
+            {ok, {ok, duplicate, ModeId, <<"c2gctl:19">>, 1}, _} =
+                rpc:call(RestartedNode, imboy_journal, enable_group_encryption,
+                         [Tenant, 19, 1, 101, 10000], 15000),
+            {ok, {ok, [#{event_id := ModeId, payload := <<19:64,1:64,101:64>>}]}, _} =
+                imboy_journal:read_partition_page(<<"c2gctl:19">>, 1, 10, 15000),
             ExpectedThird = Event3#{partition_seq => 3},
             {ok, {ok, [ExpectedThird]}, _} =
                 imboy_journal:read_partition_page(<<"conversation-1">>, 3, 10, 15000)
@@ -110,6 +123,7 @@ seed_recovers_original_wal_with_two_live_peers_test_() ->
 seed_recovers_original_wal_with_two_live_peers() ->
     ok = imboy_journal_test_lifecycle:stop_journal(),
     ok = ensure_distribution(),
+    {ok, _} = application:ensure_all_started(ra),
     Suffix = os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive])),
     System = list_to_atom("seed_recovery_system_" ++ Suffix),
     Cluster = list_to_atom("seed_recovery_cluster_" ++ Suffix),

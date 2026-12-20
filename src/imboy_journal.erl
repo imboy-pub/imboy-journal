@@ -5,6 +5,7 @@
 -export([peer_leave_status/8]).
 -export([append_fenced_event/3, fenced_event_receipt/3, fenced_event_id/4, fenced_event_id_for_request/2, fenced_event_partition/2, verify_fenced_event/2]).
 
+-export([enable_group_encryption/5]).
 -export([rejoin_group/9, group_rejoin_context/5, check_group_replay_tenure/5]).
 -export([group_control_ready/1, append_group_alias/6, record_personal_group_scope/4, personal_group_scope_ready/4, check_group_alias_notice/8, group_alias_member_context/3]).
 -export([hold_group_parent_authority/6, publish_group_parent_authority/7, check_group_parent_authority/5, revoke_group_parent_member/8, group_parent_departure_snapshot/7, group_parent_departure_ready/5]).
@@ -489,6 +490,11 @@ leave_group(_, _, _, _, _) ->
     {error, invalid_timeout}.
 
 %% Trusted control caller; never accept this command from a user socket.
+%% One-way, generation-scoped. Unknown outcomes are retried with the same identity.
+-spec enable_group_encryption(binary(), pos_integer(), pos_integer(), pos_integer(), timeout_ms()) -> term().
+enable_group_encryption(Tenant, Group, Epoch, Actor, Timeout) ->
+    wal_owner_command({enable_group_encryption, Tenant, Group, Epoch, Actor}, Timeout).
+
 -spec dissolve_group(binary(), pos_integer(), pos_integer(), pos_integer(), timeout_ms()) -> term().
 dissolve_group(Tenant, Group, Epoch, Actor, Timeout)
     when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->

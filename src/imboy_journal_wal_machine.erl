@@ -27,7 +27,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 60).
+-define(MACHINE_VERSION, 61).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -541,6 +541,12 @@ apply(#{machine_version := V} = Meta, {enterprise_group_send_context, Group, Epo
     Result = imboy_journal_group_auth:send_context(Group, Epoch, Proof,
         Meta#{enterprise_bound_group_lease => true}, State),
     control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta, {enable_group_encryption, Tenant, Group, Epoch, Actor}, State)
+    when V >= 61, is_binary(Tenant), byte_size(Tenant) > 0,
+         is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
+         is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_integer(Actor), Actor > 0, Actor =< ?MAX_EPOCH ->
+    enable_group_encryption(Meta, Tenant, Group, Epoch, Actor, State);
 apply(#{machine_version := V} = Meta, {group_send_context, Group, Epoch, Proof}, State) when V >= 8 ->
     Result = imboy_journal_group_auth:send_context(Group, Epoch, Proof, Meta, State),
     control_result(Meta, {State, Result});
@@ -1293,13 +1299,67 @@ c2c_append_context(Meta, Epoch, Proof, Event, State) ->
         {true, _, _} -> {error, partition_owner_mismatch}
     end.
 
+enable_group_encryption(Meta, Tenant, Group, Epoch, Actor, State) ->
+    Key = {Group, Epoch},
+    Roles = maps:get(Key, maps:get(group_moderation_roles, State, #{}), #{}),
+    Modes = maps:get(encrypted_groups, State, #{}),
+    case {imboy_journal_group_auth:member_status(Group, Tenant, Epoch, Actor, State),
+          maps:get(Actor, Roles, undefined), group_dissolution_audience(Tenant, Group, Epoch, State),
+          imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Actor, Meta, State),
+          maps:is_key(Key, maps:get(channel_discussion_role_scopes, State, #{}))} of
+        {{ok, active, Version}, {Version, 5}, {ok, Active}, ok, false} when is_list(Active) ->
+            Partition = <<"c2gctl:", (integer_to_binary(Group))/binary>>,
+            case maps:find(Key, Modes) of
+                {ok, {Id, Seq}} -> {State, {ok, duplicate, Id, Partition, Seq}};
+                error ->
+                    Event = encryption_event(Group, Epoch, Actor),
+                    commit_encryption(Meta, Key, Event, Modes, State)
+            end;
+        _ -> {State, {error, group_encryption_denied}}
+    end.
+
+encryption_event(Group, Epoch, Actor) ->
+    Partition = <<"c2gctl:", (integer_to_binary(Group))/binary>>,
+    Payload = <<Group:64, Epoch:64, Actor:64>>,
+    Id = <<"group-encrypt:", (binary:encode_hex(Payload))/binary>>,
+    #{event_id => Id, idempotency_key => Id, partition_key => Partition,
+        event_type => <<"group.encryption.enabled">>, schema_version => 1,
+        producer_id => integer_to_binary(Actor), payload => Payload}.
+
+commit_encryption(Meta, Key, Event, Modes, State) ->
+    case append_valid_event(Meta, Event, State) of
+        {Next, {ok, committed, Id, _, Seq} = Reply} ->
+            {Next#{encrypted_groups => Modes#{Key => {Id, Seq}}}, Reply};
+        {Next, {ok, committed, Id, _, Seq} = Reply, _} ->
+            Updated = Next#{encrypted_groups => Modes#{Key => {Id, Seq}}},
+            maybe_release_cursor(maps:get(index, Meta), Updated, Reply);
+        {_, {error, _} = Error} -> {State, Error};
+        _ -> {State, {error, group_encryption_conflict}}
+    end.
+
+%% Schema 3 carries only a bounded opaque envelope. No plaintext fallback.
+group_body_allowed(Group, Epoch, Actor, Device, Event, State) ->
+    Enabled = maps:is_key({Group, Epoch}, maps:get(encrypted_groups, State, #{})),
+    case Event of
+        #{schema_version := 3, payload := <<"C2GE", Group:64, Actor:64,
+            S:16, _:S/binary, D:16, Device:D/binary, M:8, _:M/binary,
+            Created:64, 1:8, Cipher/binary>>}
+            when S > 0, S =< 256, D > 0, D =< 256, M > 0, M =< 40,
+                 Created > 0, byte_size(Cipher) >= 64, byte_size(Cipher) =< 65536 -> Enabled;
+        #{schema_version := 3} -> false;
+        _ -> not Enabled
+    end.
+
 append_group(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Event, State)
     when is_integer(Group), Group > 0, is_integer(Actor), Actor > 0, is_map(Event) ->
     Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
     case {maps:get(partition_key, Event, undefined), maps:get(event_type, Event, undefined),
           maps:get(producer_id, Event, undefined)} of
         {Partition, <<"message.c2g.accepted">>, Producer} ->
+            Allowed = maps:get(machine_version, Meta, 0) < 61 orelse
+                group_body_allowed(Group, Epoch, Actor, maps:get(device, Proof, undefined), Event, State),
             case Producer =:= integer_to_binary(Actor) of
+                true when not Allowed -> {State, {error, encrypted_message_required}};
                 true -> append_group_authorized(Meta, Group, Epoch, Version, Proof, Event, State);
                 false -> {State, {error, group_event_identity_mismatch}}
             end;
@@ -1946,6 +2006,9 @@ append_authorized_read_batch(Meta, Group, Request, Targets, Actor, Floor, Event,
         false -> {State, {error, group_action_denied}}
     end.
 
+append_group_action(_, Group, Epoch, #{kind := edit}, _, _, #{encrypted_groups := Modes} = State)
+    when is_map_key({Group, Epoch}, Modes) ->
+    {State, {error, encrypted_message_required}};
 append_group_action(Meta, Group, Epoch, Request, #{actor := Actor, tenant := Tenant} = Proof,
         Event, State) ->
     case {imboy_journal_group_auth:action_event(Group, Epoch, Request, Proof),
@@ -2945,7 +3008,8 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
-    case ((V >= 46 andalso reserved_group_role_change(Event)) orelse reserved_leave_event(Event) orelse (V >= 38 andalso reserved_group_rejoin(Event)) orelse
+    case ((V >= 61 andalso reserved_group_encryption(Event)) orelse
+          (V >= 46 andalso reserved_group_role_change(Event)) orelse reserved_leave_event(Event) orelse (V >= 38 andalso reserved_group_rejoin(Event)) orelse
           (V >= 39 andalso reserved_group_alias(Event)) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
           (V >= 24 andalso reserved_group_action(Event)) orelse
           (V >= 27 andalso reserved_s2c_event(Event)) orelse
@@ -2967,6 +3031,11 @@ reserved_s2c_event(#{idempotency_key := <<"s2cdel:",_/binary>>}) -> true;
 reserved_s2c_event(#{partition_key := <<"s2cdel:",_/binary>>}) -> true;
 reserved_s2c_event(#{event_type := <<"message.s2c.delete.v1">>}) -> true;
 reserved_s2c_event(_) -> false.
+
+reserved_group_encryption(#{event_id := <<"group-encrypt:", _/binary>>}) -> true;
+reserved_group_encryption(#{idempotency_key := <<"group-encrypt:", _/binary>>}) -> true;
+reserved_group_encryption(#{event_type := <<"group.encryption.enabled">>}) -> true;
+reserved_group_encryption(_) -> false.
 
 reserved_group_role_change(#{event_id := <<"group-role:", _/binary>>}) -> true;
 reserved_group_role_change(#{idempotency_key := <<"group-role:", _/binary>>}) -> true;
@@ -3890,6 +3959,11 @@ decode_append_commands(
     [{append_s2c_delete,_,_,_,_,_,#{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [unmarked_read_event(Event, Seq) | Acc]);
+decode_append_commands(
+    [{enable_group_encryption, _, Group, Epoch, Actor} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    #{event_id := EventId} = Event = encryption_event(Group, Epoch, Actor),
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
     [{append_enterprise_group, _, _, _, _, _, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions], Acc) ->

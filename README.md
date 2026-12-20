@@ -97,3 +97,16 @@ Initial three-member creation explicitly requires `cluster_allow_bootstrap`; kee
 MPL-2.0. See [LICENSE](./LICENSE).
 
 MPL-2.0。详见 [LICENSE](./LICENSE)。
+
+### 群加密开关 / Group encryption switch
+
+状态机 v61 支持 `enable_group_encryption/5`。先升级投影器和写入端，再启用。
+群主按租户、群、切换代次单向开启，重试返回原控制事件。提交后拒收明文与明文编辑。
+C2G schema 3 仅传输不透明密文，协议校验与密钥分发由客户端和业务层负责。
+已有开启记录的集群不可降级至旧版本。
+
+Machine v61 adds `enable_group_encryption/5`. Upgrade projectors and writers before enabling.
+The owner enables encryption once per tenant, group and cutover epoch. Retries return the same
+control event. Plain messages and plaintext edits are refused after commit. C2G schema 3 carries
+opaque ciphertext. Protocol validation and key distribution belong to the application and clients.
+Do not downgrade a cluster after enabling encryption.
