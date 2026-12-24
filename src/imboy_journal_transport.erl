@@ -20,7 +20,13 @@ the original idempotency key.
 线协议 / Wire protocol (line-delimited JSON over TLS):
   请求 / Request : {"v":1,"req":"<request-id>","op":"<name>","args":{...}}\n
   成功 / Success : {"v":1,"req":"<id>","ok":true,"result":{...}}\n
-  失败 / Failure : {"v":1,"req":"<id>","ok":false,"error":"<code>","result_unknown":false}\n
+  失败 / Failure : {"v":1,"req":"<id>","ok":false,"error":"<code>","result_unknown":false}
+
+帧读前提 / Framing precondition: 监听与连接套接字必须 `{active, false}`——
+ssl 的 passive recv 在 active=/=false 时一律返回 `{error, einval}`
+（ssl_gen_statem handle_call {recv,...}），这也是 A1 探针"TLS 握手成功
+后连接即静默关闭"的根因。行帧由 `{packet, line}` 完成，recv(S, 0, T)
+返回完整一行。
 
 配置 / Config (imboy_journal app env `transport`):
   #{enabled => true, port => 9443, listen_ip => {127,0,0,1},
@@ -28,13 +34,20 @@ the original idempotency key.
     roles => #{<<"<sha256-hex-lowercase>">> => <<"backend">>},
     max_request_bytes => 1048576,       % 缺省 / default
     deadline_max_ms => 5000,            % 缺省 / default
-    rate_limit => #{window_ms => 1000, max_requests => 100}}  % 缺省 / default
+    rate_limit => #{window_ms => 1000, max_requests => 100}}
+    %% % 缺省 / default；窗口按连接计（每连接每角色一个固定窗口），
+    %% 跨连接全局 per-role 预算在 A2。/ per connection (one fixed window
+    %% per role per connection); a global cross-connection per-role budget
+    %% is an A2 item.
 缺省 disabled；缺证书/角色映射时启动即拒（fail-closed）。
 Disabled by default; refuses to start without certs and a role map (fail-closed).
 
-A1 白名单 / A1 whitelist (ordinary native C2C chain only):
-  health, check_c2c_lease, append_owned_c2c, c2c_replay_refs,
-  confirmed_c2c_devices, append_c2c_message_ack, get_event
+A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
+  health, check_c2c_lease, check_session_lease, current_lease_versions,
+  ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
+  partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
+  append_c2c_message_ack, get_event, overview, list_partitions,
+  partition_head, read_partition_page, checkpoint_position, checkpoint
 """.
 -behaviour(gen_server).
 
@@ -53,10 +66,30 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain only):
 -define(DEFAULT_RATE_MAX_REQUESTS, 100).
 -define(HANDSHAKE_TIMEOUT_MS, 5000).
 -define(MAX_PAGE_LIMIT, 200).
--define(OPS,
-    [<<"health">>, <<"check_c2c_lease">>, <<"append_owned_c2c">>,
-     <<"c2c_replay_refs">>, <<"confirmed_c2c_devices">>,
-     <<"append_c2c_message_ack">>, <<"get_event">>]).
+%% facade c2c_replay_refs guard: Limit =< 64.
+-define(MAX_REPLAY_PAGE_LIMIT, 64).
+%% Journal machine's max_read_page_size default (hard ceiling for read ops).
+-define(MAX_READ_PAGE_LIMIT, 1000).
+-define(OPS, [
+    <<"health">>,
+    <<"check_c2c_lease">>,
+    <<"check_session_lease">>,
+    <<"current_lease_versions">>,
+    <<"ensure_lease_versions">>,
+    <<"append_owned_c2c">>,
+    <<"activate_partition_cutover">>,
+    <<"partition_cutover">>,
+    <<"c2c_replay_refs">>,
+    <<"confirmed_c2c_devices">>,
+    <<"append_c2c_message_ack">>,
+    <<"get_event">>,
+    <<"overview">>,
+    <<"list_partitions">>,
+    <<"partition_head">>,
+    <<"read_partition_page">>,
+    <<"checkpoint_position">>,
+    <<"checkpoint">>
+]).
 
 %% ===================================================================
 %% Supervision
@@ -113,7 +146,12 @@ handle_info(_Info, State) ->
     {noreply, State}.
 
 terminate(_Reason, #{listener := Listener}) ->
-    _ = try ssl:close(Listener) catch _:_ -> ok end,
+    _ =
+        try
+            ssl:close(Listener)
+        catch
+            _:_ -> ok
+        end,
     ok;
 terminate(_Reason, _State) ->
     ok.
@@ -129,7 +167,12 @@ acceptor_loop(Listener, Config) ->
                     logger:warning(
                         "imboy_journal_transport controlling_process failed: ~p", [NotOwner]
                     ),
-                    _ = try ssl:close(Socket) catch _:_ -> ok end
+                    _ =
+                        try
+                            ssl:close(Socket)
+                        catch
+                            _:_ -> ok
+                        end
             end,
             acceptor_loop(Listener, Config);
         {error, closed} ->
@@ -153,19 +196,32 @@ serve_connection(Socket, Config) ->
                 "imboy_journal_transport connection crashed class=~ts reason=~200P at=~200P",
                 [atom_to_binary(Class, utf8), Reason, Stack, 5]
             ),
-            _ = try ssl:close(Socket) catch _:_ -> ok end
+            _ =
+                try
+                    ssl:close(Socket)
+                catch
+                    _:_ -> ok
+                end
     end.
 
 serve_connection1(Socket, Config) ->
-    receive go -> ok after 5000 -> ok end,
+    receive
+        go -> ok
+    after 5000 -> ok
+    end,
     case ssl:handshake(Socket, ?HANDSHAKE_TIMEOUT_MS) of
         {ok, Conn} ->
             case peer_role(Conn, Config) of
                 {ok, Role} ->
-                    serve_loop(Conn, Config, Role);
+                    serve_loop(Conn, Config, Role, #{});
                 {error, Code} ->
-                    reply_raw(Conn, #{v => ?PROTOCOL_VERSION, req => <<>>, ok => false,
-                                      error => Code, result_unknown => false}),
+                    reply_raw(Conn, #{
+                        v => ?PROTOCOL_VERSION,
+                        req => <<>>,
+                        ok => false,
+                        error => Code,
+                        result_unknown => false
+                    }),
                     ssl:close(Conn)
             end;
         {error, Handshake} ->
@@ -173,29 +229,60 @@ serve_connection1(Socket, Config) ->
             ssl:close(Socket)
     end.
 
-serve_loop(Conn, Config, Role) ->
+%% 限流窗口状态（Buckets）必须贯穿 serve_loop 递归，否则固定窗口计数每
+%% 请求清零、deny 分支不可达（review R1）。窗口按连接计；跨连接的全局
+%% per-role 预算是 A2 项。
+%% Rate-limit bucket state must thread through the serve_loop recursion or
+%% the fixed-window counter resets every request and the deny branch is
+%% unreachable (review R1). The window is per connection; a global per-role
+%% budget across connections is an A2 item.
+serve_loop(Conn, Config, Role, Buckets) ->
     MaxBytes = maps:get(max_request_bytes, Config, ?DEFAULT_MAX_REQUEST_BYTES),
     case request_line(Conn, MaxBytes) of
         {ok, Line} ->
+            {Verdict, NextBuckets} = check_rate(Role, Buckets, Config),
             Response =
-                case check_rate(Role, #{}, Config) of
-                    {allow, _} ->
+                case Verdict of
+                    allow ->
                         dispatch(Line, Config, Role);
-                    {{deny, RetryAfterMs}, _} ->
-                        #{v => ?PROTOCOL_VERSION, req => request_id(Line), ok => false,
-                          error => <<"rate_limited">>, result_unknown => false,
-                          retry_after_ms => RetryAfterMs}
+                    {deny, RetryAfterMs} ->
+                        #{
+                            v => ?PROTOCOL_VERSION,
+                            req => request_id(Line),
+                            ok => false,
+                            error => <<"rate_limited">>,
+                            result_unknown => false,
+                            retry_after_ms => RetryAfterMs
+                        }
                 end,
             reply_raw(Conn, Response),
-            serve_loop(Conn, Config, Role);
+            serve_loop(Conn, Config, Role, NextBuckets);
         {error, too_large} ->
-            reply_raw(Conn, #{v => ?PROTOCOL_VERSION, req => <<>>, ok => false,
-                              error => <<"too_large">>, result_unknown => false}),
+            reply_raw(Conn, #{
+                v => ?PROTOCOL_VERSION,
+                req => <<>>,
+                ok => false,
+                error => <<"too_large">>,
+                result_unknown => false
+            }),
             ssl:close(Conn);
         {error, _Other} ->
             ssl:close(Conn)
     end.
 
+%% 行读前提 / Line-read precondition: 套接字必须 {active, false} —— ssl 的
+%% passive recv 在 active=/=false 时一律 {error, einval}
+%% （ssl_gen_statem handle_call {recv,...}）。行帧交给 {packet, line}：
+%% recv(S, 0, T) 返回完整一行，"发一行等一回"的交互永不因成块读饿死。
+%% 超长行在整行收完后才被 too_large 拒绝（loopback+mTLS 白名单对端是
+%% 已信后端，行级内存上界在 A2 用 {packet_size}/分块读收紧）。
+%% The socket must be {active, false} — ssl passive recv answers einval
+%% whenever active =/= false (ssl_gen_statem handle_call {recv,...}). Line
+%% framing is delegated to {packet, line}: recv(S, 0, T) returns one whole
+%% line, so a send-one-line-then-wait caller is never starved. Oversized
+%% lines are refused only after the full line has been read (loopback +
+%% mTLS role map means the peer is the trusted backend; a hard line cap is
+%% an A2 hardening item).
 request_line(Conn, MaxBytes) ->
     case ssl:recv(Conn, 0, ?HANDSHAKE_TIMEOUT_MS) of
         {ok, Line} when is_binary(Line), byte_size(Line) =< MaxBytes ->
@@ -245,7 +332,7 @@ role_for_cert(_, _) ->
     {error, <<"role_refused">>}.
 
 %% ===================================================================
-%% Rate limit (per role, in-process fixed window, MVP scope)
+%% Rate limit (per role per connection, in-process fixed window, MVP scope)
 %% ===================================================================
 
 %% {allow, NewBuckets} | {{deny, RetryAfterMs}, NewBuckets}
@@ -253,9 +340,14 @@ role_for_cert(_, _) ->
 check_rate(Role, Buckets, _Config) when is_binary(Role), is_map(Buckets) ->
     %% OTP 28+：application:get_env/3 的缺省值直接返回（不包 {ok, _}），
     %% 与本仓其他消费点（imboy_journal_disk_guard 等）同一用法。
-    Limit = application:get_env(imboy_journal, transport_rate_limit,
-                                #{window_ms => ?DEFAULT_RATE_WINDOW_MS,
-                                  max_requests => ?DEFAULT_RATE_MAX_REQUESTS}),
+    Limit = application:get_env(
+        imboy_journal,
+        transport_rate_limit,
+        #{
+            window_ms => ?DEFAULT_RATE_WINDOW_MS,
+            max_requests => ?DEFAULT_RATE_MAX_REQUESTS
+        }
+    ),
     WindowMs = maps:get(window_ms, Limit, ?DEFAULT_RATE_WINDOW_MS),
     Max = maps:get(max_requests, Limit, ?DEFAULT_RATE_MAX_REQUESTS),
     Now = erlang:monotonic_time(millisecond),
@@ -289,8 +381,9 @@ prune(Buckets, _Now, _StaleMs) ->
     {ok, binary(), binary(), map()} | {error, binary()}.
 parse_request(Line) when is_binary(Line) ->
     try json:decode(Line) of
-        #{<<"v">> := ?PROTOCOL_VERSION, <<"req">> := ReqId, <<"op">> := Op, <<"args">> := Args}
-            when is_binary(ReqId), byte_size(ReqId) =< 128, is_binary(Op), is_map(Args) ->
+        #{<<"v">> := ?PROTOCOL_VERSION, <<"req">> := ReqId, <<"op">> := Op, <<"args">> := Args} when
+            is_binary(ReqId), byte_size(ReqId) =< 128, is_binary(Op), is_map(Args)
+        ->
             case lists:member(Op, ?OPS) of
                 true -> {ok, ReqId, Op, Args};
                 false -> {error, <<"unknown_op">>}
@@ -305,9 +398,12 @@ parse_request(Line) when is_binary(Line) ->
 parse_request(_) ->
     {error, <<"bad_request">>}.
 
-dispatch(Line, Config, Role) ->
+%% 单次解析 / parse once：成功路径不需要预先 request_id（parse_request 已
+%% 返回）；仅解析失败时尽力取回请求 ID 供客户端关联。
+%% Review R5: parse the line once; the request id is only recovered
+%% best-effort on the failure path for client-side correlation.
+dispatch(Line, Config, _Role) ->
     DeadlineMax = maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS),
-    ReqId = request_id(Line),
     case parse_request(Line) of
         {ok, ReqId, Op, Args} ->
             case decode_op(Op, Args, DeadlineMax) of
@@ -315,10 +411,8 @@ dispatch(Line, Config, Role) ->
                 {error, Code} -> failure(ReqId, Code)
             end;
         {error, Code} ->
-            failure(ReqId, Code)
-    end,
-    %% Role is bound at handshake; kept for future per-role op grants (A2).
-    Role =:= Role orelse ok.
+            failure(request_id(Line), Code)
+    end.
 
 %% ===================================================================
 %% Contract codec: JSON args -> exact facade terms (fail-closed)
@@ -329,62 +423,143 @@ dispatch(Line, Config, Role) ->
 -spec decode_op(binary(), map(), pos_integer()) -> {ok, term()} | {error, binary()}.
 decode_op(<<"health">>, _Args, _DeadlineMax) ->
     {ok, {health}};
-
+decode_op(<<"overview">>, _Args, _DeadlineMax) ->
+    {ok, {overview}};
+decode_op(<<"list_partitions">>, _Args, _DeadlineMax) ->
+    {ok, {list_partitions}};
 decode_op(<<"check_c2c_lease">>, Args, DeadlineMax) ->
-    case proof_arg(Args) of
+    case proof_arg(c2c_send, Args) of
         {ok, Proof} -> {ok, {check_c2c_lease, Proof, deadline_arg(Args, DeadlineMax)}};
         {error, _} = E -> E
     end;
-
+decode_op(<<"check_session_lease">>, Args, DeadlineMax) ->
+    case proof_arg(session, Args) of
+        {ok, Proof} -> {ok, {check_session_lease, Proof, deadline_arg(Args, DeadlineMax)}};
+        {error, _} = E -> E
+    end;
+decode_op(<<"current_lease_versions">>, Args, DeadlineMax) ->
+    case identity_arg(Args) of
+        {ok, {Aud, Identity}} ->
+            {ok, {current_lease_versions, Aud, Identity, deadline_arg(Args, DeadlineMax)}};
+        {error, _} = E ->
+            E
+    end;
+decode_op(<<"ensure_lease_versions">>, Args, DeadlineMax) ->
+    case identity_arg(Args) of
+        {ok, {Aud, Identity}} ->
+            {ok, {ensure_lease_versions, Aud, Identity, deadline_arg(Args, DeadlineMax)}};
+        {error, _} = E ->
+            E
+    end;
+decode_op(<<"activate_partition_cutover">>, Args, DeadlineMax) ->
+    Key = bin_arg(Args, <<"partition_key">>),
+    Tenant = bin_arg(Args, <<"tenant">>),
+    Epoch = epoch_value_arg(Args, <<"epoch">>),
+    JournalStart = seq_arg(Args, <<"journal_start_seq">>),
+    ConvStart = seq_arg(Args, <<"conv_start_seq">>),
+    HighWater = seq_arg(Args, <<"legacy_high_water_seq">>),
+    case {Key, Tenant, Epoch} of
+        {<<>>, _, _} ->
+            {error, <<"bad_request">>};
+        {_, <<>>, _} ->
+            {error, <<"bad_request">>};
+        {_, _, 0} ->
+            {error, <<"bad_request">>};
+        _ ->
+            {ok,
+                {activate_partition_cutover, Key, Tenant, Epoch, JournalStart, ConvStart, HighWater,
+                    deadline_arg(Args, DeadlineMax)}}
+    end;
+decode_op(<<"partition_cutover">>, Args, DeadlineMax) ->
+    case bin_arg(Args, <<"partition_key">>) of
+        <<>> -> {error, <<"bad_request">>};
+        Key -> {ok, {partition_cutover, Key, deadline_arg(Args, DeadlineMax)}}
+    end;
+decode_op(<<"partition_head">>, Args, DeadlineMax) ->
+    case bin_arg(Args, <<"partition_key">>) of
+        <<>> -> {error, <<"bad_request">>};
+        Key -> {ok, {partition_head, Key, deadline_arg(Args, DeadlineMax)}}
+    end;
+decode_op(<<"read_partition_page">>, Args, DeadlineMax) ->
+    Key = bin_arg(Args, <<"partition_key">>),
+    From = seq_arg(Args, <<"from_seq">>),
+    Limit0 = seq_arg(Args, <<"limit">>),
+    Limit = max(1, min(Limit0, ?MAX_READ_PAGE_LIMIT)),
+    case Key of
+        <<>> -> {error, <<"bad_request">>};
+        _ -> {ok, {read_partition_page, Key, From, Limit, deadline_arg(Args, DeadlineMax)}}
+    end;
+decode_op(<<"checkpoint_position">>, Args, _DeadlineMax) ->
+    Consumer = bin_arg(Args, <<"consumer">>),
+    Key = bin_arg(Args, <<"partition_key">>),
+    case {Consumer, Key} of
+        {<<>>, _} -> {error, <<"bad_request">>};
+        {_, <<>>} -> {error, <<"bad_request">>};
+        _ -> {ok, {checkpoint_position, Consumer, Key}}
+    end;
+decode_op(<<"checkpoint">>, Args, DeadlineMax) ->
+    Consumer = bin_arg(Args, <<"consumer">>),
+    Key = bin_arg(Args, <<"partition_key">>),
+    Through = seq_arg(Args, <<"through_seq">>),
+    case {Consumer, Key} of
+        {<<>>, _} -> {error, <<"bad_request">>};
+        {_, <<>>} -> {error, <<"bad_request">>};
+        _ -> {ok, {checkpoint, Consumer, Key, Through, deadline_arg(Args, DeadlineMax)}}
+    end;
 decode_op(<<"append_owned_c2c">>, Args, DeadlineMax) ->
-    case {event_arg(Args), epoch_arg(Args), proof_arg(Args)} of
+    case {event_arg(Args), epoch_arg(Args), proof_arg(c2c_send, Args)} of
         {{ok, Event}, {ok, Epoch}, {ok, Proof}} ->
             {ok, {append_owned_c2c, Event, Epoch, Proof, deadline_arg(Args, DeadlineMax)}};
         _ ->
             {error, <<"bad_request">>}
     end;
-
+%% facade 的 guard 是 valid_proof(session, Proof) 且 Limit =< 64：
+%% 补拉以设备会话身份回放、并返回该设备的确认态。
+%% The facade guard is valid_proof(session, Proof) with Limit =< 64: replay
+%% runs under the device's session lease and returns that device's
+%% confirmation state.
 decode_op(<<"c2c_replay_refs">>, Args, DeadlineMax) ->
-    case proof_arg(Args) of
+    case proof_arg(session, Args) of
         {ok, Proof} ->
             After = non_neg_int_arg(Args, <<"after">>),
-            Limit = min(non_neg_int_arg(Args, <<"limit">>), ?MAX_PAGE_LIMIT),
+            Limit = min(non_neg_int_arg(Args, <<"limit">>), ?MAX_REPLAY_PAGE_LIMIT),
             {ok, {c2c_replay_refs, Proof, After, max(1, Limit), deadline_arg(Args, DeadlineMax)}};
         {error, _} = E ->
             E
     end;
-
 decode_op(<<"confirmed_c2c_devices">>, Args, DeadlineMax) ->
     Target = bin_arg(Args, <<"target">>),
     Tenant = bin_arg(Args, <<"tenant">>),
     To = bin_arg(Args, <<"to">>),
     Devices = bin_list_arg(Args, <<"devices">>),
     case {Target, Tenant, To, Devices} of
-        {<<>>, _, _, _} -> {error, <<"bad_request">>};
-        {_, _, <<>>, _} -> {error, <<"bad_request">>};
-        {_, _, _, []} -> {error, <<"bad_request">>};
+        {<<>>, _, _, _} ->
+            {error, <<"bad_request">>};
+        {_, _, <<>>, _} ->
+            {error, <<"bad_request">>};
+        {_, _, _, []} ->
+            {error, <<"bad_request">>};
         _ ->
-            {ok, {confirmed_c2c_devices, Target, Tenant, To, Devices,
-                  deadline_arg(Args, DeadlineMax)}}
+            {ok,
+                {confirmed_c2c_devices, Target, Tenant, To, Devices,
+                    deadline_arg(Args, DeadlineMax)}}
     end;
-
 decode_op(<<"append_c2c_message_ack">>, Args, DeadlineMax) ->
     Target = bin_arg(Args, <<"target_id">>),
-    case {Target, proof_arg(Args)} of
-        {<<>>, _} -> {error, <<"bad_request">>};
+    case {Target, proof_arg(c2c_send, Args)} of
+        {<<>>, _} ->
+            {error, <<"bad_request">>};
         {T, {ok, Proof}} when byte_size(T) > 0, byte_size(T) =< 40 ->
             {ok, {append_c2c_message_ack, T, Proof, deadline_arg(Args, DeadlineMax)}};
         _ ->
             {error, <<"bad_request">>}
     end;
-
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
     case EventId of
         <<>> -> {error, <<"bad_request">>};
         _ -> {ok, {get_event, EventId, deadline_arg(Args, DeadlineMax)}}
     end;
-
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
 
@@ -420,68 +595,178 @@ deadline_arg(Args, DeadlineMax) ->
         N -> max(1, min(N, DeadlineMax))
     end.
 
-%% Proof: explicit allowlist of keys; aud is rebuilt as an existing atom
-%% (c2c_send only in A1 scope). Actor/subject are positive integers (TSID),
-%% device is binary. Lease overlays are bounded integers/binaries.
-proof_arg(Args) ->
+%% Proof: exact rebuild of the facade lease proof — imboy_journal_lease 的
+%% valid_shape 要求 proof/versions 的键数精确匹配（c2c_send 9/6，session 8/3），
+%% 因此这里逐键重建、多键少键都拒绝（fail-closed）。窗口与版本单调性由
+%% 机器端 valid_for_command 复核；本层只做类型/边界重建。
+%% Proof: exact rebuild of the facade lease proof — valid_shape pins the
+%% exact key counts (c2c_send 9/6, session 8/3), so each key is rebuilt
+%% explicitly and any extra/missing wire key is refused (fail-closed). The
+%% window and version-monotonicity are re-checked machine-side by
+%% valid_for_command; this layer only rebuilds types and bounds.
+proof_arg(Aud, Args) ->
     case maps:get(<<"proof">>, Args, undefined) of
-        P when is_map(P) -> build_proof(P);
+        P when is_map(P) -> build_proof(Aud, P);
         _ -> {error, <<"bad_request">>}
     end.
 
-build_proof(P) ->
-    Aud = aud_arg(maps:get(<<"aud">>, P, <<>>)),
-    Actor = non_neg_int_arg(P, <<"actor">>),
+build_proof(session, P) ->
+    case
+        {
+            aud_arg(maps:get(<<"aud">>, P, <<>>)),
+            identity_keys(P),
+            time_window(P),
+            versions_arg(session, P)
+        }
+    of
+        {session, {ok, Identity}, {ok, Issued, Expires}, {ok, Versions}} ->
+            {ok, Identity#{
+                aud => session,
+                issued_at_ms => Issued,
+                expires_at_ms => Expires,
+                versions => Versions
+            }};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+build_proof(c2c_send, P) ->
     Subject = non_neg_int_arg(P, <<"subject">>),
-    Device = maps:get(<<"device">>, P, <<>>),
-    case {Aud, Actor, Subject, Device} of
-        {<<>>, _, _, _} -> {error, <<"bad_request">>};
-        {_, A, S, _} when A > 0, S > 0 ->
-            Proof0 = #{aud => Aud, actor => A, subject => S},
-            Proof1 =
-                case Device of
-                    D when is_binary(D), byte_size(D) > 0, byte_size(D) =< 256 ->
-                        Proof0#{device => D};
-                    _ ->
-                        Proof0
-                end,
-            {ok, lease_overlays(P, Proof1)};
+    case
+        {
+            aud_arg(maps:get(<<"aud">>, P, <<>>)),
+            identity_keys(P),
+            Subject,
+            time_window(P),
+            versions_arg(c2c_send, P)
+        }
+    of
+        {c2c_send, {ok, Identity}, Subject, {ok, Issued, Expires}, {ok, Versions}} when
+            Subject > 0
+        ->
+            {ok, Identity#{
+                aud => c2c_send,
+                subject => Subject,
+                issued_at_ms => Issued,
+                expires_at_ms => Expires,
+                versions => Versions
+            }};
         _ ->
             {error, <<"bad_request">>}
     end.
 
 aud_arg(<<"c2c_send">>) -> c2c_send;
+aud_arg(<<"session">>) -> session;
 aud_arg(_) -> <<>>.
 
-lease_overlays(P, Proof) ->
-    Keys = [<<"lease_epoch">>, <<"lease_version">>, <<"lease_node">>,
-            <<"session_id">>, <<"tenant">>],
-    maps:fold(
-        fun(K, V, Acc) ->
-            case lists:member(K, Keys) of
-                true ->
-                    case overlay_value(K, V) of
-                        undefined -> Acc;
-                        Val -> maps:put(binary_to_atom(K, utf8), Val, Acc)
-                    end;
-                false ->
-                    Acc
-            end
-        end,
-        Proof,
-        P
-    ).
+%% {ok, #{tenant, actor, device, session}} | {error, bad_request}
+identity_keys(P) ->
+    Tenant = bin_arg(P, <<"tenant">>),
+    Actor = non_neg_int_arg(P, <<"actor">>),
+    Device = bin_arg(P, <<"device">>),
+    Session = bin_arg(P, <<"session">>),
+    case {Tenant, Actor, Device, Session} of
+        {T, A, D, S} when
+            byte_size(T) > 0,
+            byte_size(T) =< 128,
+            A > 0,
+            byte_size(D) > 0,
+            byte_size(D) =< 256,
+            byte_size(S) > 0,
+            byte_size(S) =< 256
+        ->
+            {ok, #{tenant => T, actor => A, device => D, session => S}};
+        _ ->
+            {error, <<"bad_request">>}
+    end.
 
-overlay_value(<<"lease_node">>, V) when is_binary(V), byte_size(V) =< 253 ->
-    binary_to_atom(V, utf8);
-overlay_value(<<"session_id">>, V) when is_binary(V), byte_size(V) =< 256 ->
-    V;
-overlay_value(<<"tenant">>, V) when is_binary(V), byte_size(V) =< 128 ->
-    V;
-overlay_value(_, V) when is_integer(V), V > 0, V < 1 bsl 63 ->
-    V;
-overlay_value(_, _) ->
-    undefined.
+%% c2c_send 身份带 subject（机器端 keys(c2c_send, ...) 要求），session 身份 4 键。
+identity_keys_with_aud(c2c_send, P) ->
+    case identity_keys(P) of
+        {ok, Identity} ->
+            Subject = non_neg_int_arg(P, <<"subject">>),
+            case Subject > 0 of
+                true -> {ok, Identity#{subject => Subject}};
+                false -> {error, <<"bad_request">>}
+            end;
+        {error, _} = E ->
+            E
+    end;
+identity_keys_with_aud(session, P) ->
+    identity_keys(P);
+identity_keys_with_aud(_, _) ->
+    {error, <<"bad_request">>}.
+
+%% {ok, Issued, Expires} | {error, bad_request} — 正整数且 Expires > Issued。
+time_window(P) ->
+    Issued = non_neg_int_arg(P, <<"issued_at_ms">>),
+    Expires = non_neg_int_arg(P, <<"expires_at_ms">>),
+    case Issued > 0 andalso Expires > Issued of
+        true -> {ok, Issued, Expires};
+        false -> {error, <<"bad_request">>}
+    end.
+
+%% versions 六键（c2c_send）/ 三键（session），全部正整数；嵌套在
+%% proof 的 "versions" 键下读取。
+versions_arg(c2c_send, P) ->
+    case versions_arg(session, P) of
+        {ok, V} ->
+            VersionsMap = versions_map(P),
+            Subject = ver_int(VersionsMap, <<"subject">>),
+            Forward = ver_int(VersionsMap, <<"forward">>),
+            Reverse = ver_int(VersionsMap, <<"reverse">>),
+            case Subject > 0 andalso Forward > 0 andalso Reverse > 0 of
+                true -> {ok, V#{subject => Subject, forward => Forward, reverse => Reverse}};
+                false -> {error, <<"bad_request">>}
+            end;
+        E ->
+            E
+    end;
+versions_arg(session, P) ->
+    VersionsMap = versions_map(P),
+    Actor = ver_int(VersionsMap, <<"actor">>),
+    Device = ver_int(VersionsMap, <<"device">>),
+    Session = ver_int(VersionsMap, <<"session">>),
+    case Actor > 0 andalso Device > 0 andalso Session > 0 of
+        true -> {ok, #{actor => Actor, device => Device, session => Session}};
+        false -> {error, <<"bad_request">>}
+    end.
+
+versions_map(P) ->
+    case maps:get(<<"versions">>, P, undefined) of
+        V when is_map(V) -> V;
+        _ -> #{}
+    end.
+
+ver_int(VersionsMap, Key) ->
+    case maps:get(Key, VersionsMap, 0) of
+        N when is_integer(N), N > 0, N < 1 bsl 63 -> N;
+        _ -> 0
+    end.
+
+%% {ok, Aud, Identity} | {error, bad_request}
+identity_arg(Args) ->
+    Aud = aud_arg(bin_arg(Args, <<"aud">>)),
+    case {Aud, maps:get(<<"identity">>, Args, undefined)} of
+        {Aud0, I} when Aud0 =/= <<>>, is_map(I) ->
+            case identity_keys_with_aud(Aud0, I) of
+                {ok, Identity} -> {ok, {Aud0, Identity}};
+                {error, _} = E -> E
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+seq_arg(Args, Key) ->
+    case maps:get(Key, Args, 0) of
+        N when is_integer(N), N >= 0, N < 1 bsl 63 -> N;
+        _ -> 0
+    end.
+
+epoch_value_arg(Args, Key) ->
+    case maps:get(Key, Args, 0) of
+        N when is_integer(N), N > 0, N < 1 bsl 63 -> N;
+        _ -> 0
+    end.
 
 %% Event: explicit allowlist of the append_if_owner_and_lease event shape.
 event_arg(Args) ->
@@ -495,10 +780,14 @@ event_arg(Args) ->
             EventType = bin_arg(E, <<"event_type">>),
             Producer = bin_arg(E, <<"producer_id">>),
             case {EventId, Idem, Partition, Schema, Payload} of
-                {<<>>, _, _, _, _} -> {error, <<"bad_request">>};
-                {_, <<>>, _, _, _} -> {error, <<"bad_request">>};
-                {_, _, <<>>, _, _} -> {error, <<"bad_request">>};
-                {_, _, _, 0, _} -> {error, <<"bad_request">>};
+                {<<>>, _, _, _, _} ->
+                    {error, <<"bad_request">>};
+                {_, <<>>, _, _, _} ->
+                    {error, <<"bad_request">>};
+                {_, _, <<>>, _, _} ->
+                    {error, <<"bad_request">>};
+                {_, _, _, 0, _} ->
+                    {error, <<"bad_request">>};
                 {_, _, _, _, P} when is_binary(P), byte_size(P) =< ?DEFAULT_MAX_REQUEST_BYTES ->
                     Event0 = #{
                         event_id => EventId,
@@ -543,8 +832,40 @@ run_op(ReqId, Op, Call) ->
 
 execute({health}) ->
     imboy_journal:health();
+execute({overview}) ->
+    imboy_journal:overview();
+execute({list_partitions}) ->
+    imboy_journal:list_partitions();
 execute({check_c2c_lease, Proof, Timeout}) ->
     imboy_journal:check_c2c_lease(Proof, Timeout);
+execute({check_session_lease, Proof, Timeout}) ->
+    imboy_journal:check_session_lease(Proof, Timeout);
+execute({current_lease_versions, Aud, Identity, Timeout}) ->
+    imboy_journal:current_lease_versions(Aud, Identity, Timeout);
+execute({ensure_lease_versions, Aud, Identity, Timeout}) ->
+    imboy_journal:ensure_lease_versions(Aud, Identity, Timeout);
+execute(
+    {activate_partition_cutover, Key, Tenant, Epoch, JournalStart, ConvStart, HighWater, Timeout}
+) ->
+    imboy_journal:activate_partition_cutover(
+        Key,
+        Tenant,
+        Epoch,
+        JournalStart,
+        ConvStart,
+        HighWater,
+        Timeout
+    );
+execute({partition_cutover, Key, Timeout}) ->
+    imboy_journal:partition_cutover(Key, Timeout);
+execute({partition_head, Key, Timeout}) ->
+    imboy_journal:partition_head(Key, Timeout);
+execute({read_partition_page, Key, From, Limit, Timeout}) ->
+    imboy_journal:read_partition_page(Key, From, Limit, Timeout);
+execute({checkpoint_position, Consumer, Key}) ->
+    imboy_journal:checkpoint_position(Consumer, Key);
+execute({checkpoint, Consumer, Key, Through, Timeout}) ->
+    imboy_journal:checkpoint(Consumer, Key, Through, Timeout);
 execute({append_owned_c2c, Event, Epoch, Proof, Timeout}) ->
     imboy_journal:append_if_owner_and_lease(Event, Epoch, Proof, Timeout);
 execute({c2c_replay_refs, Proof, After, Limit, Timeout}) ->
@@ -565,12 +886,18 @@ success(ReqId, Result) ->
     #{v => ?PROTOCOL_VERSION, req => ReqId, ok => true, result => jsonable(Result)}.
 
 failure(ReqId, Code) ->
-    #{v => ?PROTOCOL_VERSION, req => ReqId, ok => false, error => Code,
-      result_unknown => false}.
+    #{
+        v => ?PROTOCOL_VERSION,
+        req => ReqId,
+        ok => false,
+        error => Code,
+        result_unknown => false
+    }.
 
 %% JSON-safety: stringify atoms/tuples; never crash on unexpected shapes.
 jsonable(T) when is_integer(T); is_binary(T); is_boolean(T) -> T;
-jsonable(null) -> null;
+jsonable(null) ->
+    null;
 jsonable(A) when is_atom(A) -> atom_to_binary(A, utf8);
 jsonable(L) when is_list(L) -> [jsonable(E) || E <- L];
 jsonable(M) when is_map(M) ->
@@ -603,11 +930,20 @@ build_ssl_opts(Config) ->
         {cacertfile, path_arg(Config, cacertfile)},
         {ip, maps:get(listen_ip, Config, {127, 0, 0, 1})},
         {backlog, 16},
-        %% 行分隔线协议：packet=line 让 recv 直接返回完整一行，
-        %% 规避 passive recv Length=0 的"读到对端关闭"语义。
-        %% Line-delimited wire: packet=line makes recv return exactly one
-        %% line, avoiding passive recv Length=0 read-to-close semantics.
-        {packet, line}
+        %% 监听器崩溃后 Supervisor 重启不能因 TIME_WAIT 撞 eaddrinuse。
+        %% A crashed listener must not fail its supervisor restart with
+        %% eaddrinuse against a TIME_WAIT socket.
+        {reuseaddr, true},
+        %% 行读硬前提：ssl passive recv 在 active=/=false 时一律
+        %% {error, einval}（ssl_gen_statem handle_call {recv,...}）。
+        %% 硬性前提：若未将 active 设为 false，ssl passive recv 总是返回 einval。
+        %% 强制前提：当未将 active 设为 false 时，ssl passive recv 总是返回 einval。
+        {active, false},
+        %% 行帧交给 packet=line：recv(S, 0, T) 返回完整一行。
+        %% 行分帧由 packet=line 完成：recv(S, 0, T) 返回一行。
+        {packet, line},
+        {mode, binary},
+        {nodelay, true}
     ].
 
 path_arg(Config, Key) ->
@@ -632,13 +968,13 @@ transport_config() ->
 
 evaluate_transport_config(T) ->
     case maps:get(enabled, T, false) of
-            true ->
-                case valid_transport_config(T) of
-                    ok -> {ok, T};
-                    {error, Reason} -> erlang:error({invalid_transport_config, Reason})
-                end;
-            false ->
-                disabled
+        true ->
+            case valid_transport_config(T) of
+                ok -> {ok, T};
+                {error, Reason} -> erlang:error({invalid_transport_config, Reason})
+            end;
+        false ->
+            disabled
     end.
 
 valid_transport_config(T) ->

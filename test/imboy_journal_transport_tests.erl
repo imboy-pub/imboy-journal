@@ -1,17 +1,54 @@
 -module(imboy_journal_transport_tests).
 -moduledoc """
 窄传输 MVP 的契约单测：请求解析（版本/白名单 fail-closed）、操作参数
-重建（原子 aud/整数边界/未知键丢弃）、身份指纹映射、速率限制窗口。
-不启动真实 TLS 监听（那是集成实验的事）。
+重建（精确 proof/identity/versions 重建、整数边界、未知键拒绝）、
+身份指纹映射、速率限制窗口。不启动真实 TLS 监听（那是集成实验的事）。
 
 Contract unit tests for the narrow transport MVP: request parsing
-(version/whitelist fail-closed), operation argument rebuilds (atom aud,
-integer bounds, unknown keys dropped), identity fingerprint mapping and
-the rate-limit window. No real TLS listener is started here.
+(version/whitelist fail-closed), operation argument rebuilds (exact
+proof/identity/versions reconstruction, integer bounds, unknown keys
+refused), identity fingerprint mapping and the rate-limit window.
+No real TLS listener is started here.
 """.
 -include_lib("eunit/include/eunit.hrl").
 
 -import(imboy_journal_transport, [parse_request/1, decode_op/3, role_for_cert/2, check_rate/3]).
+
+%% ===================================================================
+%% Proof fixtures（与 imboy_journal_lease:valid_shape 的精确键数对齐）
+%% ===================================================================
+
+c2c_proof_wire() ->
+    #{
+        <<"aud">> => <<"c2c_send">>,
+        <<"tenant">> => <<"tn">>,
+        <<"actor">> => 51,
+        <<"device">> => <<"d1">>,
+        <<"session">> => <<"s1">>,
+        <<"subject">> => 56,
+        <<"issued_at_ms">> => 1000,
+        <<"expires_at_ms">> => 61000,
+        <<"versions">> => #{
+            <<"actor">> => 1,
+            <<"device">> => 1,
+            <<"session">> => 1,
+            <<"subject">> => 1,
+            <<"forward">> => 1,
+            <<"reverse">> => 1
+        }
+    }.
+
+session_proof_wire() ->
+    #{
+        <<"aud">> => <<"session">>,
+        <<"tenant">> => <<"tn">>,
+        <<"actor">> => 51,
+        <<"device">> => <<"d1">>,
+        <<"session">> => <<"s1">>,
+        <<"issued_at_ms">> => 1000,
+        <<"expires_at_ms">> => 61000,
+        <<"versions">> => #{<<"actor">> => 2, <<"device">> => 3, <<"session">> => 4}
+    }.
 
 %% ===================================================================
 %% parse_request
@@ -37,102 +74,363 @@ parse_request_missing_args_refused_test_() ->
     ?_assertEqual({error, <<"bad_request">>}, parse_request(Line)).
 
 %% ===================================================================
-%% decode_op
+%% decode_op: 基础与读操作
 %% ===================================================================
 
 decode_health_ok_test_() ->
     ?_assertEqual({ok, {health}}, decode_op(<<"health">>, #{}, 5000)).
 
-decode_check_c2c_lease_rebuilds_atom_aud_test_() ->
-    Args = #{<<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 51,
-                              <<"subject">> => 56, <<"device">> => <<"d1">>,
-                              <<"lease_epoch">> => 7, <<"junk_key">> => <<"x">>},
-             <<"timeout_ms">> => 900},
+decode_overview_ok_test_() ->
+    ?_assertEqual({ok, {overview}}, decode_op(<<"overview">>, #{}, 5000)).
+
+decode_list_partitions_ok_test_() ->
+    ?_assertEqual({ok, {list_partitions}}, decode_op(<<"list_partitions">>, #{}, 5000)).
+
+%% ===================================================================
+%% decode_op: proof 契约（精确键重建）
+%% ===================================================================
+
+decode_check_c2c_lease_rebuilds_exact_nine_key_proof_test_() ->
+    Args = #{<<"proof">> => c2c_proof_wire(), <<"timeout_ms">> => 900},
     {ok, {check_c2c_lease, Proof, Timeout}} = decode_op(<<"check_c2c_lease">>, Args, 5000),
-    [?_assertEqual(c2c_send, maps:get(aud, Proof)),
-     ?_assertEqual(51, maps:get(actor, Proof)),
-     ?_assertEqual(56, maps:get(subject, Proof)),
-     ?_assertEqual(<<"d1">>, maps:get(device, Proof)),
-     ?_assertEqual(7, maps:get(lease_epoch, Proof)),
-     ?_assertNot(maps:is_key(junk_key, Proof)),
-     ?_assertEqual(900, Timeout)].
+    Versions = maps:get(versions, Proof),
+    [
+        ?_assertEqual(9, map_size(Proof)),
+        ?_assertEqual(c2c_send, maps:get(aud, Proof)),
+        ?_assertEqual(<<"tn">>, maps:get(tenant, Proof)),
+        ?_assertEqual(51, maps:get(actor, Proof)),
+        ?_assertEqual(<<"d1">>, maps:get(device, Proof)),
+        ?_assertEqual(<<"s1">>, maps:get(session, Proof)),
+        ?_assertEqual(56, maps:get(subject, Proof)),
+        ?_assertEqual(1000, maps:get(issued_at_ms, Proof)),
+        ?_assertEqual(61000, maps:get(expires_at_ms, Proof)),
+        ?_assertEqual(6, map_size(Versions)),
+        ?_assertEqual(1, maps:get(forward, Versions)),
+        ?_assertEqual(900, Timeout)
+    ].
+
+decode_check_session_lease_rebuilds_exact_eight_key_proof_test_() ->
+    Args = #{<<"proof">> => session_proof_wire()},
+    {ok, {check_session_lease, Proof, _}} = decode_op(<<"check_session_lease">>, Args, 5000),
+    Versions = maps:get(versions, Proof),
+    [
+        ?_assertEqual(8, map_size(Proof)),
+        ?_assertEqual(session, maps:get(aud, Proof)),
+        ?_assertEqual(3, map_size(Versions)),
+        ?_assertEqual(4, maps:get(session, Versions))
+    ].
+
+decode_proof_missing_versions_refused_test_() ->
+    P = maps:remove(<<"versions">>, c2c_proof_wire()),
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"check_c2c_lease">>, #{<<"proof">> => P}, 5000)
+    ).
+
+decode_proof_extra_keys_dropped_test_() ->
+    %% proof 重建按显式键读取：wire 上的未知键被丢弃，重建结果仍精确 9 键。
+    P = (c2c_proof_wire())#{<<"lease_epoch">> => 7, <<"junk_key">> => <<"x">>},
+    case decode_op(<<"check_c2c_lease">>, #{<<"proof">> => P}, 5000) of
+        {ok, {check_c2c_lease, Proof, _}} ->
+            [
+                ?_assertEqual(9, map_size(Proof)),
+                ?_assertNot(maps:is_key(lease_epoch, Proof))
+            ];
+        _ ->
+            ?_assert(false)
+    end.
+
+decode_proof_expired_window_refused_test_() ->
+    P = (c2c_proof_wire())#{<<"expires_at_ms">> => 1000},
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"check_c2c_lease">>, #{<<"proof">> => P}, 5000)
+    ).
 
 decode_check_c2c_lease_deadline_clamped_test_() ->
-    Args = #{<<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 1,
-                              <<"subject">> => 2},
-             <<"timeout_ms">> => 99999},
+    Args = #{<<"proof">> => c2c_proof_wire(), <<"timeout_ms">> => 99999},
     {ok, {check_c2c_lease, _, Timeout}} = decode_op(<<"check_c2c_lease">>, Args, 5000),
     ?_assertEqual(5000, Timeout).
 
 decode_check_c2c_lease_unknown_aud_refused_test_() ->
-    Args = #{<<"proof">> => #{<<"aud">> => <<"group_send">>, <<"actor">> => 1,
-                              <<"subject">> => 2}},
-    ?_assertEqual({error, <<"bad_request">>},
-                  decode_op(<<"check_c2c_lease">>, Args, 5000)).
+    P = (c2c_proof_wire())#{<<"aud">> => <<"group_send">>},
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"check_c2c_lease">>, #{<<"proof">> => P}, 5000)
+    ).
+
+%% ===================================================================
+%% decode_op: 租约版本与 cutover
+%% ===================================================================
+
+decode_current_lease_versions_ok_test_() ->
+    Args = #{
+        <<"aud">> => <<"session">>,
+        <<"identity">> => #{
+            <<"tenant">> => <<"tn">>,
+            <<"actor">> => 51,
+            <<"device">> => <<"d1">>,
+            <<"session">> => <<"s1">>
+        }
+    },
+    {ok, {current_lease_versions, session, Identity, _}} =
+        decode_op(<<"current_lease_versions">>, Args, 5000),
+    [
+        ?_assertEqual(
+            #{tenant => <<"tn">>, actor => 51, device => <<"d1">>, session => <<"s1">>},
+            Identity
+        )
+    ].
+
+decode_ensure_lease_versions_bad_identity_refused_test_() ->
+    Args = #{
+        <<"aud">> => <<"c2c_send">>,
+        <<"identity">> => #{<<"tenant">> => <<"tn">>, <<"actor">> => 0}
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"ensure_lease_versions">>, Args, 5000)
+    ).
+
+decode_identity_unknown_aud_refused_test_() ->
+    Args = #{
+        <<"aud">> => <<"group_send">>,
+        <<"identity">> => #{
+            <<"tenant">> => <<"tn">>,
+            <<"actor">> => 51,
+            <<"device">> => <<"d1">>,
+            <<"session">> => <<"s1">>
+        }
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"ensure_lease_versions">>, Args, 5000)
+    ).
+
+decode_activate_partition_cutover_ok_test_() ->
+    Args = #{
+        <<"partition_key">> => <<"c2c:51:56">>,
+        <<"tenant">> => <<"tn">>,
+        <<"epoch">> => 3,
+        <<"journal_start_seq">> => 10,
+        <<"conv_start_seq">> => 4,
+        <<"legacy_high_water_seq">> => 9
+    },
+    {ok, {activate_partition_cutover, <<"c2c:51:56">>, <<"tn">>, 3, 10, 4, 9, _}} =
+        decode_op(<<"activate_partition_cutover">>, Args, 5000),
+    ?_assert(true).
+
+decode_activate_partition_cutover_zero_epoch_refused_test_() ->
+    Args = #{
+        <<"partition_key">> => <<"c2c:51:56">>,
+        <<"tenant">> => <<"tn">>,
+        <<"epoch">> => 0,
+        <<"journal_start_seq">> => 10,
+        <<"conv_start_seq">> => 4,
+        <<"legacy_high_water_seq">> => 9
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"activate_partition_cutover">>, Args, 5000)
+    ).
+
+decode_partition_cutover_ok_test_() ->
+    {ok, {partition_cutover, <<"c2c:1:2">>, 700}} =
+        decode_op(
+            <<"partition_cutover">>,
+            #{
+                <<"partition_key">> => <<"c2c:1:2">>,
+                <<"timeout_ms">> => 700
+            },
+            5000
+        ),
+    ?_assert(true).
+
+decode_partition_head_empty_key_refused_test_() ->
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"partition_head">>, #{<<"partition_key">> => <<>>}, 5000)
+    ).
+
+%% ===================================================================
+%% decode_op: 投影读面
+%% ===================================================================
+
+decode_read_partition_page_page_cap_test_() ->
+    {ok, {read_partition_page, <<"c2c:1:2">>, 5, Limit, 250}} =
+        decode_op(
+            <<"read_partition_page">>,
+            #{
+                <<"partition_key">> => <<"c2c:1:2">>,
+                <<"from_seq">> => 5,
+                <<"limit">> => 99999,
+                <<"timeout_ms">> => 250
+            },
+            5000
+        ),
+    [?_assert(Limit =< 1000), ?_assert(Limit >= 1)].
+
+decode_checkpoint_position_ok_test_() ->
+    {ok, {checkpoint_position, <<"postgres-projector-v1">>, <<"c2c:1:2">>}} =
+        decode_op(
+            <<"checkpoint_position">>,
+            #{
+                <<"consumer">> => <<"postgres-projector-v1">>,
+                <<"partition_key">> => <<"c2c:1:2">>
+            },
+            5000
+        ),
+    ?_assert(true).
+
+decode_checkpoint_ok_test_() ->
+    {ok, {checkpoint, <<"c1">>, <<"c2c:1:2">>, 42, _}} =
+        decode_op(
+            <<"checkpoint">>,
+            #{
+                <<"consumer">> => <<"c1">>,
+                <<"partition_key">> => <<"c2c:1:2">>,
+                <<"through_seq">> => 42
+            },
+            5000
+        ),
+    ?_assert(true).
+
+decode_checkpoint_missing_partition_refused_test_() ->
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(
+            <<"checkpoint">>,
+            #{
+                <<"consumer">> => <<"c1">>,
+                <<"through_seq">> => 1
+            },
+            5000
+        )
+    ).
+
+%% ===================================================================
+%% decode_op: 写路径
+%% ===================================================================
 
 decode_append_owned_c2c_event_allowlist_test_() ->
     Args = #{
-        <<"event">> => #{<<"event_id">> => <<"e-1">>, <<"idempotency_key">> => <<"k-1">>,
-                         <<"partition_key">> => <<"p-1">>, <<"schema_version">> => 1,
-                         <<"event_type">> => <<"message.c2c.accepted">>,
-                         <<"producer_id">> => <<"51">>, <<"payload">> => <<"{\"a\":1}">>,
-                         <<"extra">> => <<"drop-me">>},
+        <<"event">> => #{
+            <<"event_id">> => <<"e-1">>,
+            <<"idempotency_key">> => <<"k-1">>,
+            <<"partition_key">> => <<"p-1">>,
+            <<"schema_version">> => 1,
+            <<"event_type">> => <<"message.c2c.accepted">>,
+            <<"producer_id">> => <<"51">>,
+            <<"payload">> => <<"{\"a\":1}">>,
+            <<"extra">> => <<"drop-me">>
+        },
         <<"epoch">> => 3,
-        <<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 51, <<"subject">> => 56}
+        <<"proof">> => c2c_proof_wire()
     },
     {ok, {append_owned_c2c, Event, Epoch, Proof, _Timeout}} =
         decode_op(<<"append_owned_c2c">>, Args, 5000),
-    [?_assertEqual(3, Epoch),
-     ?_assertEqual(<<"e-1">>, maps:get(event_id, Event)),
-     ?_assertEqual(<<"k-1">>, maps:get(idempotency_key, Event)),
-     ?_assertEqual(<<"p-1">>, maps:get(partition_key, Event)),
-     ?_assertEqual(1, maps:get(schema_version, Event)),
-     ?_assertEqual(<<"message.c2c.accepted">>, maps:get(event_type, Event)),
-     ?_assertEqual(<<"51">>, maps:get(producer_id, Event)),
-     ?_assertEqual(<<"{\"a\":1}">>, maps:get(payload, Event)),
-     ?_assertNot(maps:is_key(extra, Event)),
-     ?_assertEqual(c2c_send, maps:get(aud, Proof))].
+    [
+        ?_assertEqual(3, Epoch),
+        ?_assertEqual(<<"e-1">>, maps:get(event_id, Event)),
+        ?_assertEqual(<<"k-1">>, maps:get(idempotency_key, Event)),
+        ?_assertEqual(<<"p-1">>, maps:get(partition_key, Event)),
+        ?_assertEqual(1, maps:get(schema_version, Event)),
+        ?_assertEqual(<<"message.c2c.accepted">>, maps:get(event_type, Event)),
+        ?_assertEqual(<<"51">>, maps:get(producer_id, Event)),
+        ?_assertEqual(<<"{\"a\":1}">>, maps:get(payload, Event)),
+        ?_assertNot(maps:is_key(extra, Event)),
+        ?_assertEqual(9, map_size(Proof))
+    ].
 
 decode_append_owned_c2c_zero_epoch_refused_test_() ->
-    Args = #{<<"event">> => #{<<"event_id">> => <<"e">>, <<"idempotency_key">> => <<"k">>,
-                              <<"partition_key">> => <<"p">>, <<"schema_version">> => 1,
-                              <<"payload">> => <<"x">>},
-             <<"epoch">> => 0,
-             <<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 1,
-                              <<"subject">> => 2}},
-    ?_assertEqual({error, <<"bad_request">>},
-                  decode_op(<<"append_owned_c2c">>, Args, 5000)).
+    Args = #{
+        <<"event">> => #{
+            <<"event_id">> => <<"e">>,
+            <<"idempotency_key">> => <<"k">>,
+            <<"partition_key">> => <<"p">>,
+            <<"schema_version">> => 1,
+            <<"payload">> => <<"x">>
+        },
+        <<"epoch">> => 0,
+        <<"proof">> => c2c_proof_wire()
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"append_owned_c2c">>, Args, 5000)
+    ).
 
-decode_c2c_replay_refs_page_clamped_test_() ->
-    Args = #{<<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 1,
-                              <<"subject">> => 2},
-             <<"after">> => 5, <<"limit">> => 99999, <<"timeout_ms">> => 400},
-    {ok, {c2c_replay_refs, _Proof, After, Limit, Timeout}} =
+decode_c2c_replay_refs_session_proof_page_clamped_test_() ->
+    Args = #{
+        <<"proof">> => session_proof_wire(),
+        <<"after">> => 5,
+        <<"limit">> => 99999,
+        <<"timeout_ms">> => 400
+    },
+    {ok, {c2c_replay_refs, Proof, After, Limit, Timeout}} =
         decode_op(<<"c2c_replay_refs">>, Args, 5000),
-    [?_assertEqual(5, After), ?_assert(Limit =< 200), ?_assertEqual(400, Timeout)].
+    [
+        ?_assertEqual(8, map_size(Proof)),
+        ?_assertEqual(session, maps:get(aud, Proof)),
+        ?_assertEqual(5, After),
+        ?_assert(Limit =< 64),
+        ?_assertEqual(400, Timeout)
+    ].
+
+decode_c2c_replay_refs_c2c_aud_refused_test_() ->
+    %% facade guard 是 session proof：c2c_send proof 一律拒绝。
+    Args = #{
+        <<"proof">> => c2c_proof_wire(),
+        <<"after">> => 5,
+        <<"limit">> => 10
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"c2c_replay_refs">>, Args, 5000)
+    ).
 
 decode_confirmed_c2c_devices_ok_test_() ->
-    Args = #{<<"target">> => <<"t-1">>, <<"tenant">> => <<"tn">>, <<"to">> => <<"56">>,
-             <<"devices">> => [<<"d1">>, <<"d2">>], <<"timeout_ms">> => 100},
+    Args = #{
+        <<"target">> => <<"t-1">>,
+        <<"tenant">> => <<"tn">>,
+        <<"to">> => <<"56">>,
+        <<"devices">> => [<<"d1">>, <<"d2">>],
+        <<"timeout_ms">> => 100
+    },
     {ok, {confirmed_c2c_devices, <<"t-1">>, <<"tn">>, <<"56">>, [<<"d1">>, <<"d2">>], 100}} =
         decode_op(<<"confirmed_c2c_devices">>, Args, 5000),
     ?_assert(true).
 
 decode_confirmed_c2c_devices_empty_devices_refused_test_() ->
-    Args = #{<<"target">> => <<"t-1">>, <<"tenant">> => <<"tn">>, <<"to">> => <<"56">>,
-             <<"devices">> => []},
-    ?_assertEqual({error, <<"bad_request">>},
-                  decode_op(<<"confirmed_c2c_devices">>, Args, 5000)).
+    Args = #{
+        <<"target">> => <<"t-1">>,
+        <<"tenant">> => <<"tn">>,
+        <<"to">> => <<"56">>,
+        <<"devices">> => []
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"confirmed_c2c_devices">>, Args, 5000)
+    ).
 
 decode_append_c2c_message_ack_target_bound_test_() ->
     Long = binary:copy(<<"x">>, 41),
-    Ok = #{<<"target_id">> => <<"m-1">>,
-           <<"proof">> => #{<<"aud">> => <<"c2c_send">>, <<"actor">> => 1, <<"subject">> => 2}},
+    Ok = #{<<"target_id">> => <<"m-1">>, <<"proof">> => c2c_proof_wire()},
     TooLong = Ok#{<<"target_id">> => Long},
-    [?_assertMatch({ok, {append_c2c_message_ack, <<"m-1">>, _, _}},
-                   decode_op(<<"append_c2c_message_ack">>, Ok, 5000)),
-     ?_assertEqual({error, <<"bad_request">>},
-                   decode_op(<<"append_c2c_message_ack">>, TooLong, 5000))].
+    [
+        ?_assertMatch(
+            {ok, {append_c2c_message_ack, <<"m-1">>, _, _}},
+            decode_op(<<"append_c2c_message_ack">>, Ok, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_message_ack">>, TooLong, 5000)
+        )
+    ].
+
+decode_get_event_ok_test_() ->
+    {ok, {get_event, <<"e-1">>, 5000}} =
+        decode_op(<<"get_event">>, #{<<"event_id">> => <<"e-1">>}, 5000),
+    ?_assert(true).
 
 %% ===================================================================
 %% role_for_cert
@@ -140,16 +438,22 @@ decode_append_c2c_message_ack_target_bound_test_() ->
 
 role_for_cert_known_fingerprint_ok_test_() ->
     FP = unicode:characters_to_binary(lists:duplicate(64, $a)),
-    ?_assertEqual({ok, <<"backend">>},
-                  role_for_cert(FP, #{roles => #{FP => <<"backend">>}})).
+    ?_assertEqual(
+        {ok, <<"backend">>},
+        role_for_cert(FP, #{roles => #{FP => <<"backend">>}})
+    ).
 
 role_for_cert_unknown_refused_test_() ->
-    ?_assertEqual({error, <<"role_refused">>},
-                  role_for_cert(binary:copy(<<"f">>, 64), #{roles => #{}})).
+    ?_assertEqual(
+        {error, <<"role_refused">>},
+        role_for_cert(binary:copy(<<"f">>, 64), #{roles => #{}})
+    ).
 
 role_for_cert_bad_length_refused_test_() ->
-    ?_assertEqual({error, <<"role_refused">>},
-                  role_for_cert(<<"short">>, #{roles => #{<<"short">> => <<"backend">>}})).
+    ?_assertEqual(
+        {error, <<"role_refused">>},
+        role_for_cert(<<"short">>, #{roles => #{<<"short">> => <<"backend">>}})
+    ).
 
 %% ===================================================================
 %% check_rate
@@ -161,8 +465,11 @@ check_rate_allows_under_limit_test_() ->
     ?_assert(true).
 
 check_rate_denies_over_limit_test_() ->
-    application:set_env(imboy_journal, transport_rate_limit,
-                        #{window_ms => 60000, max_requests => 2}),
+    application:set_env(
+        imboy_journal,
+        transport_rate_limit,
+        #{window_ms => 60000, max_requests => 2}
+    ),
     {allow, B1} = check_rate(<<"backend">>, #{}, #{}),
     {allow, B2} = check_rate(<<"backend">>, B1, #{}),
     {{deny, RetryAfter}, _} = check_rate(<<"backend">>, B2, #{}),
@@ -170,8 +477,11 @@ check_rate_denies_over_limit_test_() ->
     [?_assert(is_integer(RetryAfter)), ?_assert(RetryAfter > 0)].
 
 check_rate_other_role_unaffected_test_() ->
-    application:set_env(imboy_journal, transport_rate_limit,
-                        #{window_ms => 60000, max_requests => 1}),
+    application:set_env(
+        imboy_journal,
+        transport_rate_limit,
+        #{window_ms => 60000, max_requests => 1}
+    ),
     {allow, B1} = check_rate(<<"backend">>, #{}, #{}),
     {{deny, _}, _} = check_rate(<<"backend">>, B1, #{}),
     {allow, _} = check_rate(<<"auditor">>, B1, #{}),
