@@ -46,8 +46,15 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   health, check_c2c_lease, check_session_lease, current_lease_versions,
   ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
-  append_c2c_message_ack, get_event, overview, list_partitions,
-  partition_head, read_partition_page, checkpoint_position, checkpoint
+  append_c2c_message_ack, append_device_ack, get_event, overview,
+  list_partitions, partition_head, read_partition_page,
+  checkpoint_position, checkpoint
+
+append_device_ack 是类型受限追加：事件类型固定 sync.device_ack.v1，
+分区/事件 id 由会话 proof 身份推导，通用 append 不上 wire。
+append_device_ack is a type-restricted append: the event type is pinned to
+sync.device_ack.v1 and the partition/event id are derived from the session
+proof identity; the generic append is never exposed on the wire.
 """.
 -behaviour(gen_server).
 
@@ -560,6 +567,28 @@ decode_op(<<"append_c2c_message_ack">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+%% 设备 ACK 持久化（类型受限追加）：wire 只带会话 proof 与 payload 标量。
+%% devack 分区、确定性事件 id、事件类型/生产者/schema 版本全部由本端从
+%% proof 身份（actor=uid、device=did）推导；payload 里的 uid/did 必须与
+%% proof 身份一致。通用 append/2 永远不上 wire。
+%% Device-ACK persistence (type-restricted append): the wire carries only a
+%% session proof and the payload scalars. The devack partition, the
+%% deterministic event id, the event type/producer/schema version are all
+%% derived here from the proof identity (actor=uid, device=did); the
+%% payload's uid/did must agree with that identity. The generic append/2
+%% is never exposed on the wire.
+decode_op(<<"append_device_ack">>, Args, DeadlineMax) ->
+    case {proof_arg(session, Args), device_ack_scalars(Args)} of
+        {{ok, Proof}, {ok, Scalars}} ->
+            case device_ack_event(Proof, Scalars) of
+                {ok, Event} ->
+                    {ok, {append_device_ack, Event, deadline_arg(Args, DeadlineMax)}};
+                {error, Code} ->
+                    {error, Code}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
     case EventId of
@@ -599,6 +628,153 @@ deadline_arg(Args, DeadlineMax) ->
     case non_neg_int_arg(Args, <<"timeout_ms">>) of
         0 -> DeadlineMax;
         N -> max(1, min(N, DeadlineMax))
+    end.
+
+%% 设备 ACK 的 wire 标量（payload map）：逐键显式重建，缺失/类型错即拒。
+%% applied_seq 允许 0（与后端 frame gate 的 >=0 对齐），因此不用
+%% non_neg_int_arg（它把缺失与 0 混同），改用严格解析。
+%% Device-ACK wire scalars (payload map): rebuilt key by key; a missing or
+%% mistyped key is refused. applied_seq may be 0 (matches the backend frame
+%% gate's >= 0), so a strict parse is used instead of non_neg_int_arg, which
+%% conflates missing with 0.
+device_ack_scalars(Args) ->
+    case maps:get(<<"payload">>, Args, undefined) of
+        P when is_map(P) ->
+            Scalars = #{
+                partition_key => bin_arg(P, <<"partition_key">>),
+                last_event_id => bin_arg(P, <<"last_event_id">>),
+                env => bin_arg(P, <<"env">>),
+                wire_did => bin_arg(P, <<"did">>),
+                applied_seq => strict_int_arg(P, <<"applied_seq">>),
+                committed_observed => strict_int_arg(P, <<"committed_observed">>),
+                protocol_version => strict_int_arg(P, <<"protocol_version">>),
+                wire_uid => strict_int_arg(P, <<"uid">>)
+            },
+            device_ack_scalar_verdict(Scalars);
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+device_ack_scalar_verdict(
+    #{
+        partition_key := Cursor,
+        last_event_id := LastEventId,
+        env := Env,
+        wire_did := WireDid,
+        applied_seq := AppliedSeq,
+        committed_observed := CommittedObserved,
+        protocol_version := ProtocolVersion,
+        wire_uid := WireUid
+    } = Scalars
+) ->
+    WellFormed =
+        is_binary(Cursor) andalso byte_size(Cursor) > 0 andalso byte_size(Cursor) =< 64 andalso
+            is_binary(LastEventId) andalso byte_size(LastEventId) =< 128 andalso
+            is_binary(Env) andalso byte_size(Env) > 0 andalso byte_size(Env) =< 64 andalso
+            is_binary(WireDid) andalso byte_size(WireDid) > 0 andalso byte_size(WireDid) =< 256 andalso
+            is_integer(AppliedSeq) andalso AppliedSeq >= 0 andalso AppliedSeq < 1 bsl 63 andalso
+            is_integer(CommittedObserved) andalso
+            CommittedObserved >= 0 andalso
+            CommittedObserved < 1 bsl 63 andalso
+            ProtocolVersion =:= 1 andalso
+            is_integer(WireUid) andalso WireUid > 0,
+    case WellFormed of
+        true -> {ok, Scalars};
+        false -> {error, <<"bad_request">>}
+    end.
+
+%% 事件推导：身份取自 proof（不可由 wire 伪造），payload 的 uid/did 必须
+%% 与之一致；分区与事件 id 用后端 msg_journal_device_ack 的公式逐字节重建。
+%% Event derivation: identity comes from the proof (not forgeable over the
+%% wire), the payload's uid/did must agree with it; partition and event id
+%% rebuild the backend msg_journal_device_ack formulas byte for byte.
+device_ack_event(#{actor := Uid, device := Did}, Scalars) ->
+    case
+        maps:get(wire_uid, Scalars) =:= Uid andalso
+            maps:get(wire_did, Scalars) =:= Did andalso
+            cursor_key_shape(maps:get(partition_key, Scalars))
+    of
+        true ->
+            {ok, device_ack_event(Uid, Did, Scalars)};
+        false ->
+            {error, <<"bad_request">>}
+    end;
+device_ack_event(_, _) ->
+    {error, <<"bad_request">>}.
+
+device_ack_event(Uid, Did, Scalars) ->
+    Cursor = maps:get(partition_key, Scalars),
+    AppliedSeq = maps:get(applied_seq, Scalars),
+    DevackPartition = <<"devack:", (integer_to_binary(Uid))/binary, ":", Did/binary>>,
+    EventId = iolist_to_binary([
+        <<"devack:">>,
+        integer_to_binary(Uid),
+        <<":">>,
+        integer_to_binary(byte_size(Did)),
+        <<":">>,
+        Did,
+        <<":">>,
+        Cursor,
+        <<":">>,
+        integer_to_binary(AppliedSeq)
+    ]),
+    %% json:encode/1 返回 iolist；payload 以 binary 落盘（wire event_arg 同样要求 is_binary）。
+    %% json:encode/1 returns an iolist; the payload is stored as a flat binary
+    %% (the wire event_arg requires is_binary as well).
+    Payload = iolist_to_binary(
+        json:encode(#{
+            <<"env">> => maps:get(env, Scalars),
+            <<"uid">> => Uid,
+            <<"did">> => Did,
+            <<"partition_key">> => Cursor,
+            <<"applied_seq">> => AppliedSeq,
+            <<"last_event_id">> => maps:get(last_event_id, Scalars),
+            <<"protocol_version">> => 1,
+            <<"committed_observed">> => maps:get(committed_observed, Scalars)
+        })
+    ),
+    #{
+        event_id => EventId,
+        idempotency_key => EventId,
+        partition_key => DevackPartition,
+        schema_version => 1,
+        event_type => <<"sync.device_ack.v1">>,
+        producer_id => <<"device_ack_service">>,
+        payload => Payload
+    }.
+
+%% 光标键结构校验（与后端 uids_from_cursor_key 同口径）：c2c:min:max、
+%% 两端正整数且不相等。所有权由后端入口校验，这里只挡结构垃圾。
+%% Cursor key shape check (same rules as the backend uids_from_cursor_key):
+%% c2c:min:max with two distinct positive integers. Ownership is checked at
+%% the backend entry; this only blocks structural garbage.
+cursor_key_shape(Cursor) ->
+    case binary:split(Cursor, <<":">>, [global]) of
+        [<<"c2c">>, MinBin, MaxBin] ->
+            case {decimal_value(MinBin), decimal_value(MaxBin)} of
+                {Min, Max} when
+                    is_integer(Min), Min > 0, is_integer(Max), Max > 0, Min =/= Max
+                ->
+                    true;
+                _ ->
+                    false
+            end;
+        _ ->
+            false
+    end.
+
+decimal_value(Bin) ->
+    case [C || C <- binary_to_list(Bin), C < $0 orelse C > $9] of
+        [] when byte_size(Bin) > 0, byte_size(Bin) =< 19 ->
+            binary_to_integer(Bin);
+        _ ->
+            invalid
+    end.
+
+strict_int_arg(Args, Key) ->
+    case maps:get(Key, Args, undefined) of
+        N when is_integer(N), N >= 0, N < 1 bsl 63 -> N;
+        _ -> invalid
     end.
 
 %% Proof: exact rebuild of the facade lease proof — imboy_journal_lease 的
@@ -880,6 +1056,8 @@ execute({confirmed_c2c_devices, Target, Tenant, To, Devices, Timeout}) ->
     imboy_journal:confirmed_c2c_devices(Target, Tenant, To, Devices, Timeout);
 execute({append_c2c_message_ack, Target, Proof, Timeout}) ->
     imboy_journal:append_c2c_message_ack(Target, Proof, Timeout);
+execute({append_device_ack, Event, Timeout}) ->
+    imboy_journal:append(Event, Timeout);
 execute({get_event, EventId, Timeout}) ->
     imboy_journal:get_event(EventId, Timeout).
 

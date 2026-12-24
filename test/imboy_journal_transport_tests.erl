@@ -449,6 +449,155 @@ decode_append_c2c_message_ack_c2c_proof_refused_test_() ->
         decode_op(<<"append_c2c_message_ack">>, Args, 5000)
     ).
 
+%% ===================================================================
+%% decode_op: append_device_ack（类型受限追加）
+%% ===================================================================
+
+device_ack_payload() ->
+    #{
+        <<"env">> => <<"pro">>,
+        <<"uid">> => 51,
+        <<"did">> => <<"d1">>,
+        <<"partition_key">> => <<"c2c:51:56">>,
+        <<"applied_seq">> => 7,
+        <<"last_event_id">> => <<"m-1">>,
+        <<"protocol_version">> => 1,
+        <<"committed_observed">> => 5
+    }.
+
+device_ack_args() ->
+    #{<<"proof">> => session_proof_wire(), <<"payload">> => device_ack_payload()}.
+
+expected_device_ack_event() ->
+    EventId = <<"devack:51:2:d1:c2c:51:56:7">>,
+    #{
+        event_id => EventId,
+        idempotency_key => EventId,
+        partition_key => <<"devack:51:d1">>,
+        schema_version => 1,
+        event_type => <<"sync.device_ack.v1">>,
+        producer_id => <<"device_ack_service">>,
+        payload => #{
+            <<"env">> => <<"pro">>,
+            <<"uid">> => 51,
+            <<"did">> => <<"d1">>,
+            <<"partition_key">> => <<"c2c:51:56">>,
+            <<"applied_seq">> => 7,
+            <<"last_event_id">> => <<"m-1">>,
+            <<"protocol_version">> => 1,
+            <<"committed_observed">> => 5
+        }
+    }.
+
+decode_append_device_ack_ok_test_() ->
+    {ok, {append_device_ack, Event, 5000}} =
+        decode_op(<<"append_device_ack">>, device_ack_args(), 5000),
+    Decoded = Event#{payload := json:decode(maps:get(payload, Event))},
+    ?_assertEqual(expected_device_ack_event(), Decoded).
+
+decode_append_device_ack_zero_applied_seq_ok_test_() ->
+    Args0 = device_ack_args(),
+    Payload0 = maps:get(<<"payload">>, Args0),
+    Args1 = Args0#{<<"payload">> => Payload0#{<<"applied_seq">> => 0}},
+    {ok, {append_device_ack, Event, _}} = decode_op(<<"append_device_ack">>, Args1, 5000),
+    DecodedPayload = json:decode(maps:get(payload, Event)),
+    [
+        ?_assertEqual(0, maps:get(<<"applied_seq">>, DecodedPayload)),
+        ?_assertEqual(
+            <<"devack:51:2:d1:c2c:51:56:0">>,
+            maps:get(event_id, Event)
+        ),
+        ?_assertEqual(<<"devack:51:d1">>, maps:get(partition_key, Event))
+    ].
+
+decode_append_device_ack_unknown_payload_keys_dropped_test_() ->
+    Args = device_ack_args(),
+    Payload0 = maps:get(<<"payload">>, Args),
+    Args1 = Args#{<<"payload">> => Payload0#{<<"event_type">> => <<"forged">>}},
+    {ok, {append_device_ack, Canonical, _}} =
+        decode_op(<<"append_device_ack">>, device_ack_args(), 5000),
+    {ok, {append_device_ack, WithExtra, _}} =
+        decode_op(<<"append_device_ack">>, Args1, 5000),
+    [
+        ?_assertEqual(
+            maps:get(event_type, Canonical),
+            maps:get(event_type, WithExtra)
+        ),
+        ?_assertEqual(Canonical, WithExtra)
+    ].
+
+decode_append_device_ack_identity_mismatch_refused_test_() ->
+    Args = device_ack_args(),
+    Payload0 = maps:get(<<"payload">>, Args),
+    BadUid = Args#{<<"payload">> => Payload0#{<<"uid">> => 99}},
+    BadDid = Args#{<<"payload">> => Payload0#{<<"did">> => <<"other">>}},
+    [
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_device_ack">>, BadUid, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_device_ack">>, BadDid, 5000)
+        )
+    ].
+
+decode_append_device_ack_bad_scalars_refused_test_() ->
+    Args = device_ack_args(),
+    Payload0 = maps:get(<<"payload">>, Args),
+    Cases = [
+        {<<"protocol_version">>, 2},
+        {<<"partition_key">>, <<"c2c:51:51">>},
+        {<<"partition_key">>, <<"group:1:2">>},
+        {<<"partition_key">>, <<"c2c:0:56">>},
+        {<<"env">>, <<>>},
+        {<<"applied_seq">>, <<"7">>}
+    ],
+    lists:map(
+        fun({Key, Value}) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(
+                    <<"append_device_ack">>,
+                    Args#{<<"payload">> => Payload0#{Key => Value}},
+                    5000
+                )
+            )
+        end,
+        Cases
+    ).
+
+decode_append_device_ack_missing_scalars_refused_test_() ->
+    Args = device_ack_args(),
+    Payload0 = maps:get(<<"payload">>, Args),
+    Cases = [<<"applied_seq">>, <<"env">>, <<"partition_key">>, <<"committed_observed">>],
+    lists:map(
+        fun(Key) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(
+                    <<"append_device_ack">>,
+                    Args#{<<"payload">> => maps:remove(Key, Payload0)},
+                    5000
+                )
+            )
+        end,
+        Cases
+    ).
+
+decode_append_device_ack_c2c_proof_refused_test_() ->
+    Args = #{<<"proof">> => c2c_proof_wire(), <<"payload">> => device_ack_payload()},
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"append_device_ack">>, Args, 5000)
+    ).
+
+decode_append_device_ack_no_payload_refused_test_() ->
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"append_device_ack">>, #{<<"proof">> => session_proof_wire()}, 5000)
+    ).
+
 decode_get_event_ok_test_() ->
     {ok, {get_event, <<"e-1">>, 5000}} =
         decode_op(<<"get_event">>, #{<<"event_id">> => <<"e-1">>}, 5000),
