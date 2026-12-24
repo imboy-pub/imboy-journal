@@ -79,6 +79,7 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"append_c2c_message_ack">>,
         <<"append_device_ack">>,
         <<"append_recipient">>,
+        <<"verify_recipient">>,
         <<"get_event">>,
         <<"overview">>,
         <<"list_partitions">>,
@@ -680,6 +681,61 @@ decode_append_recipient_bad_scalars_refused_test_() ->
             ?_assertEqual(
                 {error, <<"bad_request">>},
                 decode_op(<<"append_recipient">>, Args, 5000)
+            )
+        end,
+        Cases
+    ).
+
+%% ===================================================================
+%% decode_op: verify_recipient（投影前机器校验）
+%% ===================================================================
+
+verify_recipient_args() ->
+    #{
+        <<"event">> => #{
+            <<"event_id">> => <<"s2cnotice:AB">>,
+            <<"idempotency_key">> => <<"s2cnotice:AB">>,
+            <<"partition_key">> => <<"s2cnotice:92">>,
+            <<"partition_seq">> => 1,
+            <<"schema_version">> => 1,
+            <<"event_type">> => <<"delivery.recipient.v1">>,
+            <<"payload">> => <<"{\"from_id\":900001}">>
+        }
+    }.
+
+decode_verify_recipient_ok_test_() ->
+    ?_assertMatch(
+        {ok, {verify_recipient, #{partition_seq := 1, event_id := <<"s2cnotice:AB">>}, 5000}},
+        decode_op(<<"verify_recipient">>, verify_recipient_args(), 5000)
+    ).
+
+decode_verify_recipient_extra_keys_dropped_test_() ->
+    Args = verify_recipient_args(),
+    E0 = maps:get(<<"event">>, Args),
+    E1 = E0#{<<"raft_index">> => 99, <<"committed_at_ms">> => 1},
+    {ok, {verify_recipient, A, _}} = decode_op(<<"verify_recipient">>, Args, 5000),
+    {ok, {verify_recipient, B, _}} =
+        decode_op(<<"verify_recipient">>, Args#{<<"event">> => E1}, 5000),
+    [
+        ?_assertEqual(A, B),
+        ?_assertNot(maps:is_key(raft_index, B))
+    ].
+
+decode_verify_recipient_bad_shape_refused_test_() ->
+    Base = verify_recipient_args(),
+    E0 = maps:get(<<"event">>, Base),
+    Cases = [
+        Base#{<<"event">> => maps:remove(<<"partition_seq">>, E0)},
+        Base#{<<"event">> => E0#{<<"partition_seq">> => 0}},
+        Base#{<<"event">> => E0#{<<"schema_version">> => 0}},
+        Base#{<<"event">> => E0#{<<"event_id">> => <<>>}},
+        maps:remove(<<"event">>, Base)
+    ],
+    lists:map(
+        fun(Args) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(<<"verify_recipient">>, Args, 5000)
             )
         end,
         Cases

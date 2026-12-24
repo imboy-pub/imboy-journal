@@ -46,9 +46,9 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   health, check_c2c_lease, check_session_lease, current_lease_versions,
   ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
-  append_c2c_message_ack, append_device_ack, append_recipient, get_event,
-  overview, list_partitions, partition_head, read_partition_page,
-  checkpoint_position, checkpoint
+  append_c2c_message_ack, append_device_ack, append_recipient,
+  verify_recipient, get_event, overview, list_partitions,
+  partition_head, read_partition_page, checkpoint_position, checkpoint
 
 append_device_ack 是类型受限追加：事件类型固定 sync.device_ack.v1，
 分区/事件 id 由会话 proof 身份推导，通用 append 不上 wire。
@@ -97,6 +97,7 @@ against forgery through other paths.
     <<"append_c2c_message_ack">>,
     <<"append_device_ack">>,
     <<"append_recipient">>,
+    <<"verify_recipient">>,
     <<"get_event">>,
     <<"overview">>,
     <<"list_partitions">>,
@@ -629,6 +630,22 @@ decode_op(<<"append_recipient">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+%% 投影前的收件人事件校验（机器一致查询）：wire 带读回来的事件 map（固定
+%% 7 键），服务端逐键显式重建——哈希是对 maps:remove(partition_seq, Event)
+%% 的确定性 term_to_binary，键集或值类型有任何出入都会以
+%% untrusted_recipient_event 暴露，绝不静默通过。
+%% Pre-projection recipient event verification (machine consistent query):
+%% the wire carries the read-back event map (fixed 7 keys), rebuilt key by
+%% key server-side. The machine hashes the deterministic term_to_binary of
+%% maps:remove(partition_seq, Event), so any key-set or type drift surfaces
+%% as untrusted_recipient_event instead of passing silently.
+decode_op(<<"verify_recipient">>, Args, DeadlineMax) ->
+    case verify_recipient_event_arg(Args) of
+        {ok, Event} ->
+            {ok, {verify_recipient, Event, deadline_arg(Args, DeadlineMax)}};
+        {error, Code} ->
+            {error, Code}
+    end;
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
     case EventId of
@@ -824,6 +841,44 @@ payload_arg(Args) ->
     case maps:get(<<"payload">>, Args, <<>>) of
         P when is_binary(P), byte_size(P) > 0, byte_size(P) =< ?DEFAULT_MAX_REQUEST_BYTES ->
             {ok, P};
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+%% verify_recipient 的事件重建：读回事件的固定 7 键逐键显式重建、多余键
+%% 丢弃（与 decode_op 其余 op 同哲学），键集/类型不符即拒。
+%% verify_recipient event rebuild: the read-back event's fixed 7 keys are
+%% rebuilt explicitly, unknown keys dropped (same philosophy as every other
+%% decode_op); any shape drift is refused.
+verify_recipient_event_arg(Args) ->
+    case maps:get(<<"event">>, Args, undefined) of
+        E when is_map(E) ->
+            EventId = bin_arg(E, <<"event_id">>),
+            Idem = bin_arg(E, <<"idempotency_key">>),
+            Partition = bin_arg(E, <<"partition_key">>),
+            EventType = bin_arg(E, <<"event_type">>),
+            Payload = maps:get(<<"payload">>, E, <<>>),
+            Schema = non_neg_int_arg(E, <<"schema_version">>),
+            Seq = strict_int_arg(E, <<"partition_seq">>),
+            WellFormed =
+                byte_size(EventId) > 0 andalso byte_size(Idem) > 0 andalso
+                    byte_size(Partition) > 0 andalso byte_size(EventType) > 0 andalso
+                    is_binary(Payload) andalso Schema > 0 andalso
+                    is_integer(Seq) andalso Seq > 0,
+            case WellFormed of
+                true ->
+                    {ok, #{
+                        event_id => EventId,
+                        idempotency_key => Idem,
+                        partition_key => Partition,
+                        partition_seq => Seq,
+                        schema_version => Schema,
+                        event_type => EventType,
+                        payload => Payload
+                    }};
+                false ->
+                    {error, <<"bad_request">>}
+            end;
         _ ->
             {error, <<"bad_request">>}
     end.
@@ -1111,6 +1166,8 @@ execute({append_device_ack, Event, Timeout}) ->
     imboy_journal:append(Event, Timeout);
 execute({append_recipient, Tenant, Recipient, Source, Payload, Timeout}) ->
     imboy_journal:append_recipient(Tenant, Recipient, Source, Payload, Timeout);
+execute({verify_recipient, Event, Timeout}) ->
+    imboy_journal:verify_recipient(Event, Timeout);
 execute({get_event, EventId, Timeout}) ->
     imboy_journal:get_event(EventId, Timeout).
 
