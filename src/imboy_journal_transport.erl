@@ -89,6 +89,7 @@ proof identity; the generic append is never exposed on the wire.
     <<"c2c_replay_refs">>,
     <<"confirmed_c2c_devices">>,
     <<"append_c2c_message_ack">>,
+    <<"append_device_ack">>,
     <<"get_event">>,
     <<"overview">>,
     <<"list_partitions">>,

@@ -58,6 +58,49 @@ parse_request_v1_whitelisted_ok_test_() ->
     Line = <<"{\"v\":1,\"req\":\"r-1\",\"op\":\"health\",\"args\":{}}">>,
     ?_assertEqual({ok, <<"r-1">>, <<"health">>, #{}}, parse_request(Line)).
 
+%% parse_request 的 ?OPS 与 decode_op 的白名单是两份清单，必须同步——新增 op
+%% 只加 decode_op 漏掉 ?OPS 时，请求会在 parse 层被 unknown_op 拒绝（实测教训：
+%% append_device_ack 首次上线即此因）。
+%% parse_request's ?OPS and decode_op's whitelist are two lists that must move
+%% together — an op added only to decode_op is refused as unknown_op at the
+%% parse layer (the append_device_ack first-run lesson).
+parse_request_accepts_every_whitelisted_op_test_() ->
+    Ops = [
+        <<"health">>,
+        <<"check_c2c_lease">>,
+        <<"check_session_lease">>,
+        <<"current_lease_versions">>,
+        <<"ensure_lease_versions">>,
+        <<"append_owned_c2c">>,
+        <<"activate_partition_cutover">>,
+        <<"partition_cutover">>,
+        <<"c2c_replay_refs">>,
+        <<"confirmed_c2c_devices">>,
+        <<"append_c2c_message_ack">>,
+        <<"append_device_ack">>,
+        <<"get_event">>,
+        <<"overview">>,
+        <<"list_partitions">>,
+        <<"partition_head">>,
+        <<"read_partition_page">>,
+        <<"checkpoint_position">>,
+        <<"checkpoint">>
+    ],
+    lists:map(
+        fun(Op) ->
+            Line = [
+                <<"{\"v\":1,\"req\":\"r-1\",\"op\":\"">>,
+                Op,
+                <<"\",\"args\":{}}">>
+            ],
+            ?_assertMatch(
+                {ok, <<"r-1">>, Op, #{}},
+                parse_request(iolist_to_binary(Line))
+            )
+        end,
+        Ops
+    ).
+
 parse_request_unknown_op_refused_test_() ->
     Line = <<"{\"v\":1,\"req\":\"r-2\",\"op\":\"ra_process_command\",\"args\":{}}">>,
     ?_assertEqual({error, <<"unknown_op">>}, parse_request(Line)).
