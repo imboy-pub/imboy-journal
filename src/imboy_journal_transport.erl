@@ -530,12 +530,16 @@ decode_op(<<"c2c_replay_refs">>, Args, DeadlineMax) ->
 decode_op(<<"confirmed_c2c_devices">>, Args, DeadlineMax) ->
     Target = bin_arg(Args, <<"target">>),
     Tenant = bin_arg(Args, <<"tenant">>),
-    To = bin_arg(Args, <<"to">>),
+    %% facade guard: is_integer(Actor), Actor > 0 —— 接收方是 TSID 整数，不是 binary。
+    %% Facade guard: is_integer(Actor), Actor > 0 — the recipient is a TSID.
+    To = epoch_value_arg(Args, <<"to">>),
     Devices = bin_list_arg(Args, <<"devices">>),
     case {Target, Tenant, To, Devices} of
         {<<>>, _, _, _} ->
             {error, <<"bad_request">>};
-        {_, _, <<>>, _} ->
+        {_, <<>>, _, _} ->
+            {error, <<"bad_request">>};
+        {_, _, 0, _} ->
             {error, <<"bad_request">>};
         {_, _, _, []} ->
             {error, <<"bad_request">>};
@@ -544,9 +548,11 @@ decode_op(<<"confirmed_c2c_devices">>, Args, DeadlineMax) ->
                 {confirmed_c2c_devices, Target, Tenant, To, Devices,
                     deadline_arg(Args, DeadlineMax)}}
     end;
+%% facade guard 是 valid_proof(session, Proof)：设备 ACK 以会话租约提交。
+%% Facade guard is valid_proof(session, Proof): device ACKs commit under the session lease.
 decode_op(<<"append_c2c_message_ack">>, Args, DeadlineMax) ->
     Target = bin_arg(Args, <<"target_id">>),
-    case {Target, proof_arg(c2c_send, Args)} of
+    case {Target, proof_arg(session, Args)} of
         {<<>>, _} ->
             {error, <<"bad_request">>};
         {T, {ok, Proof}} when byte_size(T) > 0, byte_size(T) =< 40 ->

@@ -392,19 +392,33 @@ decode_confirmed_c2c_devices_ok_test_() ->
     Args = #{
         <<"target">> => <<"t-1">>,
         <<"tenant">> => <<"tn">>,
-        <<"to">> => <<"56">>,
+        <<"to">> => 56,
         <<"devices">> => [<<"d1">>, <<"d2">>],
         <<"timeout_ms">> => 100
     },
-    {ok, {confirmed_c2c_devices, <<"t-1">>, <<"tn">>, <<"56">>, [<<"d1">>, <<"d2">>], 100}} =
+    {ok, {confirmed_c2c_devices, <<"t-1">>, <<"tn">>, 56, [<<"d1">>, <<"d2">>], 100}} =
         decode_op(<<"confirmed_c2c_devices">>, Args, 5000),
     ?_assert(true).
+
+%% facade guard 是 is_integer(Actor)：binary 接收方在 wire 层就要拒绝，
+%% 否则会在 machine 之前被 {error, invalid_device_batch} 吞掉。
+decode_confirmed_c2c_devices_binary_recipient_refused_test_() ->
+    Args = #{
+        <<"target">> => <<"t-1">>,
+        <<"tenant">> => <<"tn">>,
+        <<"to">> => <<"56">>,
+        <<"devices">> => [<<"d1">>]
+    },
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"confirmed_c2c_devices">>, Args, 5000)
+    ).
 
 decode_confirmed_c2c_devices_empty_devices_refused_test_() ->
     Args = #{
         <<"target">> => <<"t-1">>,
         <<"tenant">> => <<"tn">>,
-        <<"to">> => <<"56">>,
+        <<"to">> => 56,
         <<"devices">> => []
     },
     ?_assertEqual(
@@ -414,11 +428,11 @@ decode_confirmed_c2c_devices_empty_devices_refused_test_() ->
 
 decode_append_c2c_message_ack_target_bound_test_() ->
     Long = binary:copy(<<"x">>, 41),
-    Ok = #{<<"target_id">> => <<"m-1">>, <<"proof">> => c2c_proof_wire()},
+    Ok = #{<<"target_id">> => <<"m-1">>, <<"proof">> => session_proof_wire()},
     TooLong = Ok#{<<"target_id">> => Long},
     [
         ?_assertMatch(
-            {ok, {append_c2c_message_ack, <<"m-1">>, _, _}},
+            {ok, {append_c2c_message_ack, <<"m-1">>, #{aud := session}, _}},
             decode_op(<<"append_c2c_message_ack">>, Ok, 5000)
         ),
         ?_assertEqual(
@@ -426,6 +440,14 @@ decode_append_c2c_message_ack_target_bound_test_() ->
             decode_op(<<"append_c2c_message_ack">>, TooLong, 5000)
         )
     ].
+
+%% facade guard 是 valid_proof(session, Proof)：c2c_send proof 一律拒绝。
+decode_append_c2c_message_ack_c2c_proof_refused_test_() ->
+    Args = #{<<"target_id">> => <<"m-1">>, <<"proof">> => c2c_proof_wire()},
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"append_c2c_message_ack">>, Args, 5000)
+    ).
 
 decode_get_event_ok_test_() ->
     {ok, {get_event, <<"e-1">>, 5000}} =
