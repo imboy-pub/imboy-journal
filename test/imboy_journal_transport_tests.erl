@@ -78,6 +78,7 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"confirmed_c2c_devices">>,
         <<"append_c2c_message_ack">>,
         <<"append_device_ack">>,
+        <<"append_recipient">>,
         <<"get_event">>,
         <<"overview">>,
         <<"list_partitions">>,
@@ -639,6 +640,49 @@ decode_append_device_ack_no_payload_refused_test_() ->
     ?_assertEqual(
         {error, <<"bad_request">>},
         decode_op(<<"append_device_ack">>, #{<<"proof">> => session_proof_wire()}, 5000)
+    ).
+
+%% ===================================================================
+%% decode_op: append_recipient（系统侧类型受限追加）
+%% ===================================================================
+
+recipient_args() ->
+    #{
+        <<"tenant">> => <<"uirv1-tenant">>,
+        <<"recipient">> => 900002,
+        <<"source">> => <<"uirv1-m-9">>,
+        <<"payload">> => <<"{\"from_id\":900001,\"action\":\"friend_apply\"}">>
+    }.
+
+decode_append_recipient_ok_test_() ->
+    ?_assertMatch(
+        {ok,
+            {append_recipient, <<"uirv1-tenant">>, 900002, <<"uirv1-m-9">>,
+                <<"{\"from_id\":900001,\"action\":\"friend_apply\"}">>, 5000}},
+        decode_op(<<"append_recipient">>, recipient_args(), 5000)
+    ).
+
+decode_append_recipient_bad_scalars_refused_test_() ->
+    Base = recipient_args(),
+    Cases = [
+        Base#{<<"tenant">> => <<>>},
+        Base#{<<"tenant">> => binary:copy(<<"x">>, 129)},
+        Base#{<<"recipient">> => 0},
+        Base#{<<"recipient">> => <<"900002">>},
+        Base#{<<"source">> => <<>>},
+        Base#{<<"source">> => binary:copy(<<"x">>, 257)},
+        Base#{<<"payload">> => <<>>},
+        maps:remove(<<"payload">>, Base),
+        maps:remove(<<"source">>, Base)
+    ],
+    lists:map(
+        fun(Args) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(<<"append_recipient">>, Args, 5000)
+            )
+        end,
+        Cases
     ).
 
 decode_get_event_ok_test_() ->

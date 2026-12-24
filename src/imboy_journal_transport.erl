@@ -46,8 +46,8 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   health, check_c2c_lease, check_session_lease, current_lease_versions,
   ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
-  append_c2c_message_ack, append_device_ack, get_event, overview,
-  list_partitions, partition_head, read_partition_page,
+  append_c2c_message_ack, append_device_ack, append_recipient, get_event,
+  overview, list_partitions, partition_head, read_partition_page,
   checkpoint_position, checkpoint
 
 append_device_ack 是类型受限追加：事件类型固定 sync.device_ack.v1，
@@ -55,6 +55,12 @@ append_device_ack 是类型受限追加：事件类型固定 sync.device_ack.v1�
 append_device_ack is a type-restricted append: the event type is pinned to
 sync.device_ack.v1 and the partition/event id are derived from the session
 proof identity; the generic append is never exposed on the wire.
+
+append_recipient 是系统侧类型受限追加（无用户 proof）：事件由服务端纯函数
+派生，机器端保留 s2cnotice 前缀防伪造。
+append_recipient is a system-side type-restricted append (no user proof):
+the event derives server-side and the machine reserves the s2cnotice prefix
+against forgery through other paths.
 """.
 -behaviour(gen_server).
 
@@ -90,6 +96,7 @@ proof identity; the generic append is never exposed on the wire.
     <<"confirmed_c2c_devices">>,
     <<"append_c2c_message_ack">>,
     <<"append_device_ack">>,
+    <<"append_recipient">>,
     <<"get_event">>,
     <<"overview">>,
     <<"list_partitions">>,
@@ -590,6 +597,38 @@ decode_op(<<"append_device_ack">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+%% S2C 收件人通知（系统侧写入，无用户会话 proof）：授权 = backend 证书角色 +
+%% 严格参数形状。事件由 imboy_journal_recipient:event/4 在服务端派生（幂等键
+%% sha256(tenant, recipient, source)、分区固定分片、类型 delivery.recipient.v1），
+%% 机器端 reserved/1 禁止其它路径伪造该前缀，payload 只是 opaque binary。
+%% S2C recipient notices (system-side write, no user-session proof):
+%% authorization = the backend cert role + strict argument shapes. The event is
+%% derived server-side by imboy_journal_recipient:event/4 (idempotency key
+%% sha256(tenant, recipient, source), fixed-shard partition, type
+%% delivery.recipient.v1); the machine's reserved/1 forbids forging this prefix
+%% through any other path, and the payload stays an opaque binary.
+decode_op(<<"append_recipient">>, Args, DeadlineMax) ->
+    Tenant = bin_arg(Args, <<"tenant">>),
+    Recipient = strict_int_arg(Args, <<"recipient">>),
+    Source = bin_arg(Args, <<"source">>),
+    case
+        {
+            byte_size(Tenant) > 0,
+            byte_size(Tenant) =< 128,
+            is_integer(Recipient),
+            Recipient > 0,
+            byte_size(Source) > 0,
+            byte_size(Source) =< 256,
+            payload_arg(Args)
+        }
+    of
+        {true, true, true, true, true, true, {ok, Payload}} ->
+            {ok,
+                {append_recipient, Tenant, Recipient, Source, Payload,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
     case EventId of
@@ -776,6 +815,17 @@ strict_int_arg(Args, Key) ->
     case maps:get(Key, Args, undefined) of
         N when is_integer(N), N >= 0, N < 1 bsl 63 -> N;
         _ -> invalid
+    end.
+
+%% 通知正文（opaque binary）：上限对齐单请求上限（bin_arg 的 512 对富通知不够）。
+%% The notice body (opaque binary): capped at the per-request limit (bin_arg's
+%% 512 is too small for rich payloads).
+payload_arg(Args) ->
+    case maps:get(<<"payload">>, Args, <<>>) of
+        P when is_binary(P), byte_size(P) > 0, byte_size(P) =< ?DEFAULT_MAX_REQUEST_BYTES ->
+            {ok, P};
+        _ ->
+            {error, <<"bad_request">>}
     end.
 
 %% Proof: exact rebuild of the facade lease proof — imboy_journal_lease 的
@@ -1059,6 +1109,8 @@ execute({append_c2c_message_ack, Target, Proof, Timeout}) ->
     imboy_journal:append_c2c_message_ack(Target, Proof, Timeout);
 execute({append_device_ack, Event, Timeout}) ->
     imboy_journal:append(Event, Timeout);
+execute({append_recipient, Tenant, Recipient, Source, Payload, Timeout}) ->
+    imboy_journal:append_recipient(Tenant, Recipient, Source, Payload, Timeout);
 execute({get_event, EventId, Timeout}) ->
     imboy_journal:get_event(EventId, Timeout).
 
