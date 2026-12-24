@@ -25,8 +25,31 @@ init([]) ->
         true -> [DiskGuard, JournalCluster];
         false -> [JournalCluster]
     end,
+    %% 窄传输 MVP（ADR-0001 §2.2 Dedicated transport adapter）：仅在配置
+    %% transport => #{enabled => true, ...} 时装配；缺省/禁用不影响既有
+    %% 嵌入式部署。/ Narrow transport MVP: mounted only when the `transport`
+    %% app env enables it; disabled by default so embedded deployments and
+    %% existing tests are unchanged.
+    Children0 = ActiveChildren ++ transport_children(),
     Children = case application:get_env(imboy_journal, mode, single) of
         disabled -> [];
-        _ -> ActiveChildren
+        _ -> Children0
     end,
     {ok, {{one_for_one, 5, 10}, Children}}.
+
+-spec transport_children() -> [supervisor:child_spec()].
+transport_children() ->
+    Enabled =
+        case application:get_env(imboy_journal, transport, undefined) of
+            {ok, T} when is_map(T) -> maps:get(enabled, T, false) =:= true;
+            _ -> false
+        end,
+    case Enabled of
+        true ->
+            [#{id => imboy_journal_transport,
+               start => {imboy_journal_transport, start_link, []},
+               restart => permanent, shutdown => 5000,
+               type => worker, modules => [imboy_journal_transport]}];
+        false ->
+            []
+    end.
