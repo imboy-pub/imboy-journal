@@ -3,7 +3,11 @@
   {vsn, "0.1.0"},
   {registered, [imboy_journal_sup, imboy_journal_cluster, imboy_journal_disk_guard]},
   {mod, {imboy_journal_app, []}},
-  {applications, [kernel, stdlib, crypto, os_mon, ra]},
+  %% ssl：窄传输 MVP（ADR-0001 §2.2 transport adapter）的 mTLS 监听依赖；
+  %% 嵌入式部署由 Backend 先起 ssl，独立部署由本应用拉起。
+  %% ssl: the narrow transport MVP's mTLS listener dependency; embedded
+  %% deployments inherit ssl from Backend, dedicated boots start it here.
+  {applications, [kernel, stdlib, crypto, ssl, os_mon, ra]},
   {env, [
       %% single：本机一成员 Ra；cluster：三个独立 Erlang 节点组成 Ra 集群。
       {mode, single},

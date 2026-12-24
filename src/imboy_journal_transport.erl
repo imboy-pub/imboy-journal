@@ -91,9 +91,10 @@ init([]) ->
     Port = maps:get(port, Config),
     case ssl:listen(Port, SslOpts) of
         {ok, Listener} ->
-            Acceptor = spawn_link(fun() -> acceptor_loop(Listener) end),
-            {ok, #{listener => Listener, acceptor => Acceptor, config => Config,
-                   buckets => #{}}};
+            %% acceptor 持有已 accept 的原始 socket 并完成 controlling_process
+            %% 交接（ssl 要求当前 owner 调用）；gen_server 只持有 listener。
+            Acceptor = spawn_link(fun() -> acceptor_loop(Listener, Config) end),
+            {ok, #{listener => Listener, acceptor => Acceptor, config => Config}};
         {error, Reason} ->
             {stop, {transport_listen_failed, Port, Reason}}
     end.
@@ -104,19 +105,9 @@ handle_call(_Request, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({accepted, Socket}, #{config := Config, buckets := Buckets} = State) ->
-    Pid = spawn(fun() -> serve_connection(Socket, Config, Buckets) end),
-    case ssl:controlling_process(Socket, Pid) of
-        ok ->
-            Pid ! go,
-            {noreply, State};
-        {error, _} ->
-            _ = try ssl:close(Socket) catch _:_ -> ok end,
-            {noreply, State}
-    end;
 handle_info({'EXIT', Acceptor, Reason}, #{acceptor := Acceptor, listener := Listener} = State) ->
     logger:warning("imboy_journal_transport acceptor exited: ~p", [Reason]),
-    NewAcceptor = spawn_link(fun() -> acceptor_loop(Listener) end),
+    NewAcceptor = spawn_link(fun() -> acceptor_loop(Listener, maps:get(config, State)) end),
     {noreply, State#{acceptor => NewAcceptor}};
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -127,55 +118,76 @@ terminate(_Reason, #{listener := Listener}) ->
 terminate(_Reason, _State) ->
     ok.
 
-acceptor_loop(Listener) ->
+acceptor_loop(Listener, Config) ->
     case ssl:transport_accept(Listener) of
         {ok, Socket} ->
-            ?MODULE ! {accepted, Socket},
-            acceptor_loop(Listener);
+            Pid = spawn(fun() -> serve_connection(Socket, Config) end),
+            case ssl:controlling_process(Socket, Pid) of
+                ok ->
+                    Pid ! go;
+                {error, NotOwner} ->
+                    logger:warning(
+                        "imboy_journal_transport controlling_process failed: ~p", [NotOwner]
+                    ),
+                    _ = try ssl:close(Socket) catch _:_ -> ok end
+            end,
+            acceptor_loop(Listener, Config);
         {error, closed} ->
             ok;
-        {error, _Reason} ->
+        {error, Reason} ->
+            logger:warning("imboy_journal_transport accept error: ~p", [Reason]),
             timer:sleep(200),
-            acceptor_loop(Listener)
+            acceptor_loop(Listener, Config)
     end.
 
 %% ===================================================================
 %% Connection serving (spawned per connection)
 %% ===================================================================
 
-serve_connection(Socket, Config, Buckets) ->
+serve_connection(Socket, Config) ->
+    try
+        serve_connection1(Socket, Config)
+    catch
+        Class:Reason:Stack ->
+            logger:warning(
+                "imboy_journal_transport connection crashed class=~ts reason=~200P at=~200P",
+                [atom_to_binary(Class, utf8), Reason, Stack, 5]
+            ),
+            _ = try ssl:close(Socket) catch _:_ -> ok end
+    end.
+
+serve_connection1(Socket, Config) ->
     receive go -> ok after 5000 -> ok end,
     case ssl:handshake(Socket, ?HANDSHAKE_TIMEOUT_MS) of
         {ok, Conn} ->
             case peer_role(Conn, Config) of
                 {ok, Role} ->
-                    serve_loop(Conn, Config, Role, Buckets);
+                    serve_loop(Conn, Config, Role);
                 {error, Code} ->
                     reply_raw(Conn, #{v => ?PROTOCOL_VERSION, req => <<>>, ok => false,
                                       error => Code, result_unknown => false}),
                     ssl:close(Conn)
             end;
-        {error, _Handshake} ->
+        {error, Handshake} ->
+            logger:warning("imboy_journal_transport server handshake failed: ~200P", [Handshake, 10]),
             ssl:close(Socket)
     end.
 
-serve_loop(Conn, Config, Role, Buckets) ->
+serve_loop(Conn, Config, Role) ->
     MaxBytes = maps:get(max_request_bytes, Config, ?DEFAULT_MAX_REQUEST_BYTES),
     case request_line(Conn, MaxBytes) of
         {ok, Line} ->
             Response =
-                case check_rate(Role, Buckets, Config) of
-                    {allow, NewBuckets} ->
-                        dispatch(Line, Config, Role),
-                        NewBuckets;
-                    {{deny, RetryAfterMs}, NewBuckets} ->
-                        _ = NewBuckets,
+                case check_rate(Role, #{}, Config) of
+                    {allow, _} ->
+                        dispatch(Line, Config, Role);
+                    {{deny, RetryAfterMs}, _} ->
                         #{v => ?PROTOCOL_VERSION, req => request_id(Line), ok => false,
                           error => <<"rate_limited">>, result_unknown => false,
                           retry_after_ms => RetryAfterMs}
                 end,
             reply_raw(Conn, Response),
-            serve_loop(Conn, Config, Role, Buckets);
+            serve_loop(Conn, Config, Role);
         {error, too_large} ->
             reply_raw(Conn, #{v => ?PROTOCOL_VERSION, req => <<>>, ok => false,
                               error => <<"too_large">>, result_unknown => false}),
@@ -590,7 +602,12 @@ build_ssl_opts(Config) ->
         {keyfile, path_arg(Config, keyfile)},
         {cacertfile, path_arg(Config, cacertfile)},
         {ip, maps:get(listen_ip, Config, {127, 0, 0, 1})},
-        {backlog, 16}
+        {backlog, 16},
+        %% 行分隔线协议：packet=line 让 recv 直接返回完整一行，
+        %% 规避 passive recv Length=0 的"读到对端关闭"语义。
+        %% Line-delimited wire: packet=line makes recv return exactly one
+        %% line, avoiding passive recv Length=0 read-to-close semantics.
+        {packet, line}
     ].
 
 path_arg(Config, Key) ->
@@ -601,21 +618,27 @@ path_arg(Config, Key) ->
     end.
 
 transport_config() ->
+    %% OTP 28+：application:get_env/3 的缺省值直接返回（不包 {ok, _}）。
     case application:get_env(imboy_journal, transport, undefined) of
         undefined ->
             disabled;
         {ok, T} when is_map(T) ->
-            case maps:get(enabled, T, false) of
-                true ->
-                    case valid_transport_config(T) of
-                        ok -> {ok, T};
-                        {error, Reason} -> erlang:error({invalid_transport_config, Reason})
-                    end;
-                false ->
-                    disabled
-            end;
+            evaluate_transport_config(T);
+        T when is_map(T) ->
+            evaluate_transport_config(T);
         _ ->
             disabled
+    end.
+
+evaluate_transport_config(T) ->
+    case maps:get(enabled, T, false) of
+            true ->
+                case valid_transport_config(T) of
+                    ok -> {ok, T};
+                    {error, Reason} -> erlang:error({invalid_transport_config, Reason})
+                end;
+            false ->
+                disabled
     end.
 
 valid_transport_config(T) ->

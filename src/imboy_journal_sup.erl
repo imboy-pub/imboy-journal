@@ -1,7 +1,7 @@
 -module(imboy_journal_sup).
 -behaviour(supervisor).
 
--export([start_link/0, init/1]).
+-export([start_link/0, init/1, transport_children/0]).
 
 -spec start_link() -> supervisor:startlink_ret().
 start_link() ->
@@ -39,9 +39,11 @@ init([]) ->
 
 -spec transport_children() -> [supervisor:child_spec()].
 transport_children() ->
+    %% OTP 28+：application:get_env/3 的缺省值直接返回（不包 {ok, _}）。
     Enabled =
         case application:get_env(imboy_journal, transport, undefined) of
             {ok, T} when is_map(T) -> maps:get(enabled, T, false) =:= true;
+            T when is_map(T) -> maps:get(enabled, T, false) =:= true;
             _ -> false
         end,
     case Enabled of
