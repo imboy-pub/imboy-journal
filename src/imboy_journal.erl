@@ -34,6 +34,7 @@
     read_rtc_call/3,
     reclaim_expired_rtc/2,
     append_if_owner_and_lease/4,
+    append_if_session_lease/3,
     append_enterprise_c2c/5,
     transition_partition_owner/4,
     partition_owner/2,
@@ -198,6 +199,22 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
     end;
 append_if_owner_and_lease(_, _, _, _) ->
     {error, invalid_owner_lease_append}.
+
+%% Atomic machine-verified session lease append for proof-derived channels
+%% (devack device_ack and act read/ack). Used identically by embedded local
+%% routing and the narrow transport so local/remote fencing never diverge.
+-spec append_if_session_lease(map(), event(), timeout_ms()) -> term().
+append_if_session_lease(Proof, Event, Timeout) when is_map(Proof), is_map(Event) ->
+    case {validate(Event), imboy_journal_lease:valid_proof(session, Proof)} of
+        {ok, true} ->
+            append_command_for_server(
+                {append_if_session_lease, Proof, Event}, Event, Timeout
+            );
+        {{error, _} = Error, _} -> Error;
+        {_, false} -> {error, invalid_lease_proof}
+    end;
+append_if_session_lease(_, _, _) ->
+    {error, invalid_lease_proof}.
 
 %% Authority is constructed by the trusted caller from the verified signed
 %% request and all required resource fences. The device lease is independent.

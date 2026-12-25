@@ -12,7 +12,9 @@ No real TLS listener is started here.
 """.
 -include_lib("eunit/include/eunit.hrl").
 
--import(imboy_journal_transport, [parse_request/1, decode_op/3, role_for_cert/2, check_rate/3]).
+-import(imboy_journal_transport, [
+    parse_request/1, decode_op/3, role_for_cert/2, check_rate/3, op_allowed/3, dispatch/3
+]).
 
 %% ===================================================================
 %% Proof fixtures（与 imboy_journal_lease:valid_shape 的精确键数对齐）
@@ -91,7 +93,15 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"partition_head">>,
         <<"read_partition_page">>,
         <<"checkpoint_position">>,
-        <<"checkpoint">>
+        <<"checkpoint">>,
+        <<"due_recipient_hints">>,
+        <<"complete_recipient_hint">>,
+        <<"append_recipient_at">>,
+        <<"scheduled_recipient_mutation">>,
+        <<"scheduled_recipient_holds">>,
+        <<"group_member_status">>,
+        <<"append_group_action">>,
+        <<"group_action_recipients">>
     ],
     lists:map(
         fun(Op) ->
@@ -540,7 +550,7 @@ expected_device_ack_event() ->
     }.
 
 decode_append_device_ack_ok_test_() ->
-    {ok, {append_device_ack, Event, 5000}} =
+    {ok, {append_device_ack, _, Event, 5000}} =
         decode_op(<<"append_device_ack">>, device_ack_args(), 5000),
     Decoded = Event#{payload := json:decode(maps:get(payload, Event))},
     ?_assertEqual(expected_device_ack_event(), Decoded).
@@ -549,7 +559,7 @@ decode_append_device_ack_zero_applied_seq_ok_test_() ->
     Args0 = device_ack_args(),
     Payload0 = maps:get(<<"payload">>, Args0),
     Args1 = Args0#{<<"payload">> => Payload0#{<<"applied_seq">> => 0}},
-    {ok, {append_device_ack, Event, _}} = decode_op(<<"append_device_ack">>, Args1, 5000),
+    {ok, {append_device_ack, _, Event, _}} = decode_op(<<"append_device_ack">>, Args1, 5000),
     DecodedPayload = json:decode(maps:get(payload, Event)),
     [
         ?_assertEqual(0, maps:get(<<"applied_seq">>, DecodedPayload)),
@@ -564,9 +574,9 @@ decode_append_device_ack_unknown_payload_keys_dropped_test_() ->
     Args = device_ack_args(),
     Payload0 = maps:get(<<"payload">>, Args),
     Args1 = Args#{<<"payload">> => Payload0#{<<"event_type">> => <<"forged">>}},
-    {ok, {append_device_ack, Canonical, _}} =
+    {ok, {append_device_ack, _, Canonical, _}} =
         decode_op(<<"append_device_ack">>, device_ack_args(), 5000),
-    {ok, {append_device_ack, WithExtra, _}} =
+    {ok, {append_device_ack, _, WithExtra, _}} =
         decode_op(<<"append_device_ack">>, Args1, 5000),
     [
         ?_assertEqual(
@@ -772,7 +782,7 @@ c2c_action_args() ->
     #{<<"proof">> => session_proof_wire(), <<"payload">> => c2c_action_payload()}.
 
 decode_append_c2c_action_ok_test_() ->
-    {ok, {append_c2c_action, Event, 5000}} =
+    {ok, {append_c2c_action, _, Event, 5000}} =
         decode_op(<<"append_c2c_action">>, c2c_action_args(), 5000),
     Payload = json:decode(maps:get(payload, Event)),
     [
@@ -799,9 +809,11 @@ decode_append_c2c_action_single_and_unsorted_targets_test_() ->
     P0 = maps:get(<<"payload">>, Args0),
     Single = Args0#{<<"payload">> => P0#{<<"action">> => <<"ack">>, <<"msg_ids">> => [<<"m-9">>]}},
     Unordered = Args0#{<<"payload">> => P0#{<<"msg_ids">> => [<<"m-2">>, <<"m-1">>, <<"m-2">>]}},
-    {ok, {append_c2c_action, E1, _}} = decode_op(<<"append_c2c_action">>, Single, 5000),
-    {ok, {append_c2c_action, E2, _}} = decode_op(<<"append_c2c_action">>, Unordered, 5000),
-    {ok, {append_c2c_action, E3, _}} = decode_op(<<"append_c2c_action">>, c2c_action_args(), 5000),
+    {ok, {append_c2c_action, _, E1, _}} = decode_op(<<"append_c2c_action">>, Single, 5000),
+    {ok, {append_c2c_action, _, E2, _}} = decode_op(<<"append_c2c_action">>, Unordered, 5000),
+    {ok, {append_c2c_action, _, E3, _}} = decode_op(
+        <<"append_c2c_action">>, c2c_action_args(), 5000
+    ),
     [
         ?_assertEqual(<<"act:51:56:ack:m-9">>, maps:get(event_id, E1)),
         ?_assertEqual(maps:get(event_id, E3), maps:get(event_id, E2)),
@@ -1132,3 +1144,207 @@ check_rate_other_role_unaffected_test_() ->
     {allow, _} = check_rate(<<"auditor">>, B1, #{}),
     application:unset_env(imboy_journal, transport_rate_limit),
     ?_assert(true).
+
+%% per-role op authorization (A2 hardening)
+
+role_op_default_backend_allows_runtime_ops_test() ->
+    ?assert(op_allowed(<<"backend">>, <<"checkpoint">>, #{})),
+    ?assert(op_allowed(<<"backend">>, <<"append_device_ack">>, #{})),
+    ?assert(op_allowed(<<"backend">>, <<"append_c2c_action">>, #{})),
+    ?assert(op_allowed(<<"backend">>, <<"append_recipient_at">>, #{})),
+    ?assert(op_allowed(<<"backend">>, <<"append_group_action">>, #{})),
+    ?assert(op_allowed(<<"backend">>, <<"activate_partition_cutover">>, #{})).
+
+role_op_read_only_allows_reads_denies_mutations_test() ->
+    Cfg = #{},
+    lists:foreach(
+        fun(Op) -> ?assert(op_allowed(<<"read_only">>, Op, Cfg)) end,
+        [<<"health">>, <<"read_partition_page">>, <<"get_event">>, <<"verify_c2c_mutation">>]
+    ),
+    lists:foreach(
+        fun(Op) -> ?assertNot(op_allowed(<<"read_only">>, Op, Cfg)) end,
+        [
+            <<"checkpoint">>,
+            <<"append_recipient">>,
+            <<"append_device_ack">>,
+            <<"append_c2c_action">>,
+            <<"append_c2c_mutation">>,
+            <<"activate_partition_cutover">>,
+            <<"ensure_lease_versions">>,
+            <<"due_recipient_hints">>,
+            <<"complete_recipient_hint">>,
+            <<"append_recipient_at">>,
+            <<"scheduled_recipient_mutation">>,
+            <<"append_group_action">>,
+            <<"append_owned_c2c">>
+        ]
+    ).
+
+role_op_unknown_role_fail_closed_and_config_overrides_test() ->
+    ?assertNot(op_allowed(<<"auditor">>, <<"health">>, #{})),
+    %% explicit allowlist override for read_only (can tighten or add specific ops)
+    CfgAllow = #{role_ops => #{<<"read_only">> => [<<"health">>]}},
+    ?assert(op_allowed(<<"read_only">>, <<"health">>, CfgAllow)),
+    ?assertNot(op_allowed(<<"read_only">>, <<"get_event">>, CfgAllow)),
+    %% role_deny_ops subtracts from backend defaults
+    CfgDeny = #{
+        role_deny_ops => #{<<"backend">> => [<<"activate_partition_cutover">>, <<"checkpoint">>]}
+    },
+    ?assertNot(op_allowed(<<"backend">>, <<"activate_partition_cutover">>, CfgDeny)),
+    ?assertNot(op_allowed(<<"backend">>, <<"checkpoint">>, CfgDeny)),
+    ?assert(op_allowed(<<"backend">>, <<"health">>, CfgDeny)).
+
+dispatch_enforces_role_before_decode_and_returns_structured_error_test() ->
+    %% read_only calling checkpoint: refused with forbidden_for_role BEFORE decode/execute,
+    %% even with empty args (proving no decode side effects and no execute).
+    Line = <<"{\"v\":1,\"req\":\"r-deny\",\"op\":\"checkpoint\",\"args\":{}}">>,
+    R = dispatch(Line, #{}, <<"read_only">>),
+    ?assertMatch(
+        #{
+            ok := false,
+            req := <<"r-deny">>,
+            error := <<"forbidden_for_role">>,
+            result_unknown := false
+        },
+        R
+    ),
+    %% unknown role also refused without touching Journal machine
+    Line2 = <<"{\"v\":1,\"req\":\"r-unk\",\"op\":\"health\",\"args\":{}}">>,
+    ?assertMatch(
+        #{ok := false, error := <<"forbidden_for_role">>}, dispatch(Line2, #{}, <<"nobody">>)
+    ).
+
+decode_reminder_and_c2g_ops_test_() ->
+    Proof = session_proof_wire(),
+    CfgGroupReq = #{
+        <<"id">> => <<"m-1">>,
+        <<"kind">> => <<"read">>,
+        <<"target">> => <<"te1">>,
+        <<"target_msg_id">> => <<"m-1">>,
+        <<"content">> => <<"">>,
+        <<"window_ms">> => 0,
+        <<"member_version">> => 3,
+        <<"read_msg_ids">> => [<<"m-1">>, <<"m-0">>]
+    },
+    [
+        ?_assertEqual(
+            {ok, {due_recipient_hints, 64, 100}},
+            decode_op(
+                <<"due_recipient_hints">>, #{<<"limit">> => 64, <<"timeout_ms">> => 100}, 5000
+            )
+        ),
+        ?_assertMatch(
+            {error, <<"bad_request">>},
+            decode_op(<<"due_recipient_hints">>, #{<<"limit">> => 65}, 5000)
+        ),
+        ?_assertEqual(
+            {ok, {complete_recipient_hint, 123, <<"h1">>, 100}},
+            decode_op(
+                <<"complete_recipient_hint">>,
+                #{<<"due">> => 123, <<"id">> => <<"h1">>, <<"timeout_ms">> => 100},
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {ok,
+                {append_recipient_at, <<"t1">>, 101, <<"schedule-remind:7">>, <<"{\"a\":1}">>, 999,
+                    100}},
+            decode_op(
+                <<"append_recipient_at">>,
+                #{
+                    <<"tenant">> => <<"t1">>,
+                    <<"recipient">> => 101,
+                    <<"source">> => <<"schedule-remind:7">>,
+                    <<"payload">> => <<"{\"a\":1}">>,
+                    <<"due">> => 999,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {ok, {scheduled_recipient_mutation, <<"t1">>, 101, <<"s">>, hold, <<"tok">>, 100}},
+            decode_op(
+                <<"scheduled_recipient_mutation">>,
+                #{
+                    <<"tenant">> => <<"t1">>,
+                    <<"recipient">> => 101,
+                    <<"source">> => <<"s">>,
+                    <<"action">> => <<"hold">>,
+                    <<"token">> => <<"tok">>,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertMatch(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"scheduled_recipient_mutation">>,
+                #{
+                    <<"tenant">> => <<"t1">>,
+                    <<"recipient">> => 101,
+                    <<"source">> => <<"s">>,
+                    <<"action">> => <<"delete">>,
+                    <<"token">> => <<"tok">>
+                },
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {ok, {scheduled_recipient_holds, <<"t1">>, <<"cur">>, 64, 100}},
+            decode_op(
+                <<"scheduled_recipient_holds">>,
+                #{
+                    <<"tenant">> => <<"t1">>,
+                    <<"after">> => <<"cur">>,
+                    <<"limit">> => 64,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {ok, {group_member_status, 7, <<"t1">>, 2, 101, 100}},
+            decode_op(
+                <<"group_member_status">>,
+                #{
+                    <<"group">> => 7,
+                    <<"tenant">> => <<"t1">>,
+                    <<"epoch">> => 2,
+                    <<"actor">> => 101,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertMatch(
+            {ok,
+                {append_group_action, 7, 2,
+                    #{kind := read, member_version := 3, read_msg_ids := [_, _]}, _, 100}},
+            decode_op(
+                <<"append_group_action">>,
+                #{
+                    <<"group">> => 7,
+                    <<"epoch">> => 2,
+                    <<"proof">> => Proof,
+                    <<"request">> => CfgGroupReq,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertMatch(
+            {ok, {group_action_recipients, 7, 2, _, 100}},
+            decode_op(
+                <<"group_action_recipients">>,
+                #{
+                    <<"group">> => 7,
+                    <<"epoch">> => 2,
+                    <<"proof">> => Proof,
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        )
+    ].

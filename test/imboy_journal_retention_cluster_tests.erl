@@ -60,7 +60,7 @@ sigkill_after_reclaims_recovers_consistently_test_() ->
 %% 44816b9) with test/upgrade/previous_store.escript: one store holds only a log,
 %% the other holds a snapshot followed by log entries, the log before the
 %% snapshot having been compacted away. This release reads both, moves the
-%% effective version to 61, keeps answering the old requests, continues the
+%% effective version to the current machine version, keeps answering the old requests, continues the
 %% sequence, and retires the legacy tombstones once the policy is enabled.
 previous_release_store_reopens_test_() ->
     {timeout, 120,
@@ -76,8 +76,9 @@ previous_release_store_reopens_test_() ->
              %% Written at v58. On reopening, this release appends the upgrade entry
              %% after everything v58 wrote. A log holds the history from the first
              %% entry; a snapshot holds it from the snapshot's own index.
-             [reopen_store(filename:join(Root, "log"), 12, [{15, 61}, {1, 58}, {0, 0}]),
-              reopen_store(filename:join(Root, "snapshot"), 17, [{21, 61}, {15, 58}])]
+             V = imboy_journal_wal_machine:version(),
+             [reopen_store(filename:join(Root, "log"), 12, [{15, V}, {1, 58}, {0, 0}]),
+              reopen_store(filename:join(Root, "snapshot"), 17, [{21, V}, {15, 58}])]
      end}.
 
 after_upgrade(Events, Versions) ->

@@ -27,7 +27,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 61).
+-define(MACHINE_VERSION, 62).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -148,6 +148,12 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V}, {append_if_owner_and_lease, _, _, _}, State)
     when V >= 5 ->
     {State, {error, invalid_owner_lease_append}};
+apply(#{machine_version := V} = Meta, {append_if_session_lease, Proof, Event}, State)
+    when V >= 62, is_map(Proof), is_map(Event) ->
+    append_if_session_lease(Meta, Proof, Event, State);
+apply(#{machine_version := V}, {append_if_session_lease, _, _}, State)
+    when V >= 62 ->
+    {State, {error, invalid_session_lease_event}};
 %% Keep v50 replay semantics while requiring the bound command for new writes.
 apply(#{machine_version := 50} = Meta, {append_enterprise_c2c, Epoch, Lease, Authority, Event}, State) ->
     enterprise_c2c_apply(Meta, Epoch, Lease, Authority, Event, State);
@@ -1264,6 +1270,47 @@ append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
                     end
             end;
         {error, _} = Error -> {State, Error}
+    end.
+
+%% Session-leased type-bound append (machine v62): atomic lease fence/time
+%% check + partition/event-type binding to the proof identity + idempotent
+%% append. Already-committed idempotent retries only recover the original
+%% receipt (same semantics as append_if_owner_and_lease); new writes always
+%% require the current active session lease.
+append_if_session_lease(Meta, #{actor := Actor, device := Device} = Proof, Event, State)
+    when is_integer(Actor), Actor > 0, is_binary(Device), byte_size(Device) > 0 ->
+    case session_leased_event_shape(Actor, Device, Event) of
+        false ->
+            {State, {error, invalid_session_lease_event}};
+        true ->
+            IdemKey = maps:get(idempotency_key, Event, undefined),
+            case is_binary(IdemKey) andalso maps:is_key(IdemKey, maps:get(idempotency, State)) of
+                true ->
+                    append_event(Meta, Event, State);
+                false ->
+                    case imboy_journal_lease:check(session, Proof, Meta, State) of
+                        ok -> append_event(Meta, Event, State);
+                        {error, _} = Error -> {State, Error}
+                    end
+            end
+    end;
+append_if_session_lease(_Meta, _Proof, _Event, State) ->
+    {State, {error, invalid_session_lease_event}}.
+
+session_leased_event_shape(Actor, Device, Event) ->
+    case maps:get(event_type, Event, undefined) of
+        <<"sync.device_ack.v1">> ->
+            Expected =
+                <<"devack:", (integer_to_binary(Actor))/binary, ":", Device/binary>>,
+            maps:get(partition_key, Event, undefined) =:= Expected andalso
+                maps:get(producer_id, Event, undefined) =:= <<"device_ack_service">>;
+        <<"message.c2c.action.v1">> ->
+            Prefix = <<"act:", (integer_to_binary(Actor))/binary, ":">>,
+            Partition = maps:get(partition_key, Event, undefined),
+            is_binary(Partition) andalso byte_size(Partition) > byte_size(Prefix) andalso
+                binary:part(Partition, 0, byte_size(Prefix)) =:= Prefix;
+        _ ->
+            false
     end.
 
 c2c_append_context(Meta, Epoch, Proof, Event, State) ->

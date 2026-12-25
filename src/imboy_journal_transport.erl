@@ -86,10 +86,17 @@ and source-position reads are all on the wire.
 
 -export([start_link/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
--export([parse_request/1, decode_op/3, role_for_cert/2, check_rate/3, child_spec/1]).
+-export([
+    parse_request/1,
+    decode_op/3,
+    role_for_cert/2,
+    check_rate/3,
+    child_spec/1,
+    op_allowed/3
+]).
 
 -ifdef(TEST).
--export([build_ssl_opts/1, jsonable/1]).
+-export([build_ssl_opts/1, jsonable/1, dispatch/3]).
 -endif.
 
 -define(PROTOCOL_VERSION, 1).
@@ -129,7 +136,33 @@ and source-position reads are all on the wire.
     <<"partition_head">>,
     <<"read_partition_page">>,
     <<"checkpoint_position">>,
-    <<"checkpoint">>
+    <<"checkpoint">>,
+    <<"due_recipient_hints">>,
+    <<"complete_recipient_hint">>,
+    <<"append_recipient_at">>,
+    <<"scheduled_recipient_mutation">>,
+    <<"scheduled_recipient_holds">>,
+    <<"group_member_status">>,
+    <<"append_group_action">>,
+    <<"group_action_recipients">>
+]).
+
+%% 内置只读诊断角色：仅放行不推进写状态/切区/租约/提醒变更的只读与校验 op。
+-define(READ_ONLY_OPS, [
+    <<"health">>,
+    <<"overview">>,
+    <<"list_partitions">>,
+    <<"partition_cutover">>,
+    <<"partition_head">>,
+    <<"read_partition_page">>,
+    <<"checkpoint_position">>,
+    <<"get_event">>,
+    <<"current_lease_versions">>,
+    <<"check_c2c_lease">>,
+    <<"check_session_lease">>,
+    <<"verify_c2c_mutation">>,
+    <<"c2c_projected_read_source_positions">>,
+    <<"verify_recipient">>
 ]).
 
 %% ===================================================================
@@ -461,17 +494,62 @@ parse_request(_) ->
 %% 返回）；仅解析失败时尽力取回请求 ID 供客户端关联。
 %% Review R5: parse the line once; the request id is only recovered
 %% best-effort on the failure path for client-side correlation.
-dispatch(Line, Config, _Role) ->
+dispatch(Line, Config, Role) ->
     DeadlineMax = maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS),
     case parse_request(Line) of
         {ok, ReqId, Op, Args} ->
-            case decode_op(Op, Args, DeadlineMax) of
-                {ok, Call} -> run_op(ReqId, Op, Call);
-                {error, Code} -> failure(ReqId, Code)
+            case op_allowed(Role, Op, Config) of
+                false ->
+                    failure(ReqId, <<"forbidden_for_role">>);
+                true ->
+                    case decode_op(Op, Args, DeadlineMax) of
+                        {ok, Call} -> run_op(ReqId, Op, Call);
+                        {error, Code} -> failure(ReqId, Code)
+                    end
             end;
         {error, Code} ->
             failure(request_id(Line), Code)
     end.
+
+%% Per-role op authorization. Config supports:
+%%   role_ops:     #{RoleBin => [OpBin...]}  — explicit allowlist override
+%%   role_deny_ops: #{RoleBin => [OpBin...]} — additional per-role denylist
+%% Defaults when role_ops has no entry:
+%%   backend   -> ?OPS (all ops audited as called by Backend runtime)
+%%   read_only -> ?READ_ONLY_OPS
+%%   any other -> [] (fail-closed; cert role must be provisioned explicitly)
+-spec op_allowed(term(), term(), term()) -> boolean().
+op_allowed(Role, Op, Config) when
+    is_binary(Role), is_binary(Op), is_map(Config)
+->
+    RoleOps =
+        case maps:get(role_ops, Config, #{}) of
+            M when is_map(M) -> M;
+            _ -> #{}
+        end,
+    BaseAllow =
+        case maps:find(Role, RoleOps) of
+            {ok, List} when is_list(List) -> lists:member(Op, List);
+            {ok, _} -> false;
+            error -> lists:member(Op, default_role_ops(Role))
+        end,
+    DenyOps =
+        case maps:get(role_deny_ops, Config, #{}) of
+            DM when is_map(DM) -> DM;
+            _ -> #{}
+        end,
+    Denied =
+        case maps:find(Role, DenyOps) of
+            {ok, DList} when is_list(DList) -> lists:member(Op, DList);
+            _ -> false
+        end,
+    BaseAllow andalso not Denied;
+op_allowed(_, _, _) ->
+    false.
+
+default_role_ops(<<"backend">>) -> ?OPS;
+default_role_ops(<<"read_only">>) -> ?READ_ONLY_OPS;
+default_role_ops(_) -> [].
 
 %% ===================================================================
 %% Contract codec: JSON args -> exact facade terms (fail-closed)
@@ -634,7 +712,7 @@ decode_op(<<"append_device_ack">>, Args, DeadlineMax) ->
         {{ok, Proof}, {ok, Scalars}} ->
             case device_ack_event(Proof, Scalars) of
                 {ok, Event} ->
-                    {ok, {append_device_ack, Event, deadline_arg(Args, DeadlineMax)}};
+                    {ok, {append_device_ack, Proof, Event, deadline_arg(Args, DeadlineMax)}};
                 {error, Code} ->
                     {error, Code}
             end;
@@ -704,7 +782,7 @@ decode_op(<<"append_c2c_action">>, Args, DeadlineMax) ->
         {{ok, Proof}, {ok, Scalars}} ->
             case imboy_journal_c2c_action:event(Proof, Scalars) of
                 {ok, Event} ->
-                    {ok, {append_c2c_action, Event, deadline_arg(Args, DeadlineMax)}};
+                    {ok, {append_c2c_action, Proof, Event, deadline_arg(Args, DeadlineMax)}};
                 {error, _} ->
                     {error, <<"bad_request">>}
             end;
@@ -762,8 +840,196 @@ decode_op(<<"get_event">>, Args, DeadlineMax) ->
         <<>> -> {error, <<"bad_request">>};
         _ -> {ok, {get_event, EventId, deadline_arg(Args, DeadlineMax)}}
     end;
+%% S2C 定时提醒族（仅 backend 角色默认可用；写/删改/派生事件均由机器端
+%% imboy_journal_recipient 与 Ra 命令完成，wire 只传标量与证明之外的调度坐标）。
+decode_op(<<"due_recipient_hints">>, Args, DeadlineMax) ->
+    Limit = strict_int_arg(Args, <<"limit">>),
+    case is_integer(Limit) andalso Limit >= 1 andalso Limit =< 64 of
+        true -> {ok, {due_recipient_hints, Limit, deadline_arg(Args, DeadlineMax)}};
+        false -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"complete_recipient_hint">>, Args, DeadlineMax) ->
+    Due = strict_int_arg(Args, <<"due">>),
+    Id = maps:get(<<"id">>, Args, undefined),
+    case
+        is_integer(Due) andalso Due > 0 andalso
+            is_binary(Id) andalso byte_size(Id) > 0 andalso byte_size(Id) =< 512
+    of
+        true -> {ok, {complete_recipient_hint, Due, Id, deadline_arg(Args, DeadlineMax)}};
+        false -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_recipient_at">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    Recipient = strict_int_arg(Args, <<"recipient">>),
+    Source = maps:get(<<"source">>, Args, undefined),
+    Due = strict_int_arg(Args, <<"due">>),
+    case
+        {
+            valid_bounded_bin(Tenant, 128),
+            is_integer(Recipient) andalso Recipient > 0,
+            valid_bounded_bin(Source, 256),
+            is_integer(Due) andalso Due > 0,
+            payload_arg(Args)
+        }
+    of
+        {true, true, true, true, {ok, Payload}} ->
+            {ok,
+                {append_recipient_at, Tenant, Recipient, Source, Payload, Due,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"scheduled_recipient_mutation">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    Recipient = strict_int_arg(Args, <<"recipient">>),
+    Source = maps:get(<<"source">>, Args, undefined),
+    Token = maps:get(<<"token">>, Args, undefined),
+    Action = scheduled_mutation_action(maps:get(<<"action">>, Args, undefined)),
+    case
+        {
+            valid_bounded_bin(Tenant, 128),
+            is_integer(Recipient) andalso Recipient > 0,
+            valid_bounded_bin(Source, 256),
+            Action,
+            valid_bounded_bin(Token, 64)
+        }
+    of
+        {true, true, true, {ok, ActionTerm}, true} ->
+            {ok,
+                {scheduled_recipient_mutation, Tenant, Recipient, Source, ActionTerm, Token,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"scheduled_recipient_holds">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    After = maps:get(<<"after">>, Args, undefined),
+    Limit = strict_int_arg(Args, <<"limit">>),
+    case
+        valid_bounded_bin(Tenant, 128) andalso
+            is_binary(After) andalso byte_size(After) =< 74 andalso
+            is_integer(Limit) andalso Limit >= 1 andalso Limit =< 64
+    of
+        true ->
+            {ok,
+                {scheduled_recipient_holds, Tenant, After, Limit, deadline_arg(Args, DeadlineMax)}};
+        false ->
+            {error, <<"bad_request">>}
+    end;
+%% C2G action 运行时链（proof-carrying，机器端派生事件并做租约/成员/窗口授权）。
+decode_op(<<"group_member_status">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    Actor = strict_int_arg(Args, <<"actor">>),
+    case
+        is_integer(Group) andalso Group > 0 andalso
+            is_integer(Epoch) andalso Epoch > 0 andalso
+            valid_bounded_bin(Tenant, 128) andalso
+            is_integer(Actor) andalso Actor > 0
+    of
+        true ->
+            {ok,
+                {group_member_status, Group, Tenant, Epoch, Actor, deadline_arg(Args, DeadlineMax)}};
+        false ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_action">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    case {proof_arg(session, Args), group_action_request_arg(Args)} of
+        {{ok, Proof}, {ok, Request}} when
+            is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0
+        ->
+            {ok,
+                {append_group_action, Group, Epoch, Request, Proof,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_action_recipients">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    case {proof_arg(session, Args)} of
+        {{ok, Proof}} when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0 ->
+            {ok, {group_action_recipients, Group, Epoch, Proof, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
+
+valid_bounded_bin(B, Max) ->
+    is_binary(B) andalso byte_size(B) > 0 andalso byte_size(B) =< Max.
+
+scheduled_mutation_action(<<"hold">>) -> {ok, hold};
+scheduled_mutation_action(<<"release">>) -> {ok, release};
+scheduled_mutation_action(<<"cancel">>) -> {ok, cancel};
+scheduled_mutation_action(_) -> error.
+
+group_action_kind(<<"read">>) -> {ok, read};
+group_action_kind(<<"revoke">>) -> {ok, revoke};
+group_action_kind(<<"edit">>) -> {ok, edit};
+group_action_kind(_) -> error.
+
+%% Rebuild the exact atom-keyed group action Request on the Journal side so
+%% term_to_binary({Group, Epoch, Actor, Request}, [deterministic]) inside
+%% imboy_journal_group_auth:action_event/4 is byte-identical to local.
+group_action_request_arg(Args) ->
+    R = maps:get(<<"request">>, Args, undefined),
+    case is_map(R) of
+        false ->
+            {error, <<"bad_request">>};
+        true ->
+            Id = maps:get(<<"id">>, R, undefined),
+            Target = maps:get(<<"target">>, R, undefined),
+            TargetMsgId = maps:get(<<"target_msg_id">>, R, undefined),
+            Content = maps:get(<<"content">>, R, undefined),
+            Window = strict_int_arg(R, <<"window_ms">>),
+            case
+                {
+                    valid_bounded_bin(Id, 40),
+                    valid_bounded_bin(Target, 256),
+                    valid_bounded_bin(TargetMsgId, 40),
+                    is_binary(Content) andalso byte_size(Content) =< 65535,
+                    is_integer(Window),
+                    group_action_kind(maps:get(<<"kind">>, R, undefined))
+                }
+            of
+                {true, true, true, true, true, {ok, Kind}} ->
+                    group_action_request_keys(Kind, Id, Target, TargetMsgId, Content, Window, R);
+                _ ->
+                    {error, <<"bad_request">>}
+            end
+    end.
+
+group_action_request_keys(Kind, Id, Target, TargetMsgId, Content, Window, R) ->
+    Base = #{
+        id => Id,
+        kind => Kind,
+        target => Target,
+        target_msg_id => TargetMsgId,
+        content => Content,
+        window_ms => Window
+    },
+    case {Kind, maps:find(<<"member_version">>, R), maps:find(<<"read_msg_ids">>, R)} of
+        {read, {ok, MV}, {ok, Ids}} when
+            is_integer(MV), MV > 0, is_list(Ids), length(Ids) >= 1, length(Ids) =< 100
+        ->
+            case lists:all(fun(I) -> valid_bounded_bin(I, 256) end, Ids) of
+                true -> {ok, Base#{member_version => MV, read_msg_ids => Ids}};
+                false -> {error, <<"bad_request">>}
+            end;
+        {read, error, error} ->
+            {ok, Base};
+        _ when Kind =:= revoke; Kind =:= edit ->
+            case maps:is_key(<<"member_version">>, R) orelse maps:is_key(<<"read_msg_ids">>, R) of
+                false -> {ok, Base};
+                true -> {error, <<"bad_request">>}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end.
 
 bin_arg(Args, Key) ->
     case maps:get(Key, Args, <<>>) of
@@ -1485,12 +1751,30 @@ execute({confirmed_c2c_devices, Target, Tenant, To, Devices, Timeout}) ->
     imboy_journal:confirmed_c2c_devices(Target, Tenant, To, Devices, Timeout);
 execute({append_c2c_message_ack, Target, Proof, Timeout}) ->
     imboy_journal:append_c2c_message_ack(Target, Proof, Timeout);
-execute({append_device_ack, Event, Timeout}) ->
-    imboy_journal:append(Event, Timeout);
+execute({append_device_ack, Proof, Event, Timeout}) ->
+    imboy_journal:append_if_session_lease(Proof, Event, Timeout);
 execute({append_recipient, Tenant, Recipient, Source, Payload, Timeout}) ->
     imboy_journal:append_recipient(Tenant, Recipient, Source, Payload, Timeout);
-execute({append_c2c_action, Event, Timeout}) ->
-    imboy_journal:append(Event, Timeout);
+execute({append_c2c_action, Proof, Event, Timeout}) ->
+    imboy_journal:append_if_session_lease(Proof, Event, Timeout);
+execute({due_recipient_hints, Limit, Timeout}) ->
+    imboy_journal:due_recipient_hints(Limit, Timeout);
+execute({complete_recipient_hint, Due, Id, Timeout}) ->
+    imboy_journal:complete_recipient_hint(Due, Id, Timeout);
+execute({append_recipient_at, Tenant, Recipient, Source, Payload, Due, Timeout}) ->
+    imboy_journal:append_recipient_at(Tenant, Recipient, Source, Payload, Due, Timeout);
+execute({scheduled_recipient_mutation, Tenant, Recipient, Source, Action, Token, Timeout}) ->
+    imboy_journal:scheduled_recipient_mutation(
+        Tenant, Recipient, Source, Action, Token, Timeout
+    );
+execute({scheduled_recipient_holds, Tenant, After, Limit, Timeout}) ->
+    imboy_journal:scheduled_recipient_holds(Tenant, After, Limit, Timeout);
+execute({group_member_status, Group, Tenant, Epoch, Actor, Timeout}) ->
+    imboy_journal:group_member_status(Group, Tenant, Epoch, Actor, Timeout);
+execute({append_group_action, Group, Epoch, Request, Proof, Timeout}) ->
+    imboy_journal:append_group_action(Group, Epoch, Request, Proof, Timeout);
+execute({group_action_recipients, Group, Epoch, Proof, Timeout}) ->
+    imboy_journal:group_action_recipients(Group, Epoch, Proof, Timeout);
 execute({append_c2c_mutation, Epoch, Request, Proof, Timeout}) ->
     imboy_journal:append_c2c_mutation(Epoch, Request, Proof, Timeout);
 execute({c2c_mutation_accepted_at, EventId, Timeout}) ->

@@ -499,3 +499,65 @@ lease_ceiling_is_versioned_in_wal_machine_test() ->
         {Revoked, {error, lease_fence_mismatch}},
         imboy_journal_wal_machine:apply(Meta59#{index := 33}, {check_lease, c2c_send, Proof}, Revoked)
     ).
+
+
+session_leased_append_atomic_fence_and_binding_test() ->
+    S0 = new_state(),
+    SID = maps:remove(subject, identity()),
+    SV = maps:with([actor, session, device], versions()),
+    PS = SID#{aud => session, issued_at_ms => 900, expires_at_ms => 2000, versions => SV},
+    Meta = #{machine_version => 62, index => 20, system_time => 1000},
+    DE = #{
+        partition_key => <<"devack:101:D1">>,
+        schema_version => 1,
+        event_type => <<"sync.device_ack.v1">>,
+        event_id => <<"devack:101:2:D1:c2c:101:202:5">>,
+        idempotency_key => <<"devack:101:2:D1:c2c:101:202:5">>,
+        producer_id => <<"device_ack_service">>,
+        payload => <<"{\"applied_seq\":5}">>
+    },
+    %% 1. Bound devack event commits atomically.
+    {S1, {ok, committed, _, <<"devack:101:D1">>, 1}} =
+        imboy_journal_wal_machine:apply(Meta, {append_if_session_lease, PS, DE}, S0),
+    %% 2. Cross-user partition / wrong event_type / bad producer refused with zero state change.
+    BadP1 = DE#{idempotency_key => <<"other-p">>, partition_key => <<"devack:102:D1">>},
+    BadP2 = DE#{idempotency_key => <<"bad-type">>, event_type => <<"message.c2c.accepted">>},
+    BadP3 = DE#{idempotency_key => <<"bad-prod">>, producer_id => <<"attacker">>},
+    lists:foreach(
+        fun(Bad) ->
+            ?assertEqual({S1, {error, invalid_session_lease_event}},
+                imboy_journal_wal_machine:apply(Meta#{index => 21}, {append_if_session_lease, PS, Bad}, S1))
+        end,
+        [BadP1, BadP2, BadP3]
+    ),
+    %% 3. Unbound act: prefix for another uid refused; own act: accepted.
+    ActE = #{
+        partition_key => <<"act:101:202">>,
+        schema_version => 1,
+        event_type => <<"message.c2c.action.v1">>,
+        event_id => <<"act:101:202:read:t1">>,
+        idempotency_key => <<"act:101:202:read:t1">>,
+        producer_id => <<"c2c_action_service">>,
+        payload => <<"{}">>
+    },
+    {S2, {ok, committed, _, <<"act:101:202">>, 1}} =
+        imboy_journal_wal_machine:apply(Meta#{index => 22}, {append_if_session_lease, PS, ActE}, S1),
+    BadAct = ActE#{partition_key => <<"act:202:101">>, idempotency_key => <<"cross-act">>},
+    ?assertEqual({S2, {error, invalid_session_lease_event}},
+        imboy_journal_wal_machine:apply(Meta#{index => 23}, {append_if_session_lease, PS, BadAct}, S2)),
+    %% 4. Expired proof cannot create new write.
+    ExpMeta = Meta#{index => 24, system_time => 2000},
+    ?assertEqual({S2, {error, lease_expired}},
+        imboy_journal_wal_machine:apply(ExpMeta, {append_if_session_lease, PS, DE#{idempotency_key => <<"exp-1">>}}, S2)),
+    %% 5. Revoked device fence blocks new write but allows idempotent replay of committed event.
+    {SRev, ok} = imboy_journal_wal_machine:apply(
+        Meta, {set_lease_fence, {device, ?T, 101, <<"D1">>}, 4, revoked}, S2),
+    NewE = DE#{event_id => <<"devack:new">>, idempotency_key => <<"devack:new">>},
+    ?assertEqual({SRev, {error, lease_fence_mismatch}},
+        imboy_journal_wal_machine:apply(Meta#{index => 25}, {append_if_session_lease, PS, NewE}, SRev)),
+    ?assertMatch({_, {ok, duplicate, _, _, _}},
+        imboy_journal_wal_machine:apply(Meta#{index => 26}, {append_if_session_lease, PS, DE}, SRev)),
+    %% 6. Machine version gate: v61 refuses command shape.
+    ?assertEqual({S2, {error, unsupported_command}},
+        imboy_journal_wal_machine:apply(Meta#{machine_version => 61}, {append_if_session_lease, PS, NewE}, S2)),
+    ok.
