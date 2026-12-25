@@ -172,7 +172,72 @@ and source-position reads are all on the wire.
     <<"fenced_event_receipt">>,
     <<"verify_fenced_event">>,
     <<"channel_audience">>,
-    <<"fenced_partition_progress">>
+    <<"fenced_partition_progress">>,
+    <<"activate_group_baseline">>,
+    <<"activate_parent_group_baseline">>,
+    <<"admit_channel_group_member">>,
+    <<"append">>,
+    <<"append_authorized_group_mute">>,
+    <<"append_cs_device_ack">>,
+    <<"append_cs_widget_event">>,
+    <<"append_enterprise_c2c">>,
+    <<"append_enterprise_channel">>,
+    <<"append_enterprise_group">>,
+    <<"append_group_alias">>,
+    <<"append_group_mute">>,
+    <<"append_group_role_change">>,
+    <<"append_rtc_signal">>,
+    <<"c2c_mutation_replay_refs">>,
+    <<"c2c_read_source_positions">>,
+    <<"check_group_action_replay">>,
+    <<"check_group_alias_notice">>,
+    <<"check_group_mute_notice">>,
+    <<"check_group_parent_authority">>,
+    <<"check_group_replay_tenure">>,
+    <<"check_group_role_notice">>,
+    <<"check_rtc_delivery_leases">>,
+    <<"check_rtc_sender_at_head">>,
+    <<"check_rtc_sibling_leases">>,
+    <<"check_s2c_group_recipient">>,
+    <<"claim_external_enterprise_receipt">>,
+    <<"cs_conversation_replay">>,
+    <<"cs_conversation_response">>,
+    <<"cs_legacy_reservation">>,
+    <<"cs_widget_receipt">>,
+    <<"cs_widget_replay">>,
+    <<"cs_widget_response">>,
+    <<"dissolve_group">>,
+    <<"enable_group_encryption">>,
+    <<"enterprise_group_send_context">>,
+    <<"enterprise_nonce_cutover">>,
+    <<"enterprise_receipt_cutover">>,
+    <<"group_action_replay_ranges">>,
+    <<"group_alias_member_context">>,
+    <<"group_parent_departure_ready">>,
+    <<"group_parent_departure_snapshot">>,
+    <<"group_rejoin_context">>,
+    <<"group_replay_ranges">>,
+    <<"group_role_receipt">>,
+    <<"hold_group_parent_authority">>,
+    <<"leave_group">>,
+    <<"parent_group_moderation_roles_ready">>,
+    <<"peer_leave_status">>,
+    <<"personal_group_scope_ready">>,
+    <<"publish_enterprise_resource">>,
+    <<"publish_group_parent_authority">>,
+    <<"read_rtc_call">>,
+    <<"record_personal_group_scope">>,
+    <<"rejoin_group">>,
+    <<"reserve_enterprise_nonce">>,
+    <<"revision_fence">>,
+    <<"revoke_group_parent_member">>,
+    <<"s2c_group_recipient_status">>,
+    <<"s2c_replay_refs">>,
+    <<"set_group_member">>,
+    <<"settle_external_enterprise_receipt">>,
+    <<"supports_channel_admission">>,
+    <<"supports_read_only_group_parent">>,
+    <<"verify_cs_device_ack">>
 ]).
 
 %% 回复含多层普通元组/原子词且要求与 facade term 级相等的 op：
@@ -190,7 +255,72 @@ and source-position reads are all on the wire.
     <<"fenced_event_receipt">>,
     <<"verify_fenced_event">>,
     <<"channel_audience">>,
-    <<"fenced_partition_progress">>
+    <<"fenced_partition_progress">>,
+    <<"activate_group_baseline">>,
+    <<"activate_parent_group_baseline">>,
+    <<"admit_channel_group_member">>,
+    <<"append">>,
+    <<"append_authorized_group_mute">>,
+    <<"append_cs_device_ack">>,
+    <<"append_cs_widget_event">>,
+    <<"append_enterprise_c2c">>,
+    <<"append_enterprise_channel">>,
+    <<"append_enterprise_group">>,
+    <<"append_group_alias">>,
+    <<"append_group_mute">>,
+    <<"append_group_role_change">>,
+    <<"append_rtc_signal">>,
+    <<"c2c_mutation_replay_refs">>,
+    <<"c2c_read_source_positions">>,
+    <<"check_group_action_replay">>,
+    <<"check_group_alias_notice">>,
+    <<"check_group_mute_notice">>,
+    <<"check_group_parent_authority">>,
+    <<"check_group_replay_tenure">>,
+    <<"check_group_role_notice">>,
+    <<"check_rtc_delivery_leases">>,
+    <<"check_rtc_sender_at_head">>,
+    <<"check_rtc_sibling_leases">>,
+    <<"check_s2c_group_recipient">>,
+    <<"claim_external_enterprise_receipt">>,
+    <<"cs_conversation_replay">>,
+    <<"cs_conversation_response">>,
+    <<"cs_legacy_reservation">>,
+    <<"cs_widget_receipt">>,
+    <<"cs_widget_replay">>,
+    <<"cs_widget_response">>,
+    <<"dissolve_group">>,
+    <<"enable_group_encryption">>,
+    <<"enterprise_group_send_context">>,
+    <<"enterprise_nonce_cutover">>,
+    <<"enterprise_receipt_cutover">>,
+    <<"group_action_replay_ranges">>,
+    <<"group_alias_member_context">>,
+    <<"group_parent_departure_ready">>,
+    <<"group_parent_departure_snapshot">>,
+    <<"group_rejoin_context">>,
+    <<"group_replay_ranges">>,
+    <<"group_role_receipt">>,
+    <<"hold_group_parent_authority">>,
+    <<"leave_group">>,
+    <<"parent_group_moderation_roles_ready">>,
+    <<"peer_leave_status">>,
+    <<"personal_group_scope_ready">>,
+    <<"publish_enterprise_resource">>,
+    <<"publish_group_parent_authority">>,
+    <<"read_rtc_call">>,
+    <<"record_personal_group_scope">>,
+    <<"rejoin_group">>,
+    <<"reserve_enterprise_nonce">>,
+    <<"revision_fence">>,
+    <<"revoke_group_parent_member">>,
+    <<"s2c_group_recipient_status">>,
+    <<"s2c_replay_refs">>,
+    <<"set_group_member">>,
+    <<"settle_external_enterprise_receipt">>,
+    <<"supports_channel_admission">>,
+    <<"supports_read_only_group_parent">>,
+    <<"verify_cs_device_ack">>
 ]).
 
 %% 内置只读诊断角色：仅放行不推进写状态/切区/租约/提醒变更的只读与校验 op。
@@ -211,7 +341,9 @@ and source-position reads are all on the wire.
     <<"verify_recipient">>,
     <<"verify_s2c_device_ack">>,
     <<"verify_s2c_delete">>,
-    <<"fenced_partition_progress">>
+    <<"fenced_partition_progress">>,
+    <<"c2c_read_source_positions">>,
+    <<"peer_leave_status">>
 ]).
 
 %% ===================================================================
@@ -1284,6 +1416,666 @@ decode_op(<<"fenced_partition_progress">>, Args, DeadlineMax) ->
         false ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"activate_group_baseline">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>, <<"arg5_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}] ->
+            {ok, {activate_group_baseline, A1, A2, A3, A4, A5, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"activate_parent_group_baseline">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}] ->
+            {ok,
+                {activate_parent_group_baseline, A1, A2, A3, A4, A5, A6,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"admit_channel_group_member">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}] ->
+            {ok,
+                {admit_channel_group_member, A1, A2, A3, A4, A5, A6, A7,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>]] of
+        [{ok, A1}] -> {ok, {append, A1, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_authorized_group_mute">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {append_authorized_group_mute, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_cs_device_ack">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {append_cs_device_ack, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_cs_widget_event">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {append_cs_widget_event, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_enterprise_c2c">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {append_enterprise_c2c, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_enterprise_channel">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {append_enterprise_channel, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_enterprise_group">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}] ->
+            {ok,
+                {append_enterprise_group, A1, A2, A3, A4, A5, A6, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_alias">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>, <<"arg5_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}] ->
+            {ok, {append_group_alias, A1, A2, A3, A4, A5, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_mute">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {append_group_mute, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_role_change">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {append_group_role_change, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_rtc_signal">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {append_rtc_signal, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"c2c_mutation_replay_refs">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {c2c_mutation_replay_refs, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"c2c_read_source_positions">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>]] of
+        [{ok, A1}] -> {ok, {c2c_read_source_positions, A1, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_action_replay">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {check_group_action_replay, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_alias_notice">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}] ->
+            {ok,
+                {check_group_alias_notice, A1, A2, A3, A4, A5, A6, A7,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_mute_notice">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}] ->
+            {ok,
+                {check_group_mute_notice, A1, A2, A3, A4, A5, A6, A7,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_parent_authority">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {check_group_parent_authority, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_replay_tenure">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {check_group_replay_tenure, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_group_role_notice">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {check_group_role_notice, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_rtc_delivery_leases">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {check_rtc_delivery_leases, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_rtc_sender_at_head">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {check_rtc_sender_at_head, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_rtc_sibling_leases">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {check_rtc_sibling_leases, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"check_s2c_group_recipient">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {check_s2c_group_recipient, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"claim_external_enterprise_receipt">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {claim_external_enterprise_receipt, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_conversation_replay">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {cs_conversation_replay, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_conversation_response">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {cs_conversation_response, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_legacy_reservation">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {cs_legacy_reservation, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_widget_receipt">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] -> {ok, {cs_widget_receipt, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_widget_replay">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] -> {ok, {cs_widget_replay, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"cs_widget_response">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] -> {ok, {cs_widget_response, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"dissolve_group">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {dissolve_group, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"enable_group_encryption">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {enable_group_encryption, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"enterprise_group_send_context">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {enterprise_group_send_context, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"enterprise_nonce_cutover">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {enterprise_nonce_cutover, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"enterprise_receipt_cutover">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {enterprise_receipt_cutover, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_action_replay_ranges">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>]] of
+        [{ok, A1}] -> {ok, {group_action_replay_ranges, A1, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_alias_member_context">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {group_alias_member_context, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_parent_departure_ready">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {group_parent_departure_ready, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_parent_departure_snapshot">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}] ->
+            {ok,
+                {group_parent_departure_snapshot, A1, A2, A3, A4, A5, A6,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_rejoin_context">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {group_rejoin_context, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_replay_ranges">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>]] of
+        [{ok, A1}] -> {ok, {group_replay_ranges, A1, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_role_receipt">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {group_role_receipt, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"hold_group_parent_authority">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>, <<"arg5_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}] ->
+            {ok,
+                {hold_group_parent_authority, A1, A2, A3, A4, A5, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"leave_group">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {leave_group, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"parent_group_moderation_roles_ready">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok,
+                {parent_group_moderation_roles_ready, A1, A2, A3, A4,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"peer_leave_status">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}] ->
+            {ok, {peer_leave_status, A1, A2, A3, A4, A5, A6, A7, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"personal_group_scope_ready">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {personal_group_scope_ready, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"publish_enterprise_resource">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] ->
+            {ok, {publish_enterprise_resource, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"publish_group_parent_authority">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}] ->
+            {ok,
+                {publish_group_parent_authority, A1, A2, A3, A4, A5, A6,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"read_rtc_call">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] -> {ok, {read_rtc_call, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"record_personal_group_scope">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {record_personal_group_scope, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"rejoin_group">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>,
+                <<"arg8_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}, {ok, A8}] ->
+            {ok, {rejoin_group, A1, A2, A3, A4, A5, A6, A7, A8, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"reserve_enterprise_nonce">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {reserve_enterprise_nonce, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"revision_fence">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>]] of
+        [{ok, A1}, {ok, A2}] -> {ok, {revision_fence, A1, A2, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"revoke_group_parent_member">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [
+                <<"arg1_b64">>,
+                <<"arg2_b64">>,
+                <<"arg3_b64">>,
+                <<"arg4_b64">>,
+                <<"arg5_b64">>,
+                <<"arg6_b64">>,
+                <<"arg7_b64">>
+            ]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}, {ok, A6}, {ok, A7}] ->
+            {ok,
+                {revoke_group_parent_member, A1, A2, A3, A4, A5, A6, A7,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"s2c_group_recipient_status">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>, <<"arg5_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}] ->
+            {ok, {s2c_group_recipient_status, A1, A2, A3, A4, A5, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"s2c_replay_refs">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {s2c_replay_refs, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"set_group_member">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>, <<"arg5_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}, {ok, A5}] ->
+            {ok, {set_group_member, A1, A2, A3, A4, A5, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"settle_external_enterprise_receipt">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
+        [{ok, A1}, {ok, A2}, {ok, A3}] ->
+            {ok, {settle_external_enterprise_receipt, A1, A2, A3, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"supports_channel_admission">>, Args, DeadlineMax) ->
+    {ok, {supports_channel_admission, deadline_arg(Args, DeadlineMax)}};
+decode_op(<<"supports_read_only_group_parent">>, Args, DeadlineMax) ->
+    {ok, {supports_read_only_group_parent, deadline_arg(Args, DeadlineMax)}};
+decode_op(<<"verify_cs_device_ack">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>]] of
+        [{ok, A1}] -> {ok, {verify_cs_device_ack, A1, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
 
@@ -2298,6 +3090,136 @@ execute({c2c_projected_read_source_positions, Event, Timeout}) ->
     imboy_journal:c2c_projected_read_source_positions(Event, Timeout);
 execute({verify_recipient, Event, Timeout}) ->
     imboy_journal:verify_recipient(Event, Timeout);
+execute({activate_group_baseline, A1, A2, A3, A4, A5, Timeout}) ->
+    imboy_journal:activate_group_baseline(A1, A2, A3, A4, A5, Timeout);
+execute({activate_parent_group_baseline, A1, A2, A3, A4, A5, A6, Timeout}) ->
+    imboy_journal:activate_parent_group_baseline(A1, A2, A3, A4, A5, A6, Timeout);
+execute({admit_channel_group_member, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->
+    imboy_journal:admit_channel_group_member(A1, A2, A3, A4, A5, A6, A7, Timeout);
+execute({append, A1, Timeout}) ->
+    imboy_journal:append(A1, Timeout);
+execute({append_authorized_group_mute, A1, A2, A3, Timeout}) ->
+    imboy_journal:append_authorized_group_mute(A1, A2, A3, Timeout);
+execute({append_cs_device_ack, A1, A2, Timeout}) ->
+    imboy_journal:append_cs_device_ack(A1, A2, Timeout);
+execute({append_cs_widget_event, A1, A2, Timeout}) ->
+    imboy_journal:append_cs_widget_event(A1, A2, Timeout);
+execute({append_enterprise_c2c, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:append_enterprise_c2c(A1, A2, A3, A4, Timeout);
+execute({append_enterprise_channel, A1, A2, A3, Timeout}) ->
+    imboy_journal:append_enterprise_channel(A1, A2, A3, Timeout);
+execute({append_enterprise_group, A1, A2, A3, A4, A5, A6, Timeout}) ->
+    imboy_journal:append_enterprise_group(A1, A2, A3, A4, A5, A6, Timeout);
+execute({append_group_alias, A1, A2, A3, A4, A5, Timeout}) ->
+    imboy_journal:append_group_alias(A1, A2, A3, A4, A5, Timeout);
+execute({append_group_mute, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:append_group_mute(A1, A2, A3, A4, Timeout);
+execute({append_group_role_change, A1, A2, A3, Timeout}) ->
+    imboy_journal:append_group_role_change(A1, A2, A3, Timeout);
+execute({append_rtc_signal, A1, A2, A3, Timeout}) ->
+    imboy_journal:append_rtc_signal(A1, A2, A3, Timeout);
+execute({c2c_mutation_replay_refs, A1, A2, A3, Timeout}) ->
+    imboy_journal:c2c_mutation_replay_refs(A1, A2, A3, Timeout);
+execute({c2c_read_source_positions, A1, Timeout}) ->
+    imboy_journal:c2c_read_source_positions(A1, Timeout);
+execute({check_group_action_replay, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:check_group_action_replay(A1, A2, A3, A4, Timeout);
+execute({check_group_alias_notice, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->
+    imboy_journal:check_group_alias_notice(A1, A2, A3, A4, A5, A6, A7, Timeout);
+execute({check_group_mute_notice, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->
+    imboy_journal:check_group_mute_notice(A1, A2, A3, A4, A5, A6, A7, Timeout);
+execute({check_group_parent_authority, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:check_group_parent_authority(A1, A2, A3, A4, Timeout);
+execute({check_group_replay_tenure, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:check_group_replay_tenure(A1, A2, A3, A4, Timeout);
+execute({check_group_role_notice, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:check_group_role_notice(A1, A2, A3, A4, Timeout);
+execute({check_rtc_delivery_leases, A1, A2, A3, Timeout}) ->
+    imboy_journal:check_rtc_delivery_leases(A1, A2, A3, Timeout);
+execute({check_rtc_sender_at_head, A1, A2, Timeout}) ->
+    imboy_journal:check_rtc_sender_at_head(A1, A2, Timeout);
+execute({check_rtc_sibling_leases, A1, A2, A3, Timeout}) ->
+    imboy_journal:check_rtc_sibling_leases(A1, A2, A3, Timeout);
+execute({check_s2c_group_recipient, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:check_s2c_group_recipient(A1, A2, A3, A4, Timeout);
+execute({claim_external_enterprise_receipt, A1, A2, A3, Timeout}) ->
+    imboy_journal:claim_external_enterprise_receipt(A1, A2, A3, Timeout);
+execute({cs_conversation_replay, A1, A2, Timeout}) ->
+    imboy_journal:cs_conversation_replay(A1, A2, Timeout);
+execute({cs_conversation_response, A1, A2, Timeout}) ->
+    imboy_journal:cs_conversation_response(A1, A2, Timeout);
+execute({cs_legacy_reservation, A1, A2, A3, Timeout}) ->
+    imboy_journal:cs_legacy_reservation(A1, A2, A3, Timeout);
+execute({cs_widget_receipt, A1, A2, Timeout}) ->
+    imboy_journal:cs_widget_receipt(A1, A2, Timeout);
+execute({cs_widget_replay, A1, A2, Timeout}) ->
+    imboy_journal:cs_widget_replay(A1, A2, Timeout);
+execute({cs_widget_response, A1, A2, Timeout}) ->
+    imboy_journal:cs_widget_response(A1, A2, Timeout);
+execute({dissolve_group, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:dissolve_group(A1, A2, A3, A4, Timeout);
+execute({enable_group_encryption, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:enable_group_encryption(A1, A2, A3, A4, Timeout);
+execute({enterprise_group_send_context, A1, A2, A3, Timeout}) ->
+    imboy_journal:enterprise_group_send_context(A1, A2, A3, Timeout);
+execute({enterprise_nonce_cutover, A1, A2, Timeout}) ->
+    imboy_journal:enterprise_nonce_cutover(A1, A2, Timeout);
+execute({enterprise_receipt_cutover, A1, A2, Timeout}) ->
+    imboy_journal:enterprise_receipt_cutover(A1, A2, Timeout);
+execute({group_action_replay_ranges, A1, Timeout}) ->
+    imboy_journal:group_action_replay_ranges(A1, Timeout);
+execute({group_alias_member_context, A1, A2, Timeout}) ->
+    imboy_journal:group_alias_member_context(A1, A2, Timeout);
+execute({group_parent_departure_ready, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:group_parent_departure_ready(A1, A2, A3, A4, Timeout);
+execute({group_parent_departure_snapshot, A1, A2, A3, A4, A5, A6, Timeout}) ->
+    imboy_journal:group_parent_departure_snapshot(A1, A2, A3, A4, A5, A6, Timeout);
+execute({group_rejoin_context, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:group_rejoin_context(A1, A2, A3, A4, Timeout);
+execute({group_replay_ranges, A1, Timeout}) ->
+    imboy_journal:group_replay_ranges(A1, Timeout);
+execute({group_role_receipt, A1, A2, A3, Timeout}) ->
+    imboy_journal:group_role_receipt(A1, A2, A3, Timeout);
+execute({hold_group_parent_authority, A1, A2, A3, A4, A5, Timeout}) ->
+    imboy_journal:hold_group_parent_authority(A1, A2, A3, A4, A5, Timeout);
+execute({leave_group, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:leave_group(A1, A2, A3, A4, Timeout);
+execute({parent_group_moderation_roles_ready, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:parent_group_moderation_roles_ready(A1, A2, A3, A4, Timeout);
+execute({peer_leave_status, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->
+    imboy_journal:peer_leave_status(A1, A2, A3, A4, A5, A6, A7, Timeout);
+execute({personal_group_scope_ready, A1, A2, A3, Timeout}) ->
+    imboy_journal:personal_group_scope_ready(A1, A2, A3, Timeout);
+execute({publish_enterprise_resource, A1, A2, Timeout}) ->
+    imboy_journal:publish_enterprise_resource(A1, A2, Timeout);
+execute({publish_group_parent_authority, A1, A2, A3, A4, A5, A6, Timeout}) ->
+    imboy_journal:publish_group_parent_authority(A1, A2, A3, A4, A5, A6, Timeout);
+execute({read_rtc_call, A1, A2, Timeout}) ->
+    imboy_journal:read_rtc_call(A1, A2, Timeout);
+execute({record_personal_group_scope, A1, A2, A3, Timeout}) ->
+    imboy_journal:record_personal_group_scope(A1, A2, A3, Timeout);
+execute({rejoin_group, A1, A2, A3, A4, A5, A6, A7, A8, Timeout}) ->
+    imboy_journal:rejoin_group(A1, A2, A3, A4, A5, A6, A7, A8, Timeout);
+execute({reserve_enterprise_nonce, A1, A2, A3, Timeout}) ->
+    imboy_journal:reserve_enterprise_nonce(A1, A2, A3, Timeout);
+execute({revision_fence, A1, A2, Timeout}) ->
+    imboy_journal:revision_fence(A1, A2, Timeout);
+execute({revoke_group_parent_member, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->
+    imboy_journal:revoke_group_parent_member(A1, A2, A3, A4, A5, A6, A7, Timeout);
+execute({s2c_group_recipient_status, A1, A2, A3, A4, A5, Timeout}) ->
+    imboy_journal:s2c_group_recipient_status(A1, A2, A3, A4, A5, Timeout);
+execute({s2c_replay_refs, A1, A2, A3, Timeout}) ->
+    imboy_journal:s2c_replay_refs(A1, A2, A3, Timeout);
+execute({set_group_member, A1, A2, A3, A4, A5, Timeout}) ->
+    imboy_journal:set_group_member(A1, A2, A3, A4, A5, Timeout);
+execute({settle_external_enterprise_receipt, A1, A2, A3, Timeout}) ->
+    imboy_journal:settle_external_enterprise_receipt(A1, A2, A3, Timeout);
+execute({supports_channel_admission, Timeout}) ->
+    imboy_journal:supports_channel_admission(Timeout);
+execute({supports_read_only_group_parent, Timeout}) ->
+    imboy_journal:supports_read_only_group_parent(Timeout);
+execute({verify_cs_device_ack, A1, Timeout}) ->
+    imboy_journal:verify_cs_device_ack(A1, Timeout);
 execute({get_event, EventId, Timeout}) ->
     imboy_journal:get_event(EventId, Timeout).
 
