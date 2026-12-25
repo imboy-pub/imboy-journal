@@ -1599,3 +1599,267 @@ encode_reply_line_size_cap_test_() ->
         ?_assertEqual(true, maps:get(<<"ok">>, SmallDecoded)),
         ?_assertEqual(<<"ok">>, maps:get(<<"result">>, SmallDecoded))
     ].
+
+%% ===================================================================
+%% window 9: C2G send context/sequence append, member batch, group & S2C
+%% device ack, S2C delete (write + projection verify) via $etf_b64
+%% ===================================================================
+
+etf_b64(Term) ->
+    base64:encode(term_to_binary(Term, [deterministic])).
+
+window9_group_send_context_decode_test_() ->
+    Args = #{
+        <<"group">> => 60,
+        <<"epoch">> => 9,
+        <<"proof">> => session_proof_wire(),
+        <<"timeout_ms">> => 100
+    },
+    {ok, {group_send_context, 60, 9, Proof, 100}} =
+        decode_op(<<"group_send_context">>, Args, 5000),
+    [
+        ?_assertEqual(session, maps:get(aud, Proof)),
+        ?_assertEqual(8, map_size(Proof)),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_send_context">>, Args#{<<"group">> => <<"60">>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_send_context">>, maps:remove(<<"epoch">>, Args), 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_send_context">>, Args#{<<"proof">> => c2c_proof_wire()}, 5000)
+        )
+    ].
+
+window9_append_group_with_sequence_decode_test_() ->
+    Event = #{
+        event_id => <<"c2g:1:abc">>,
+        idempotency_key => <<"c2g:1:abc">>,
+        partition_key => <<"c2g:60:51">>,
+        event_type => <<"message.c2g.accepted">>,
+        producer_id => <<"51">>,
+        schema_version => 1,
+        accepted_at_ms => 1700000000000,
+        payload => <<0, 255, 131, 10>>,
+        recipient_uids => [51, 56]
+    },
+    Args = #{
+        <<"group">> => 60,
+        <<"epoch">> => 9,
+        <<"member_version">> => 3,
+        <<"event_b64">> => etf_b64(Event),
+        <<"proof">> => session_proof_wire(),
+        <<"timeout_ms">> => 120
+    },
+    {ok, {append_group_with_sequence, Ev2, 60, 9, 3, Proof, 120}} =
+        decode_op(<<"append_group_with_sequence">>, Args, 5000),
+    [
+        ?_assertEqual(Event, Ev2),
+        ?_assertEqual(session, maps:get(aud, Proof)),
+        %% ETF 非 map 拒绝
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"append_group_with_sequence">>, Args#{<<"event_b64">> => etf_b64([1, 2])}, 5000
+            )
+        ),
+        %% 畸形 base64 拒绝
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"append_group_with_sequence">>, Args#{<<"event_b64">> => <<"!!not-b64!!">>}, 5000
+            )
+        ),
+        %% 非 ETF 字节拒绝
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"append_group_with_sequence">>,
+                Args#{<<"event_b64">> => base64:encode(<<1, 2, 3, 4>>)},
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"append_group_with_sequence">>, maps:remove(<<"member_version">>, Args), 5000
+            )
+        )
+    ].
+
+window9_group_member_status_batch_decode_test_() ->
+    Args = #{
+        <<"tenant">> => <<"tn-a">>,
+        <<"actor">> => 51,
+        <<"groups">> => [[60, 9], [61, 10]],
+        <<"timeout_ms">> => 80
+    },
+    {ok, {group_member_status_batch, <<"tn-a">>, 51, Pairs, 80}} =
+        decode_op(<<"group_member_status_batch">>, Args, 5000),
+    [
+        ?_assertEqual([{60, 9}, {61, 10}], Pairs),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_member_status_batch">>, Args#{<<"groups">> => [[60, <<"9">>]]}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_member_status_batch">>, Args#{<<"groups">> => #{60 => 9}}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"group_member_status_batch">>, Args#{<<"tenant">> => <<>>}, 5000)
+        )
+    ].
+
+window9_group_device_ack_decode_test_() ->
+    Target = #{
+        partition_key => <<"c2g:60">>,
+        partition_seq => 4,
+        event_id => <<"c2g:4:xyz">>,
+        payload => <<1, 2, 255, 0>>
+    },
+    Args = #{
+        <<"group">> => 60,
+        <<"epoch">> => 9,
+        <<"target_b64">> => etf_b64(Target),
+        <<"proof">> => session_proof_wire(),
+        <<"timeout_ms">> => 90
+    },
+    {ok, {append_group_device_ack, 60, 9, T2, _Proof, 90}} =
+        decode_op(<<"append_group_device_ack">>, Args, 5000),
+    [
+        ?_assertEqual(Target, T2),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"append_group_device_ack">>, Args#{<<"target_b64">> => etf_b64(<<"raw">>)}, 5000
+            )
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_group_device_ack">>, maps:remove(<<"target_b64">>, Args), 5000)
+        )
+    ].
+
+window9_s2c_device_ack_decode_test_() ->
+    Args = #{
+        <<"target">> => <<"s2cnotice:deadbeef">>,
+        <<"proof">> => session_proof_wire(),
+        <<"timeout_ms">> => 70
+    },
+    {ok, {append_s2c_device_ack, <<"s2cnotice:deadbeef">>, _Proof, 70}} =
+        decode_op(<<"append_s2c_device_ack">>, Args, 5000),
+    [
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_s2c_device_ack">>, Args#{<<"target">> => <<>>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_s2c_device_ack">>, maps:remove(<<"proof">>, Args), 5000)
+        )
+    ].
+
+window9_verify_ops_decode_test_() ->
+    Event = #{
+        event_id => <<"s2cdel:abc">>,
+        idempotency_key => <<"s2cdel:abc">>,
+        partition_key => <<"s2cdel:60">>,
+        partition_seq => 7,
+        payload => <<0, 131, 255>>
+    },
+    B64 = etf_b64(Event),
+    {ok, {verify_s2c_device_ack, E1, 60}} =
+        decode_op(
+            <<"verify_s2c_device_ack">>, #{<<"event_b64">> => B64, <<"timeout_ms">> => 60}, 5000
+        ),
+    {ok, {verify_s2c_delete, E2, 61}} =
+        decode_op(<<"verify_s2c_delete">>, #{<<"event_b64">> => B64, <<"timeout_ms">> => 61}, 5000),
+    [
+        ?_assertEqual(Event, E1),
+        ?_assertEqual(Event, E2),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"verify_s2c_device_ack">>, #{<<"event_b64">> => <<>>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"verify_s2c_delete">>, #{}, 5000)
+        )
+    ].
+
+window9_append_s2c_delete_audience_test_() ->
+    Base = #{
+        <<"scope">> => 60,
+        <<"target">> => <<"peer-target-1">>,
+        <<"epoch">> => 9,
+        <<"timeout_ms">> => 100
+    },
+    ArgsC2c = Base#{<<"action">> => <<"C2C_DEL_EVERYONE">>, <<"proof">> => c2c_proof_wire()},
+    ArgsC2g = Base#{<<"action">> => <<"C2G_DEL_EVERYONE">>, <<"proof">> => session_proof_wire()},
+    ArgsForMe = Base#{<<"action">> => <<"C2G_DEL_FOR_ME">>, <<"proof">> => session_proof_wire()},
+    {ok, {append_s2c_delete, _, 60, <<"peer-target-1">>, 9, P1, 100}} =
+        decode_op(<<"append_s2c_delete">>, ArgsC2c, 5000),
+    {ok, {append_s2c_delete, _, 60, _, 9, P2, 100}} =
+        decode_op(<<"append_s2c_delete">>, ArgsC2g, 5000),
+    {ok, {append_s2c_delete, _, 60, _, 9, P3, 100}} =
+        decode_op(<<"append_s2c_delete">>, ArgsForMe, 5000),
+    [
+        ?_assertEqual(c2c_send, maps:get(aud, P1)),
+        ?_assertEqual(session, maps:get(aud, P2)),
+        ?_assertEqual(session, maps:get(aud, P3)),
+        %% C2C 删除必须 c2c_send proof，session proof 在 decode 层拒绝
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_s2c_delete">>, ArgsC2c#{<<"proof">> => session_proof_wire()}, 5000)
+        )
+    ].
+
+window9_roles_and_etf_reply_test() ->
+    BackendOnly = [
+        <<"group_send_context">>,
+        <<"append_group_with_sequence">>,
+        <<"group_member_status_batch">>,
+        <<"append_group_device_ack">>,
+        <<"append_s2c_device_ack">>,
+        <<"append_s2c_delete">>
+    ],
+    lists:foreach(fun(Op) -> ?assert(op_allowed(<<"backend">>, Op, #{})) end, BackendOnly),
+    lists:foreach(fun(Op) -> ?assertNot(op_allowed(<<"read_only">>, Op, #{})) end, BackendOnly),
+    lists:foreach(
+        fun(Op) -> ?assert(op_allowed(<<"read_only">>, Op, #{})) end,
+        [<<"verify_s2c_device_ack">>, <<"verify_s2c_delete">>]
+    ),
+    %% parse_request 白名单同步验证：每个新 op 均可通过 parse 层进入 decode
+    Lines = [
+        iolist_to_binary([
+            <<"{\"v\":1,\"req\":\"r-w9-">>,
+            integer_to_binary(I),
+            <<"\",\"op\":\"">>,
+            Op,
+            <<"\",\"args\":{}}">>
+        ])
+     || {I, Op} <- lists:zip(
+            lists:seq(1, length(BackendOnly) + 2),
+            BackendOnly ++
+                [
+                    <<"verify_s2c_device_ack">>, <<"verify_s2c_delete">>
+                ]
+        )
+    ],
+    lists:foreach(fun(L) -> ?assertMatch({ok, _, _, #{}}, parse_request(L)) end, Lines),
+    %% read_only 调写 op 在 decode 前拒绝
+    R = dispatch(hd(Lines), #{}, <<"read_only">>),
+    ?assertMatch(#{ok := false, error := <<"forbidden_for_role">>}, R),
+    %% $etf_b64 信封精确保留多层普通元组与非 UTF-8 二进制
+    Term = {ok, {ok, committed, <<"id-1">>, <<"c2g:60">>, 12, 34}, 'uirv1journal@127.0.0.1'},
+    Reply = imboy_journal_transport:etf_success(<<"req-etf-1">>, Term),
+    Result = maps:get(result, Reply),
+    #{<<"$etf_b64">> := B64} = Result,
+    ?assertEqual(1, map_size(Result)),
+    ?assertEqual(true, maps:get(ok, Reply)),
+    ?assertEqual(Term, binary_to_term(base64:decode(B64), [safe])).

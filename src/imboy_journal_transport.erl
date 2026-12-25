@@ -102,7 +102,8 @@ and source-position reads are all on the wire.
     dispatch/3,
     check_global_rate/2,
     take_line/2,
-    encode_reply_line/2
+    encode_reply_line/2,
+    etf_success/2
 ]).
 -endif.
 
@@ -158,7 +159,28 @@ and source-position reads are all on the wire.
     <<"group_action_recipients">>,
     <<"set_lease_fence">>,
     <<"partition_owner">>,
-    <<"expiring_grant">>
+    <<"expiring_grant">>,
+    <<"group_send_context">>,
+    <<"append_group_with_sequence">>,
+    <<"group_member_status_batch">>,
+    <<"append_group_device_ack">>,
+    <<"append_s2c_device_ack">>,
+    <<"verify_s2c_device_ack">>,
+    <<"append_s2c_delete">>,
+    <<"verify_s2c_delete">>
+]).
+
+%% 回复含多层普通元组/原子词且要求与 facade term 级相等的 op：
+%% 用确定性 ETF + base64 单键标记返回，避免 JSON list/binary 扁平化失真。
+-define(ETF_REPLY_OPS, [
+    <<"group_send_context">>,
+    <<"append_group_with_sequence">>,
+    <<"group_member_status_batch">>,
+    <<"append_group_device_ack">>,
+    <<"append_s2c_device_ack">>,
+    <<"verify_s2c_device_ack">>,
+    <<"append_s2c_delete">>,
+    <<"verify_s2c_delete">>
 ]).
 
 %% 内置只读诊断角色：仅放行不推进写状态/切区/租约/提醒变更的只读与校验 op。
@@ -176,7 +198,9 @@ and source-position reads are all on the wire.
     <<"check_session_lease">>,
     <<"verify_c2c_mutation">>,
     <<"c2c_projected_read_source_positions">>,
-    <<"verify_recipient">>
+    <<"verify_recipient">>,
+    <<"verify_s2c_device_ack">>,
+    <<"verify_s2c_delete">>
 ]).
 
 %% ===================================================================
@@ -1127,8 +1151,129 @@ decode_op(<<"expiring_grant">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"group_send_context">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    case {proof_arg(session, Args)} of
+        {{ok, Proof}} when is_integer(Group), is_integer(Epoch) ->
+            {ok, {group_send_context, Group, Epoch, Proof, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_with_sequence">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    MV = strict_int_arg(Args, <<"member_version">>),
+    case {etf_term_arg(Args, <<"event_b64">>), proof_arg(session, Args)} of
+        {{ok, Event}, {ok, Proof}} when
+            is_map(Event), is_integer(Group), is_integer(Epoch), is_integer(MV)
+        ->
+            {ok,
+                {append_group_with_sequence, Event, Group, Epoch, MV, Proof,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"group_member_status_batch">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    Actor = strict_int_arg(Args, <<"actor">>),
+    case group_pairs_arg(maps:get(<<"groups">>, Args, undefined)) of
+        {ok, Pairs} when is_binary(Tenant), byte_size(Tenant) > 0, is_integer(Actor) ->
+            {ok,
+                {group_member_status_batch, Tenant, Actor, Pairs, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_group_device_ack">>, Args, DeadlineMax) ->
+    Group = strict_int_arg(Args, <<"group">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    case {etf_term_arg(Args, <<"target_b64">>), proof_arg(session, Args)} of
+        {{ok, Target}, {ok, Proof}} when is_map(Target), is_integer(Group), is_integer(Epoch) ->
+            {ok,
+                {append_group_device_ack, Group, Epoch, Target, Proof,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_s2c_device_ack">>, Args, DeadlineMax) ->
+    Target = bin_arg(Args, <<"target">>),
+    case {byte_size(Target) > 0, proof_arg(session, Args)} of
+        {true, {ok, Proof}} ->
+            {ok, {append_s2c_device_ack, Target, Proof, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"verify_s2c_device_ack">>, Args, DeadlineMax) ->
+    case etf_term_arg(Args, <<"event_b64">>) of
+        {ok, Event} when is_map(Event) ->
+            {ok, {verify_s2c_device_ack, Event, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"append_s2c_delete">>, Args, DeadlineMax) ->
+    Action = bin_arg(Args, <<"action">>),
+    Scope = strict_int_arg(Args, <<"scope">>),
+    Target = bin_arg(Args, <<"target">>),
+    Epoch = strict_int_arg(Args, <<"epoch">>),
+    Aud =
+        case Action of
+            <<"C2C_DEL_EVERYONE">> -> c2c_send;
+            _ -> session
+        end,
+    case {proof_arg(Aud, Args), byte_size(Target) > 0} of
+        {{ok, Proof}, true} when is_integer(Scope), is_integer(Epoch) ->
+            {ok,
+                {append_s2c_delete, Action, Scope, Target, Epoch, Proof,
+                    deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"verify_s2c_delete">>, Args, DeadlineMax) ->
+    case etf_term_arg(Args, <<"event_b64">>) of
+        {ok, Event} when is_map(Event) ->
+            {ok, {verify_s2c_delete, Event, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
+
+etf_term_arg(Args, Key) ->
+    case maps:get(Key, Args, undefined) of
+        B64 when is_binary(B64), byte_size(B64) > 0, byte_size(B64) =< 2097152 ->
+            try
+                Bin = base64:decode(B64),
+                case byte_size(Bin) =< 1572864 of
+                    true ->
+                        try binary_to_term(Bin, [safe]) of
+                            Term -> {ok, Term}
+                        catch
+                            _:_ -> error
+                        end;
+                    false ->
+                        error
+                end
+            catch
+                _:_ -> error
+            end;
+        _ ->
+            error
+    end.
+
+group_pairs_arg(L) when is_list(L), length(L) =< 1024 ->
+    try
+        {ok, [
+            case E of
+                [G, Ep] when is_integer(G), is_integer(Ep) -> {G, Ep};
+                _ -> throw(bad_pair)
+            end
+         || E <- L
+        ]}
+    catch
+        throw:bad_pair -> error
+    end;
+group_pairs_arg(_) ->
+    error.
 
 lease_status_arg(<<"active">>) -> active;
 lease_status_arg(<<"revoked">>) -> revoked;
@@ -1980,7 +2125,11 @@ event_arg(Args) ->
 
 run_op(ReqId, Op, Call) ->
     try execute(Call) of
-        Result -> success(ReqId, Result)
+        Result ->
+            case lists:member(Op, ?ETF_REPLY_OPS) of
+                true -> etf_success(ReqId, Result);
+                false -> success(ReqId, Result)
+            end
     catch
         Class:Reason:Stacktrace ->
             logger:warning(
@@ -2064,6 +2213,22 @@ execute({partition_owner, Partition, Timeout}) ->
     imboy_journal:partition_owner(Partition, Timeout);
 execute({expiring_grant, Tenant, Operation, Timeout}) ->
     imboy_journal:expiring_grant(Tenant, Operation, Timeout);
+execute({group_send_context, Group, Epoch, Proof, Timeout}) ->
+    imboy_journal:group_send_context(Group, Epoch, Proof, Timeout);
+execute({append_group_with_sequence, Event, Group, Epoch, MV, Proof, Timeout}) ->
+    imboy_journal:append_group_with_sequence(Event, Group, Epoch, MV, Proof, Timeout);
+execute({group_member_status_batch, Tenant, Actor, Groups, Timeout}) ->
+    imboy_journal:group_member_status_batch(Tenant, Actor, Groups, Timeout);
+execute({append_group_device_ack, Group, Epoch, Target, Proof, Timeout}) ->
+    imboy_journal:append_group_device_ack(Group, Epoch, Target, Proof, Timeout);
+execute({append_s2c_device_ack, Target, Proof, Timeout}) ->
+    imboy_journal:append_s2c_device_ack(Target, Proof, Timeout);
+execute({verify_s2c_device_ack, Event, Timeout}) ->
+    imboy_journal:verify_s2c_device_ack(Event, Timeout);
+execute({append_s2c_delete, Action, Scope, Target, Epoch, Proof, Timeout}) ->
+    imboy_journal:append_s2c_delete(Action, Scope, Target, Epoch, Proof, Timeout);
+execute({verify_s2c_delete, Event, Timeout}) ->
+    imboy_journal:verify_s2c_delete(Event, Timeout);
 execute({append_c2c_mutation, Epoch, Request, Proof, Timeout}) ->
     imboy_journal:append_c2c_mutation(Epoch, Request, Proof, Timeout);
 execute({c2c_mutation_accepted_at, EventId, Timeout}) ->
@@ -2084,6 +2249,15 @@ execute({get_event, EventId, Timeout}) ->
 %% modes (AGENTS.md §3).
 success(ReqId, Result) ->
     #{v => ?PROTOCOL_VERSION, req => ReqId, ok => true, result => jsonable(Result)}.
+
+etf_success(ReqId, Result) ->
+    Bin = term_to_binary(Result, [deterministic]),
+    #{
+        v => ?PROTOCOL_VERSION,
+        req => ReqId,
+        ok => true,
+        result => #{<<"$etf_b64">> => base64:encode(Bin)}
+    }.
 
 failure(ReqId, Code) ->
     #{
