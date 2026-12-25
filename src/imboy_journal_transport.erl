@@ -167,7 +167,12 @@ and source-position reads are all on the wire.
     <<"append_s2c_device_ack">>,
     <<"verify_s2c_device_ack">>,
     <<"append_s2c_delete">>,
-    <<"verify_s2c_delete">>
+    <<"verify_s2c_delete">>,
+    <<"append_fenced_event">>,
+    <<"fenced_event_receipt">>,
+    <<"verify_fenced_event">>,
+    <<"channel_audience">>,
+    <<"fenced_partition_progress">>
 ]).
 
 %% 回复含多层普通元组/原子词且要求与 facade term 级相等的 op：
@@ -180,7 +185,12 @@ and source-position reads are all on the wire.
     <<"append_s2c_device_ack">>,
     <<"verify_s2c_device_ack">>,
     <<"append_s2c_delete">>,
-    <<"verify_s2c_delete">>
+    <<"verify_s2c_delete">>,
+    <<"append_fenced_event">>,
+    <<"fenced_event_receipt">>,
+    <<"verify_fenced_event">>,
+    <<"channel_audience">>,
+    <<"fenced_partition_progress">>
 ]).
 
 %% 内置只读诊断角色：仅放行不推进写状态/切区/租约/提醒变更的只读与校验 op。
@@ -200,7 +210,8 @@ and source-position reads are all on the wire.
     <<"c2c_projected_read_source_positions">>,
     <<"verify_recipient">>,
     <<"verify_s2c_device_ack">>,
-    <<"verify_s2c_delete">>
+    <<"verify_s2c_delete">>,
+    <<"fenced_partition_progress">>
 ]).
 
 %% ===================================================================
@@ -1235,6 +1246,44 @@ decode_op(<<"verify_s2c_delete">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"append_fenced_event">>, Args, DeadlineMax) ->
+    case {etf_term_arg(Args, <<"request_b64">>), proof_arg(session, Args)} of
+        {{ok, Request}, {ok, Proof}} ->
+            {ok, {append_fenced_event, Request, Proof, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"fenced_event_receipt">>, Args, DeadlineMax) ->
+    case {etf_term_arg(Args, <<"request_b64">>), proof_arg(session, Args)} of
+        {{ok, Request}, {ok, Proof}} ->
+            {ok, {fenced_event_receipt, Request, Proof, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"verify_fenced_event">>, Args, DeadlineMax) ->
+    case etf_term_arg(Args, <<"event_b64">>) of
+        {ok, Event} ->
+            {ok, {verify_fenced_event, Event, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"channel_audience">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    case {is_binary(Tenant), etf_term_arg(Args, <<"operation_b64">>)} of
+        {true, {ok, Operation}} ->
+            {ok, {channel_audience, Tenant, Operation, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"fenced_partition_progress">>, Args, DeadlineMax) ->
+    Consumer = maps:get(<<"consumer">>, Args, undefined),
+    Partition = maps:get(<<"partition_key">>, Args, undefined),
+    case is_binary(Consumer) andalso is_binary(Partition) of
+        true ->
+            {ok, {fenced_partition_progress, Consumer, Partition, deadline_arg(Args, DeadlineMax)}};
+        false ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
 
@@ -2229,6 +2278,16 @@ execute({append_s2c_delete, Action, Scope, Target, Epoch, Proof, Timeout}) ->
     imboy_journal:append_s2c_delete(Action, Scope, Target, Epoch, Proof, Timeout);
 execute({verify_s2c_delete, Event, Timeout}) ->
     imboy_journal:verify_s2c_delete(Event, Timeout);
+execute({append_fenced_event, Request, Proof, Timeout}) ->
+    imboy_journal:append_fenced_event(Request, Proof, Timeout);
+execute({fenced_event_receipt, Request, Proof, Timeout}) ->
+    imboy_journal:fenced_event_receipt(Request, Proof, Timeout);
+execute({verify_fenced_event, Event, Timeout}) ->
+    imboy_journal:verify_fenced_event(Event, Timeout);
+execute({channel_audience, Tenant, Operation, Timeout}) ->
+    imboy_journal:channel_audience(Tenant, Operation, Timeout);
+execute({fenced_partition_progress, Consumer, Partition, Timeout}) ->
+    imboy_journal:fenced_partition_progress(Consumer, Partition, Timeout);
 execute({append_c2c_mutation, Epoch, Request, Proof, Timeout}) ->
     imboy_journal:append_c2c_mutation(Epoch, Request, Proof, Timeout);
 execute({c2c_mutation_accepted_at, EventId, Timeout}) ->

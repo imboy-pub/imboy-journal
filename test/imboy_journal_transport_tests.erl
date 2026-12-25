@@ -1863,3 +1863,152 @@ window9_roles_and_etf_reply_test() ->
     ?assertEqual(1, map_size(Result)),
     ?assertEqual(true, maps:get(ok, Reply)),
     ?assertEqual(Term, binary_to_term(base64:decode(B64), [safe])).
+
+%% ===================================================================
+%% window 10: fenced append + receipt + projection verify, channel_audience,
+%% fenced_partition_progress
+%% ===================================================================
+
+window10_append_fenced_event_decode_test_() ->
+    RawBin = <<0, 255, 131, 10, 13>>,
+    Request = #{
+        scope => <<"channel:42">>,
+        request_id => <<"req-w10-1">>,
+        payload => RawBin,
+        expected_head => 7,
+        expected_revisions => #{owner => {3, <<"bin-rev">>}, items => [1, {2, 3}]},
+        receipt => #{request_sha256 => RawBin, value => <<0, 1, 2>>}
+    },
+    Args = #{
+        <<"request_b64">> => etf_b64(Request),
+        <<"proof">> => session_proof_wire(),
+        <<"timeout_ms">> => 100
+    },
+    {ok, {append_fenced_event, R2, Proof, 100}} =
+        decode_op(<<"append_fenced_event">>, Args, 5000),
+    [
+        ?_assertEqual(Request, R2),
+        ?_assertEqual(session, maps:get(aud, Proof)),
+        %% 非 map 请求也透传 decode 层（交由 facade 返回 invalid_fenced_event_request）
+        ?_assertMatch(
+            {ok, {append_fenced_event, not_map, _, 100}},
+            decode_op(<<"append_fenced_event">>, Args#{<<"request_b64">> => etf_b64(not_map)}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_fenced_event">>, Args#{<<"request_b64">> => <<"@@bad@@">>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_fenced_event">>, maps:remove(<<"proof">>, Args), 5000)
+        )
+    ].
+
+window10_fenced_receipt_and_verify_decode_test_() ->
+    ReceiptReq = #{
+        scope => <<"channel:42">>,
+        request_id => <<"req-w10-r">>,
+        expected_revisions => [{channel_owner, 2, <<"abc">>}, {moderation, 5}]
+    },
+    {ok, {fenced_event_receipt, Req2, _P, 90}} = decode_op(
+        <<"fenced_event_receipt">>,
+        #{
+            <<"request_b64">> => etf_b64(ReceiptReq),
+            <<"proof">> => session_proof_wire(),
+            <<"timeout_ms">> => 90
+        },
+        5000
+    ),
+    Ev = #{
+        event_id => <<"fenced-event:abc">>,
+        idempotency_key => <<"fenced-event:abc">>,
+        partition_key => binary:copy(<<"p">>, 32),
+        partition_seq => 3,
+        accepted_at_ms => 1700000000000,
+        payload => <<0, 131, 255>>,
+        enterprise_admitted => true
+    },
+    {ok, {verify_fenced_event, Ev2, 95}} =
+        decode_op(<<"verify_fenced_event">>, #{<<"event_b64">> => etf_b64(Ev), <<"timeout_ms">> => 95}, 5000),
+    [
+        ?_assertEqual(ReceiptReq, Req2),
+        ?_assertEqual(Ev, Ev2),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"fenced_event_receipt">>, #{<<"request_b64">> => <<>>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"verify_fenced_event">>, #{}, 5000)
+        )
+    ].
+
+window10_channel_audience_and_progress_decode_test_() ->
+    Op = {put, 42, 3, [#{<<"uid">> => 51, <<"role">> => 2}, {tuple_in_row, 7}]},
+    {ok, {channel_audience, <<"tn-a">>, Op2, 80}} = decode_op(
+        <<"channel_audience">>,
+        #{<<"tenant">> => <<"tn-a">>, <<"operation_b64">> => etf_b64(Op), <<"timeout_ms">> => 80},
+        5000
+    ),
+    {ok, {channel_audience, <<>>, missing, 5000}} =
+        decode_op(
+            <<"channel_audience">>,
+            #{<<"tenant">> => <<>>, <<"operation_b64">> => etf_b64(missing)},
+            5000
+        ),
+    Part = iolist_to_binary([<<"fenced:">>, binary:copy(<<"a">>, 64)]),
+    {ok, {fenced_partition_progress, <<"postgres-projector-v1">>, Part, 70}} = decode_op(
+        <<"fenced_partition_progress">>,
+        #{
+            <<"consumer">> => <<"postgres-projector-v1">>,
+            <<"partition_key">> => Part,
+            <<"timeout_ms">> => 70
+        },
+        5000
+    ),
+    [
+        ?_assertEqual(Op, Op2),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"channel_audience">>,
+                #{<<"tenant">> => 42, <<"operation_b64">> => etf_b64(Op)},
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"fenced_partition_progress">>,
+                #{<<"consumer">> => 123, <<"partition_key">> => Part},
+                5000
+            )
+        )
+    ].
+
+window10_roles_and_parse_sync_test() ->
+    BackendOnly = [
+        <<"append_fenced_event">>,
+        <<"fenced_event_receipt">>,
+        <<"verify_fenced_event">>,
+        <<"channel_audience">>
+    ],
+    lists:foreach(fun(Op) -> ?assert(op_allowed(<<"backend">>, Op, #{})) end, BackendOnly),
+    lists:foreach(fun(Op) -> ?assertNot(op_allowed(<<"read_only">>, Op, #{})) end, BackendOnly),
+    ?assert(op_allowed(<<"read_only">>, <<"fenced_partition_progress">>, #{})),
+    All5 = BackendOnly ++ [<<"fenced_partition_progress">>],
+    Lines = [
+        iolist_to_binary([
+            <<"{\"v\":1,\"req\":\"r-w10-">>,
+            integer_to_binary(I),
+            <<"\",\"op\":\"">>,
+            Op,
+            <<"\",\"args\":{}}">>
+        ])
+     || {I, Op} <- lists:zip(lists:seq(1, 5), All5)
+    ],
+    lists:foreach(fun(L) -> ?assertMatch({ok, _, _, #{}}, parse_request(L)) end, Lines),
+    ?assertMatch(
+        #{ok := false, error := <<"forbidden_for_role">>, result_unknown := false},
+        dispatch(hd(Lines), #{}, <<"read_only">>)
+    ).
