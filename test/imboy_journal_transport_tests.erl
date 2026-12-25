@@ -1371,3 +1371,231 @@ decode_verify_recipient_not_before_ms_preserved_test_() ->
          || V <- Bad
         ]
     ].
+
+set_lease_fence_decode_and_role_test_() ->
+    KeyArgs = fun(K) ->
+        #{
+            <<"key">> => K,
+            <<"version">> => 7,
+            <<"status">> => <<"revoked">>,
+            <<"timeout_ms">> => 100
+        }
+    end,
+    User = #{
+        <<"kind">> => <<"user">>, <<"tenant">> => <<"tn-a">>, <<"user">> => 51
+    },
+    Dev = #{
+        <<"kind">> => <<"device">>,
+        <<"tenant">> => <<"tn-a">>,
+        <<"user">> => 51,
+        <<"id">> => <<"dev-1">>
+    },
+    Ses = Dev#{<<"kind">> => <<"session">>},
+    Rel = #{
+        <<"kind">> => <<"relation">>, <<"tenant">> => <<"tn-a">>, <<"user">> => 51, <<"peer">> => 56
+    },
+    SelfRel = Rel#{<<"peer">> => 51},
+    [
+        ?_assertEqual(
+            {ok, {set_lease_fence, {user, <<"tn-a">>, 51}, 7, revoked, 100}},
+            decode_op(<<"set_lease_fence">>, KeyArgs(User), 5000)
+        ),
+        ?_assertEqual(
+            {ok, {set_lease_fence, {device, <<"tn-a">>, 51, <<"dev-1">>}, 7, revoked, 100}},
+            decode_op(<<"set_lease_fence">>, KeyArgs(Dev), 5000)
+        ),
+        ?_assertEqual(
+            {ok, {set_lease_fence, {session, <<"tn-a">>, 51, <<"dev-1">>}, 7, revoked, 100}},
+            decode_op(<<"set_lease_fence">>, KeyArgs(Ses), 5000)
+        ),
+        ?_assertEqual(
+            {ok, {set_lease_fence, {relation, <<"tn-a">>, 51, 56}, 7, revoked, 100}},
+            decode_op(<<"set_lease_fence">>, KeyArgs(Rel), 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"set_lease_fence">>, KeyArgs(SelfRel), 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"set_lease_fence">>, (KeyArgs(User))#{<<"status">> => <<"other">>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"set_lease_fence">>, (KeyArgs(User))#{<<"version">> => 0}, 5000)
+        ),
+        ?_assert(op_allowed(<<"backend">>, <<"set_lease_fence">>, #{})),
+        ?_assertNot(op_allowed(<<"read_only">>, <<"set_lease_fence">>, #{}))
+    ].
+
+partition_owner_decode_test_() ->
+    P = <<"c2g:880001">>,
+    [
+        ?_assertEqual(
+            {ok, {partition_owner, P, 100}},
+            decode_op(
+                <<"partition_owner">>, #{<<"partition_key">> => P, <<"timeout_ms">> => 100}, 5000
+            )
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"partition_owner">>, #{<<"partition_key">> => <<>>}, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"partition_owner">>, #{<<"partition_key">> => binary:copy(<<"x">>, 257)}, 5000
+            )
+        ),
+        ?_assert(op_allowed(<<"backend">>, <<"partition_owner">>, #{})),
+        ?_assertNot(op_allowed(<<"read_only">>, <<"partition_owner">>, #{}))
+    ].
+
+expiring_grant_decode_roundtrip_test_() ->
+    RawBin = <<0, 255, 131, 10, 13>>,
+    B64 = base64:encode(RawBin),
+    ExpectedB64 = base64:encode(<<"exp-val">>),
+    PutMap = #{
+        <<"op">> => <<"put">>,
+        <<"key">> => <<"bot-direct:99">>,
+        <<"expected">> => #{
+            <<"kind">> => <<"grant">>,
+            <<"expires_at">> => 1800000000000,
+            <<"value_b64">> => ExpectedB64
+        },
+        <<"expires_at">> => 1800000060000,
+        <<"value_b64">> => B64
+    },
+    {ok, {expiring_grant, <<"tn-a">>, PutOp, 100}} =
+        decode_op(
+            <<"expiring_grant">>,
+            #{
+                <<"tenant">> => <<"tn-a">>, <<"operation">> => PutMap, <<"timeout_ms">> => 100
+            },
+            5000
+        ),
+    [
+        ?_assertEqual(
+            {put, <<"bot-direct:99">>, {grant, 1800000000000, <<"exp-val">>}, 1800000060000,
+                RawBin},
+            PutOp
+        ),
+        ?_assertEqual(
+            {ok, {expiring_grant, <<"tn-a">>, {read, <<"k1">>}, 100}},
+            decode_op(
+                <<"expiring_grant">>,
+                #{
+                    <<"tenant">> => <<"tn-a">>,
+                    <<"operation">> => #{<<"op">> => <<"read">>, <<"key">> => <<"k1">>},
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {ok, {expiring_grant, <<"tn-a">>, {put, <<"k1">>, missing, 1000, <<"v">>}, 100}},
+            decode_op(
+                <<"expiring_grant">>,
+                #{
+                    <<"tenant">> => <<"tn-a">>,
+                    <<"operation">> => #{
+                        <<"op">> => <<"put">>,
+                        <<"key">> => <<"k1">>,
+                        <<"expected">> => #{<<"kind">> => <<"missing">>},
+                        <<"expires_at">> => 1000,
+                        <<"value_b64">> => base64:encode(<<"v">>)
+                    },
+                    <<"timeout_ms">> => 100
+                },
+                5000
+            )
+        ),
+        %% 非法 base64、超长 value（>256）均拒绝
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"expiring_grant">>,
+                #{
+                    <<"tenant">> => <<"tn-a">>,
+                    <<"operation">> => PutMap#{<<"value_b64">> => <<"not*base64">>}
+                },
+                5000
+            )
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(
+                <<"expiring_grant">>,
+                #{
+                    <<"tenant">> => <<"tn-a">>,
+                    <<"operation">> => PutMap#{
+                        <<"value_b64">> => base64:encode(binary:copy(<<"x">>, 257))
+                    }
+                },
+                5000
+            )
+        ),
+        ?_assert(op_allowed(<<"backend">>, <<"expiring_grant">>, #{})),
+        ?_assertNot(op_allowed(<<"read_only">>, <<"expiring_grant">>, #{}))
+    ].
+
+take_line_bounded_test_() ->
+    [
+        ?_assertEqual(
+            {ok, <<"abc">>, <<"def\n">>}, imboy_journal_transport:take_line(<<"abc\ndef\n">>, 10)
+        ),
+        ?_assertEqual(need_more, imboy_journal_transport:take_line(<<"abc">>, 10)),
+        ?_assertEqual({ok, <<"12345">>, <<>>}, imboy_journal_transport:take_line(<<"12345\n">>, 6)),
+        ?_assertEqual(too_large, imboy_journal_transport:take_line(<<"12345\n">>, 5)),
+        ?_assertEqual(too_large, imboy_journal_transport:take_line(<<"1234567890">>, 5)),
+        ?_assertEqual(need_more, imboy_journal_transport:take_line(<<"12345">>, 5))
+    ].
+
+check_global_rate_cross_connection_budget_test_() ->
+    RoleA = <<"test-global-role-alpha-w8">>,
+    RoleB = <<"test-global-role-beta-w8">>,
+    application:set_env(imboy_journal, transport_global_rate_limit, #{
+        window_ms => 60000, max_requests => 3
+    }),
+    try
+        %% 不传连接级 Buckets：两次独立调用代表两条不同连接，共享同一预算。
+        A1 = imboy_journal_transport:check_global_rate(RoleA, #{}),
+        A2 = imboy_journal_transport:check_global_rate(RoleA, #{}),
+        A3 = imboy_journal_transport:check_global_rate(RoleA, #{}),
+        A4 = imboy_journal_transport:check_global_rate(RoleA, #{}),
+        B1 = imboy_journal_transport:check_global_rate(RoleB, #{}),
+        application:set_env(imboy_journal, transport_global_rate_limit, #{
+            window_ms => 60000, max_requests => infinity
+        }),
+        A5 = imboy_journal_transport:check_global_rate(RoleA, #{}),
+        [
+            ?_assertEqual(allow, A1),
+            ?_assertEqual(allow, A2),
+            ?_assertEqual(allow, A3),
+            ?_assertMatch({deny, Retry} when Retry > 0, A4),
+            ?_assertEqual(allow, B1),
+            ?_assertEqual(allow, A5)
+        ]
+    after
+        application:unset_env(imboy_journal, transport_global_rate_limit)
+    end.
+
+encode_reply_line_size_cap_test_() ->
+    Big = binary:copy(<<"x">>, 4096),
+    Line = imboy_journal_transport:encode_reply_line(
+        #{v => 1, req => <<"req-big-1">>, ok => true, result => #{<<"payload">> => Big}}, 1024
+    ),
+    Decoded = json:decode(Line),
+    Small = imboy_journal_transport:encode_reply_line(
+        #{v => 1, req => <<"req-small-1">>, ok => true, result => ok}, 1024
+    ),
+    SmallDecoded = json:decode(Small),
+    [
+        ?_assert(byte_size(Line) < 256),
+        ?_assertEqual(false, maps:get(<<"ok">>, Decoded)),
+        ?_assertEqual(<<"response_too_large">>, maps:get(<<"error">>, Decoded)),
+        ?_assertEqual(true, maps:get(<<"result_unknown">>, Decoded)),
+        ?_assertEqual(<<"req-big-1">>, maps:get(<<"req">>, Decoded)),
+        ?_assertEqual(true, maps:get(<<"ok">>, SmallDecoded)),
+        ?_assertEqual(<<"ok">>, maps:get(<<"result">>, SmallDecoded))
+    ].

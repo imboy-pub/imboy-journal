@@ -96,14 +96,25 @@ and source-position reads are all on the wire.
 ]).
 
 -ifdef(TEST).
--export([build_ssl_opts/1, jsonable/1, dispatch/3]).
+-export([
+    build_ssl_opts/1,
+    jsonable/1,
+    dispatch/3,
+    check_global_rate/2,
+    take_line/2,
+    encode_reply_line/2
+]).
 -endif.
 
 -define(PROTOCOL_VERSION, 1).
 -define(DEFAULT_MAX_REQUEST_BYTES, 1048576).
+-define(DEFAULT_MAX_RESPONSE_BYTES, 8388608).
 -define(DEFAULT_DEADLINE_MAX_MS, 5000).
 -define(DEFAULT_RATE_WINDOW_MS, 1000).
 -define(DEFAULT_RATE_MAX_REQUESTS, 100).
+-define(DEFAULT_GLOBAL_RATE_WINDOW_MS, 1000).
+-define(DEFAULT_GLOBAL_RATE_MAX_REQUESTS, 2000).
+-define(GLOBAL_RATE_TABLE, imboy_journal_transport_global_rate).
 -define(HANDSHAKE_TIMEOUT_MS, 5000).
 -define(MAX_PAGE_LIMIT, 200).
 %% facade c2c_replay_refs guard: Limit =< 64.
@@ -144,7 +155,10 @@ and source-position reads are all on the wire.
     <<"scheduled_recipient_holds">>,
     <<"group_member_status">>,
     <<"append_group_action">>,
-    <<"group_action_recipients">>
+    <<"group_action_recipients">>,
+    <<"set_lease_fence">>,
+    <<"partition_owner">>,
+    <<"expiring_grant">>
 ]).
 
 %% 内置只读诊断角色：仅放行不推进写状态/切区/租约/提醒变更的只读与校验 op。
@@ -194,6 +208,7 @@ start_link() ->
 init([]) ->
     process_flag(trap_exit, true),
     {ok, Config} = transport_config(),
+    _ = ensure_global_rate_table(),
     SslOpts = build_ssl_opts(Config),
     Port = maps:get(port, Config),
     case ssl:listen(Port, SslOpts) of
@@ -287,7 +302,7 @@ serve_connection1(Socket, Config) ->
         {ok, Conn} ->
             case peer_role(Conn, Config) of
                 {ok, Role} ->
-                    serve_loop(Conn, Config, Role, #{});
+                    serve_loop(Conn, Config, Role, #{}, <<>>);
                 {error, Code} ->
                     reply_raw(Conn, #{
                         v => ?PROTOCOL_VERSION,
@@ -304,17 +319,24 @@ serve_connection1(Socket, Config) ->
     end.
 
 %% 限流窗口状态（Buckets）必须贯穿 serve_loop 递归，否则固定窗口计数每
-%% 请求清零、deny 分支不可达（review R1）。窗口按连接计；跨连接的全局
-%% per-role 预算是 A2 项。
-%% Rate-limit bucket state must thread through the serve_loop recursion or
-%% the fixed-window counter resets every request and the deny branch is
-%% unreachable (review R1). The window is per connection; a global per-role
-%% budget across connections is an A2 item.
-serve_loop(Conn, Config, Role, Buckets) ->
-    MaxBytes = maps:get(max_request_bytes, Config, ?DEFAULT_MAX_REQUEST_BYTES),
-    case request_line(Conn, MaxBytes) of
-        {ok, Line} ->
-            {Verdict, NextBuckets} = check_rate(Role, Buckets, Config),
+%% 请求清零、deny 分支不可达（review R1）。先在单连接预算检查，再查跨连接
+%% 共享的 ETS 全局 per-role 预算，任一超限即拒绝且执行前拦截。
+%% Rate-limit bucket state must thread through serve_loop recursion. The
+%% per-connection budget is checked first, then the cross-connection global
+%% per-role budget in ETS; either limit rejects before the op executes.
+serve_loop(Conn, Config, Role, Buckets, Buf) ->
+    MaxBytes = erlang:max(1024, maps:get(max_request_bytes, Config, ?DEFAULT_MAX_REQUEST_BYTES)),
+    MaxRespBytes = erlang:max(
+        1024, maps:get(max_response_bytes, Config, ?DEFAULT_MAX_RESPONSE_BYTES)
+    ),
+    case request_line(Conn, Buf, MaxBytes) of
+        {ok, Line, RestBuf} ->
+            {LocalVerdict, NextBuckets} = check_rate(Role, Buckets, Config),
+            Verdict =
+                case LocalVerdict of
+                    allow -> check_global_rate(Role, Config);
+                    {deny, _} = Deny -> Deny
+                end,
             Response =
                 case Verdict of
                     allow ->
@@ -329,42 +351,61 @@ serve_loop(Conn, Config, Role, Buckets) ->
                             retry_after_ms => RetryAfterMs
                         }
                 end,
-            reply_raw(Conn, Response),
-            serve_loop(Conn, Config, Role, NextBuckets);
+            reply_raw(Conn, Response, MaxRespBytes),
+            serve_loop(Conn, Config, Role, NextBuckets, RestBuf);
         {error, too_large} ->
-            reply_raw(Conn, #{
-                v => ?PROTOCOL_VERSION,
-                req => <<>>,
-                ok => false,
-                error => <<"too_large">>,
-                result_unknown => false
-            }),
+            reply_raw(
+                Conn,
+                #{
+                    v => ?PROTOCOL_VERSION,
+                    req => <<>>,
+                    ok => false,
+                    error => <<"too_large">>,
+                    result_unknown => false
+                },
+                MaxRespBytes
+            ),
             ssl:close(Conn);
         {error, _Other} ->
             ssl:close(Conn)
     end.
 
-%% 行读前提 / Line-read precondition: 套接字必须 {active, false} —— ssl 的
-%% passive recv 在 active=/=false 时一律 {error, einval}
-%% （ssl_gen_statem handle_call {recv,...}）。行帧交给 {packet, line}：
-%% recv(S, 0, T) 返回完整一行，"发一行等一回"的交互永不因成块读饿死。
-%% 超长行在整行收完后才被 too_large 拒绝（loopback+mTLS 白名单对端是
-%% 已信后端，行级内存上界在 A2 用 {packet_size}/分块读收紧）。
-%% The socket must be {active, false} — ssl passive recv answers einval
-%% whenever active =/= false (ssl_gen_statem handle_call {recv,...}). Line
-%% framing is delegated to {packet, line}: recv(S, 0, T) returns one whole
-%% line, so a send-one-line-then-wait caller is never starved. Oversized
-%% lines are refused only after the full line has been read (loopback +
-%% mTLS role map means the peer is the trusted backend; a hard line cap is
-%% an A2 hardening item).
-request_line(Conn, MaxBytes) ->
-    case ssl:recv(Conn, 0, ?HANDSHAKE_TIMEOUT_MS) of
-        {ok, Line} when is_binary(Line), byte_size(Line) =< MaxBytes ->
-            {ok, Line};
-        {ok, _TooBig} ->
+%% 行读前提：套接字 {active, false} 且 {packet, raw}。在自有缓冲区里增量找
+%% 换行符，未遇换行累计字节一旦超过 MaxBytes 立即拒绝（不再像 packet=line
+%% 那样先把整行无界读进内存）。缓冲跨请求保留以支持同帧多行流水请求。
+%% Socket is {active, false} and {packet, raw}: scan our own bounded buffer
+%% incrementally and reject as soon as buffered bytes without a newline
+%% exceed MaxBytes. Leftover bytes are threaded to the next request.
+request_line(Conn, Buf, MaxBytes) ->
+    case take_line(Buf, MaxBytes) of
+        {ok, Line, Rest} ->
+            {ok, Line, Rest};
+        too_large ->
             {error, too_large};
-        {error, Reason} ->
-            {error, Reason}
+        need_more ->
+            case ssl:recv(Conn, 0, ?HANDSHAKE_TIMEOUT_MS) of
+                {ok, Chunk} when is_binary(Chunk), byte_size(Chunk) > 0 ->
+                    request_line(Conn, <<Buf/binary, Chunk/binary>>, MaxBytes);
+                {ok, <<>>} ->
+                    {error, closed};
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end.
+
+take_line(Buf, MaxBytes) ->
+    case binary:match(Buf, <<"\n">>) of
+        {Pos, _} when Pos + 1 =< MaxBytes ->
+            <<Line:Pos/binary, _Nl:1/binary, Rest/binary>> = Buf,
+            {ok, Line, Rest};
+        {_Pos, _} ->
+            %% 首行（含换行符）已超 MaxBytes —— 立即拒绝，不再继续读。
+            too_large;
+        nomatch ->
+            case byte_size(Buf) > MaxBytes of
+                true -> too_large;
+                false -> need_more
+            end
     end.
 
 request_id(Line) ->
@@ -376,26 +417,58 @@ request_id(Line) ->
     end.
 
 reply_raw(Conn, Map) ->
-    _ = ssl:send(Conn, [encode_reply_line(Map), <<"\n">>]),
+    reply_raw(Conn, Map, ?DEFAULT_MAX_RESPONSE_BYTES).
+
+reply_raw(Conn, Map, MaxRespBytes) ->
+    _ = ssl:send(Conn, [encode_reply_line(Map, MaxRespBytes), <<"\n">>]),
     ok.
 
-%% 回包编码兜底：任何未预料的不可编码 term 都不能让 TLS handler 进程崩溃
-%% 并断开共享连接（断连会把在途 projector 轮询全部拖入 disconnected）。
-%% Encode boundary backstop: an unencodable reply must degrade to a structured
-%% error line instead of crashing the connection handler and dropping the
-%% shared mTLS link.
-encode_reply_line(Map) ->
-    try
-        iolist_to_binary(json:encode(Map))
-    catch
-        _:_ ->
-            ReqId =
-                case maps:get(req, Map, undefined) of
-                    R when is_binary(R) -> R;
-                    _ -> <<>>
-                end,
-            iolist_to_binary(json:encode(failure(ReqId, <<"response_encode_failed">>)))
+%% 回包编码兜底与响应行尺寸硬上限：任何未预料的不可编码 term 或超大响应都
+%% 不能崩掉连接进程或把超大帧塞进共享链路。response_too_large 发生在 op
+%% 已执行之后，必须标 result_unknown=true（客户端按 timeout/未知结果处理，
+%% 绝不误判为未提交）。
+%% Encode boundary backstop and hard response line cap. response_too_large
+%% is emitted after the op ran, so it carries result_unknown=true and the
+%% client settles it as unknown outcome rather than not-committed.
+encode_reply_line(Map, MaxRespBytes) ->
+    Bin =
+        try
+            iolist_to_binary(json:encode(Map))
+        catch
+            _:_ ->
+                iolist_to_binary(
+                    json:encode(
+                        response_failure(
+                            Map,
+                            <<"response_encode_failed">>,
+                            false
+                        )
+                    )
+                )
+        end,
+    Limit = erlang:max(1024, MaxRespBytes),
+    case byte_size(Bin) =< Limit of
+        true ->
+            Bin;
+        false ->
+            iolist_to_binary(
+                json:encode(response_failure(Map, <<"response_too_large">>, true))
+            )
     end.
+
+response_failure(Map, Code, ResultUnknown) ->
+    ReqId =
+        case maps:get(req, Map, undefined) of
+            R when is_binary(R) -> R;
+            _ -> <<>>
+        end,
+    #{
+        v => ?PROTOCOL_VERSION,
+        req => ReqId,
+        ok => false,
+        error => Code,
+        result_unknown => ResultUnknown
+    }.
 
 peer_role(Conn, Config) ->
     case ssl:peercert(Conn) of
@@ -463,6 +536,70 @@ prune(Buckets, Now, StaleMs) when map_size(Buckets) > 64 ->
     maps:filter(fun(_, {Start, _}) -> Now - Start =< StaleMs end, Buckets);
 prune(Buckets, _Now, _StaleMs) ->
     Buckets.
+
+%% ===================================================================
+%% Cross-connection global per-role rate budget (ETS fixed window)
+%% ===================================================================
+
+%% 固定窗口键 {Role, WindowIndex}，用 ets:update_counter 原子递增，无需跨
+%% 进程锁。表由长生命周期的 transport listener gen_server 在 init 创建并
+%% 持有（连接进程退出不影响表存活）；单测直接调用时惰性兜底创建。
+%% Fixed-window keys {Role, WindowIndex} are incremented atomically via
+%% ets:update_counter. The table is owned by the long-lived listener
+%% gen_server (created in init/1); lazy creation here only backstops tests.
+-spec check_global_rate(binary(), map()) -> allow | {deny, pos_integer()}.
+check_global_rate(Role, _Config) when is_binary(Role) ->
+    Limit = application:get_env(imboy_journal, transport_global_rate_limit, #{}),
+    WindowMs = maps:get(window_ms, Limit, ?DEFAULT_GLOBAL_RATE_WINDOW_MS),
+    Max = maps:get(max_requests, Limit, ?DEFAULT_GLOBAL_RATE_MAX_REQUESTS),
+    case Max of
+        infinity ->
+            allow;
+        _ when is_integer(Max), Max >= 0, is_integer(WindowMs), WindowMs > 0 ->
+            Now = erlang:monotonic_time(millisecond),
+            BucketIdx = Now div WindowMs,
+            IntoWindow = Now - BucketIdx * WindowMs,
+            Tab = ensure_global_rate_table(),
+            Key = {Role, BucketIdx},
+            Count = ets:update_counter(Tab, Key, {2, 1}, {Key, 0}),
+            case Count of
+                1 -> prune_global_buckets(Tab, Role, BucketIdx);
+                _ -> ok
+            end,
+            case Count =< Max of
+                true -> allow;
+                false -> {deny, erlang:max(1, WindowMs - IntoWindow + 1)}
+            end;
+        _ ->
+            %% 非法限流配置 fail-closed，与连接内 check_rate 一致。
+            {deny, ?DEFAULT_GLOBAL_RATE_WINDOW_MS}
+    end;
+check_global_rate(_, _Config) ->
+    {deny, ?DEFAULT_GLOBAL_RATE_WINDOW_MS}.
+
+prune_global_buckets(Tab, Role, BucketIdx) ->
+    _ = ets:select_delete(Tab, [
+        {{{Role, '$1'}, '$2'}, [{'<', '$1', BucketIdx - 1}], [true]}
+    ]),
+    ok.
+
+ensure_global_rate_table() ->
+    case ets:whereis(?GLOBAL_RATE_TABLE) of
+        undefined ->
+            try
+                ets:new(?GLOBAL_RATE_TABLE, [
+                    named_table,
+                    public,
+                    set,
+                    {read_concurrency, true},
+                    {write_concurrency, true}
+                ])
+            catch
+                error:badarg -> ?GLOBAL_RATE_TABLE
+            end;
+        _Tid ->
+            ?GLOBAL_RATE_TABLE
+    end.
 
 %% ===================================================================
 %% Request parsing and dispatch
@@ -956,8 +1093,139 @@ decode_op(<<"group_action_recipients">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"set_lease_fence">>, Args, DeadlineMax) ->
+    Version = strict_int_arg(Args, <<"version">>),
+    Status = lease_status_arg(maps:get(<<"status">>, Args, undefined)),
+    case lease_key_arg(maps:get(<<"key">>, Args, undefined)) of
+        {ok, Key} when
+            is_integer(Version), Version > 0, Status =/= invalid
+        ->
+            case imboy_journal_lease:valid_control(Key, Version, Status) of
+                true ->
+                    {ok, {set_lease_fence, Key, Version, Status, deadline_arg(Args, DeadlineMax)}};
+                false ->
+                    {error, <<"bad_request">>}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"partition_owner">>, Args, DeadlineMax) ->
+    Partition = maps:get(<<"partition_key">>, Args, undefined),
+    case
+        is_binary(Partition) andalso byte_size(Partition) > 0 andalso byte_size(Partition) =< 256
+    of
+        true ->
+            {ok, {partition_owner, Partition, deadline_arg(Args, DeadlineMax)}};
+        false ->
+            {error, <<"bad_request">>}
+    end;
+decode_op(<<"expiring_grant">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    case expiring_operation_arg(maps:get(<<"operation">>, Args, undefined)) of
+        {ok, Operation} when is_binary(Tenant), byte_size(Tenant) > 0, byte_size(Tenant) =< 128 ->
+            {ok, {expiring_grant, Tenant, Operation, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
+
+lease_status_arg(<<"active">>) -> active;
+lease_status_arg(<<"revoked">>) -> revoked;
+lease_status_arg(_) -> invalid.
+
+lease_key_arg(M) when is_map(M) ->
+    Tenant = maps:get(<<"tenant">>, M, undefined),
+    User = maps:get(<<"user">>, M, undefined),
+    case maps:get(<<"kind">>, M, undefined) of
+        <<"user">> ->
+            {ok, {user, Tenant, User}};
+        Kind when Kind =:= <<"session">>; Kind =:= <<"device">> ->
+            Id = maps:get(<<"id">>, M, undefined),
+            KindAtom =
+                case Kind of
+                    <<"session">> -> session;
+                    _ -> device
+                end,
+            {ok, {KindAtom, Tenant, User, Id}};
+        <<"relation">> ->
+            Peer = maps:get(<<"peer">>, M, undefined),
+            {ok, {relation, Tenant, User, Peer}};
+        _ ->
+            error
+    end;
+lease_key_arg(_) ->
+    error.
+
+expiring_operation_arg(M) when is_map(M) ->
+    case maps:get(<<"op">>, M, undefined) of
+        <<"read">> ->
+            Key = maps:get(<<"key">>, M, undefined),
+            case valid_grant_bin(Key) of
+                true -> {ok, {read, Key}};
+                false -> error
+            end;
+        <<"put">> ->
+            Key = maps:get(<<"key">>, M, undefined),
+            Expires = maps:get(<<"expires_at">>, M, undefined),
+            ExpiresOk = is_integer(Expires) andalso Expires > 0 andalso Expires < (1 bsl 63),
+            case
+                {
+                    valid_grant_bin(Key),
+                    ExpiresOk,
+                    grant_expected_arg(maps:get(<<"expected">>, M, undefined)),
+                    b64_decode_arg(maps:get(<<"value_b64">>, M, undefined))
+                }
+            of
+                {true, true, {ok, Expected}, {ok, Value}} when byte_size(Value) =< 256 ->
+                    case expected_within_limit(Expected, 256) of
+                        true -> {ok, {put, Key, Expected, Expires, Value}};
+                        false -> error
+                    end;
+                _ ->
+                    error
+            end;
+        _ ->
+            error
+    end;
+expiring_operation_arg(_) ->
+    error.
+
+grant_expected_arg(M) when is_map(M) ->
+    case maps:get(<<"kind">>, M, undefined) of
+        <<"missing">> ->
+            {ok, missing};
+        <<"grant">> ->
+            Expires = maps:get(<<"expires_at">>, M, undefined),
+            case b64_decode_arg(maps:get(<<"value_b64">>, M, undefined)) of
+                {ok, Value} when
+                    is_integer(Expires), Expires > 0, Expires < (1 bsl 63), byte_size(Value) =< 256
+                ->
+                    {ok, {grant, Expires, Value}};
+                _ ->
+                    error
+            end;
+        _ ->
+            error
+    end;
+grant_expected_arg(_) ->
+    error.
+
+expected_within_limit(missing, _Limit) -> true;
+expected_within_limit({grant, _E, V}, Limit) -> byte_size(V) > 0 andalso byte_size(V) =< Limit.
+
+valid_grant_bin(B) ->
+    is_binary(B) andalso byte_size(B) > 0 andalso byte_size(B) =< 256.
+
+b64_decode_arg(B) when is_binary(B) ->
+    try base64:decode(B) of
+        Bin when is_binary(Bin) -> {ok, Bin};
+        _ -> error
+    catch
+        _:_ -> error
+    end;
+b64_decode_arg(_) ->
+    error.
 
 valid_bounded_bin(B, Max) ->
     is_binary(B) andalso byte_size(B) > 0 andalso byte_size(B) =< Max.
@@ -1790,6 +2058,12 @@ execute({append_group_action, Group, Epoch, Request, Proof, Timeout}) ->
     imboy_journal:append_group_action(Group, Epoch, Request, Proof, Timeout);
 execute({group_action_recipients, Group, Epoch, Proof, Timeout}) ->
     imboy_journal:group_action_recipients(Group, Epoch, Proof, Timeout);
+execute({set_lease_fence, Key, Version, Status, Timeout}) ->
+    imboy_journal:set_lease_fence(Key, Version, Status, Timeout);
+execute({partition_owner, Partition, Timeout}) ->
+    imboy_journal:partition_owner(Partition, Timeout);
+execute({expiring_grant, Tenant, Operation, Timeout}) ->
+    imboy_journal:expiring_grant(Tenant, Operation, Timeout);
 execute({append_c2c_mutation, Epoch, Request, Proof, Timeout}) ->
     imboy_journal:append_c2c_mutation(Epoch, Request, Proof, Timeout);
 execute({c2c_mutation_accepted_at, EventId, Timeout}) ->
@@ -1884,9 +2158,9 @@ build_ssl_opts(Config) ->
         %% 硬性前提：若未将 active 设为 false，ssl passive recv 总是返回 einval。
         %% 强制前提：当未将 active 设为 false 时，ssl passive recv 总是返回 einval。
         {active, false},
-        %% 行帧交给 packet=line：recv(S, 0, T) 返回完整一行。
-        %% 行分帧由 packet=line 完成：recv(S, 0, T) 返回一行。
-        {packet, line},
+        %% raw 模式由 request_line/take_line 自有有界缓冲按 \n 分帧，
+        %% 在读到换行前即强制行尺寸硬上限。
+        {packet, raw},
         {mode, binary},
         {nodelay, true}
     ].
