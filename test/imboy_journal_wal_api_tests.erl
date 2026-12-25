@@ -61,6 +61,7 @@ wal_machine_is_available_through_public_api() ->
         {CS, CSAck} = cs_receipt_before_restart(),
         Widget = widget_before_restart(),
         owner_before_restart(),
+        SessionLeased = session_leased_before_restart(),
         stop_supervisor(Sup1),
         ok = ra_system:stop(SystemName),
 
@@ -70,6 +71,7 @@ wal_machine_is_available_through_public_api() ->
             imboy_journal:checkpoint_position(<<"pg_projector">>, <<"conversation-1">>),
         {ok, {ok, duplicate, <<"api-event-1">>, <<"conversation-1">>, 1}, _} = imboy_journal:append(Event),
         owner_after_restart(),
+        session_leased_after_restart(SessionLeased),
         verify_fenced_receipt(Compact),
         fenced_progress_after_restart(Compact),
         verify_cs_receipt(CS),
@@ -343,6 +345,48 @@ rtc_append_before_restart() ->
     Stored = Event#{partition_seq => 1},
     {ok, {ok, [Stored]}, _} = imboy_journal:read_partition(Partition, 1, 5000),
     Stored.
+
+session_leased_before_restart() ->
+    T = <<"tenant-SL">>,
+    U = 401,
+    D = <<"D-SL">>,
+    Sess = <<"S-SL">>,
+    Identity = #{tenant => T, actor => U, device => D, session => Sess},
+    {ok, {ok, _}, _} = imboy_journal:ensure_lease_versions(session, Identity, 5000),
+    {ok, {ok, Versions}, _} = imboy_journal:current_lease_versions(session, Identity, 5000),
+    Now = erlang:system_time(millisecond),
+    Proof = Identity#{
+        aud => session, versions => Versions, issued_at_ms => Now, expires_at_ms => Now + 60000
+    },
+    Part = <<"devack:401:D-SL">>,
+    EId = <<"devack:401:4:D-SL:c2c:401:402:1">>,
+    DE = #{
+        event_id => EId,
+        idempotency_key => EId,
+        partition_key => Part,
+        schema_version => 1,
+        event_type => <<"sync.device_ack.v1">>,
+        producer_id => <<"device_ack_service">>,
+        payload => <<"{\"applied_seq\":1}">>
+    },
+    {ok, {ok, committed, EId, Part, 1}, _} =
+        imboy_journal:append_if_session_lease(Proof, DE, 5000),
+    %% read_partition_page decodes the WAL command back into the exact event.
+    {ok, {ok, [PageE]}, _} = imboy_journal:read_partition_page(Part, 1, 10, 5000),
+    ?assertEqual(DE#{partition_seq => 1}, PageE),
+    %% Fence revocation blocks new writes but recovers committed idempotent retries.
+    {ok, ok, _} = imboy_journal:set_lease_fence({device, T, U, D}, 2, revoked, 5000),
+    DE2 = DE#{event_id => <<"devack:401:new">>, idempotency_key => <<"devack:401:new">>},
+    {ok, {error, lease_fence_mismatch}, _} =
+        imboy_journal:append_if_session_lease(Proof, DE2, 5000),
+    {ok, {ok, duplicate, EId, Part, 1}, _} =
+        imboy_journal:append_if_session_lease(Proof, DE, 5000),
+    #{partition => Part, event => DE#{partition_seq => 1}}.
+
+session_leased_after_restart(#{partition := Part, event := Expected}) ->
+    {ok, {ok, [PageE]}, _} = imboy_journal:read_partition_page(Part, 1, 10, 5000),
+    ?assertEqual(Expected, PageE),
+    ok.
 
 lease_append_uses_ra_admission_time() ->
     P = <<"c2c:101:202">>, T = <<"tenant-A">>, D = <<"D1">>, Session = <<"S1">>,

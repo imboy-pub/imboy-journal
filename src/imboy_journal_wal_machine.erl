@@ -3926,6 +3926,12 @@ decode_append_commands(_Commands, _EventPositions) ->
 decode_append_commands([], [], Acc) ->
     {ok, lists:reverse(Acc)};
 decode_append_commands(
+    [{append_if_session_lease, _Proof, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions],
+    Acc
+) ->
+    decode_append_commands(Commands, Positions, [unmarked_read_event(Event, Seq) | Acc]);
+decode_append_commands(
     [{append, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
     Acc
