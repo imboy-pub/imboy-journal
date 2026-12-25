@@ -962,6 +962,10 @@ decode_append_c2c_mutation_bad_request_refused_test_() ->
          || Args <- Cases
         ].
 
+%% 真实形态的 ETF payload（首字节 131 非 UTF-8，必然触发 jsonable 的 base64 分支）。
+c2c_mutation_raw_payload() ->
+    term_to_binary({read, lists:seq(1, 120)}).
+
 c2c_mutation_event() ->
     #{
         <<"event_id">> => <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
@@ -971,7 +975,7 @@ c2c_mutation_event() ->
         <<"schema_version">> => 1,
         <<"event_type">> => <<"message.c2c.mutation.v1">>,
         <<"producer_id">> => <<"51">>,
-        <<"payload">> => binary:copy(<<"p">>, 1200),
+        <<"payload_b64">> => base64:encode(c2c_mutation_raw_payload()),
         <<"accepted_at_ms">> => 1700000000123
     }.
 
@@ -980,19 +984,55 @@ decode_verify_and_positions_ok_test_() ->
     {ok, {verify_c2c_mutation, E1, _}} = decode_op(<<"verify_c2c_mutation">>, Args, 5000),
     {ok, {c2c_projected_read_source_positions, E2, _}} =
         decode_op(<<"c2c_projected_read_source_positions">>, Args, 5000),
+    Expected = #{
+        event_id => <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
+        idempotency_key => <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
+        partition_key => <<"c2cmut:51:56">>,
+        partition_seq => 2,
+        schema_version => 1,
+        event_type => <<"message.c2c.mutation.v1">>,
+        producer_id => <<"51">>,
+        payload => c2c_mutation_raw_payload(),
+        accepted_at_ms => 1700000000123
+    },
     [
-        ?_assertEqual(c2c_mutation_event(), to_wire_map(E1)),
+        ?_assertEqual(Expected, E1),
         ?_assertEqual(E1, E2),
-        %% ETF payload 超过 bin_arg 的 512 上限也不能被截断
-        ?_assertEqual(1200, byte_size(maps:get(payload, E1)))
+        %% ETF payload（非 UTF-8 首字节 131）解码后逐字节一致且不受 bin_arg 512 限制
+        ?_assert(c2c_mutation_raw_payload() =:= maps:get(payload, E1))
     ].
 
-%% 辅助：把 atom 键事件转回 binary 键 map 便于比较
-to_wire_map(Event) ->
-    maps:from_list([
-        {atom_to_binary(K, utf8), V}
-     || {K, V} <- maps:to_list(Event)
-    ]).
+%% 回包含 ETF 二进制 payload（如 read_partition_page 读回 c2cmut: 事件）时，
+%% jsonable + json:encode 不得崩溃，且非 UTF-8 binary 以 $et_b64 标记承载、UTF-8
+%% 文本 binary 保持字符串不变；编码失败时 encode_reply_line 兜底为错误行不抛异常。
+non_utf8_payload_jsonable_encodes_and_tags_test() ->
+    Raw = term_to_binary({hello, <<0, 255, 131>>}),
+    Encoded = iolist_to_binary(
+        json:encode(#{
+            v => 1,
+            req => <<"r-b64">>,
+            ok => true,
+            result => imboy_journal_transport:jsonable(
+                {ok, #{payload => Raw, note => <<"ok-utf8">>}}
+            )
+        })
+    ),
+    Decoded = json:decode(Encoded),
+    ?assertMatch(
+        #{
+            <<"ok">> := true,
+            <<"result">> := [
+                <<"ok">>, #{<<"payload">> := #{<<"$et_b64">> := _}, <<"note">> := <<"ok-utf8">>}
+            ]
+        },
+        Decoded
+    ),
+    [_, #{<<"payload">> := #{<<"$et_b64">> := B64}}] = maps:get(<<"result">>, Decoded),
+    ?assertEqual(Raw, base64:decode(B64)),
+    ?assertEqual(
+        <<"{\"ok\":true,\"tag\":\"ok\"}">>,
+        iolist_to_binary(json:encode(#{ok => true, tag => <<"ok">>}))
+    ).
 
 c2c_mutation_event_bad_shape_refused_test_() ->
     Args0 = #{<<"event">> => c2c_mutation_event()},
@@ -1004,7 +1044,9 @@ c2c_mutation_event_bad_shape_refused_test_() ->
         Args0#{<<"event">> => E0#{<<"partition_seq">> => 0}},
         Args0#{<<"event">> => maps:remove(<<"producer_id">>, E0)},
         Args0#{<<"event">> => E0#{<<"request_time_ms">> => 0}},
-        #{<<"event">> => maps:remove(<<"payload">>, E0)}
+        #{<<"event">> => maps:remove(<<"payload_b64">>, E0)},
+        Args0#{<<"event">> => E0#{<<"payload_b64">> => <<"!!!not-base64!!!">>}},
+        Args0#{<<"event">> => E0#{<<"payload_b64">> => <<>>}}
     ],
     lists:map(
         fun(Args) ->

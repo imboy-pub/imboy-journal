@@ -89,7 +89,7 @@ and source-position reads are all on the wire.
 -export([parse_request/1, decode_op/3, role_for_cert/2, check_rate/3, child_spec/1]).
 
 -ifdef(TEST).
--export([build_ssl_opts/1]).
+-export([build_ssl_opts/1, jsonable/1]).
 -endif.
 
 -define(PROTOCOL_VERSION, 1).
@@ -343,8 +343,26 @@ request_id(Line) ->
     end.
 
 reply_raw(Conn, Map) ->
-    _ = ssl:send(Conn, [json:encode(Map), <<"\n">>]),
+    _ = ssl:send(Conn, [encode_reply_line(Map), <<"\n">>]),
     ok.
+
+%% 回包编码兜底：任何未预料的不可编码 term 都不能让 TLS handler 进程崩溃
+%% 并断开共享连接（断连会把在途 projector 轮询全部拖入 disconnected）。
+%% Encode boundary backstop: an unencodable reply must degrade to a structured
+%% error line instead of crashing the connection handler and dropping the
+%% shared mTLS link.
+encode_reply_line(Map) ->
+    try
+        iolist_to_binary(json:encode(Map))
+    catch
+        _:_ ->
+            ReqId =
+                case maps:get(req, Map, undefined) of
+                    R when is_binary(R) -> R;
+                    _ -> <<>>
+                end,
+            iolist_to_binary(json:encode(failure(ReqId, <<"response_encode_failed">>)))
+    end.
 
 peer_role(Conn, Config) ->
     case ssl:peercert(Conn) of
@@ -1081,13 +1099,31 @@ content_bin_arg(R) ->
 %% 机器哈希 = term_to_binary(maps:remove([partition_seq, accepted_at_ms], Event))，
 %% 因此除这两个元数据键外还必须带上 partition_seq、accepted_at_ms 和全部原始
 %% 事件字段（含可选 request_time_ms）——少一个键哈希即不符。payload 是 ETF
-%% （read 批可达数 KB），不能用 bin_arg 的 512 上限。
+%% （非 UTF-8 二进制，read 批可达数 KB），wire 上走显式 payload_b64（base64
+%% 纯 ASCII），这里解码还原为原始 ETF binary，不用 bin_arg 的 512 上限。
 %% Event rebuild for verify_c2c_mutation / c2c_projected_read_source_positions:
 %% the machine digest is term_to_binary(maps:without([partition_seq, accepted_at_ms], Event)),
 %% so besides partition_seq and accepted_at_ms every original event field must
 %% be present (optional request_time_ms included when present) or the digest
-%% mismatches. payload is ETF (read batches can reach kilobytes) and cannot go
-%% through bin_arg's 512 cap.
+%% mismatches. payload is ETF (non-UTF-8, up to kilobytes), so it crosses the
+%% wire as payload_b64 and is decoded here back to exact bytes.
+%% payload_b64 解码：输入长度先按 max 预检，再验 base64 合法性与解码后上限；
+%% 非法一律返回 invalid（非 binary，使上层 WellFormed=false）。
+payload_b64_arg(E) ->
+    B64 = maps:get(<<"payload_b64">>, E, undefined),
+    MaxBytes = ?DEFAULT_MAX_REQUEST_BYTES,
+    case is_binary(B64) andalso byte_size(B64) =< ((MaxBytes * 4) div 3) + 16 of
+        true ->
+            try base64:decode(B64) of
+                D when is_binary(D), byte_size(D) =< MaxBytes -> D;
+                _ -> invalid
+            catch
+                _:_ -> invalid
+            end;
+        false ->
+            invalid
+    end.
+
 c2c_mutation_event_arg(Args) ->
     case maps:get(<<"event">>, Args, undefined) of
         E when is_map(E) ->
@@ -1096,7 +1132,7 @@ c2c_mutation_event_arg(Args) ->
             Partition = bin_arg(E, <<"partition_key">>),
             EventType = bin_arg(E, <<"event_type">>),
             Producer = bin_arg(E, <<"producer_id">>),
-            Payload = maps:get(<<"payload">>, E, undefined),
+            Payload = payload_b64_arg(E),
             Schema = non_neg_int_arg(E, <<"schema_version">>),
             Seq = strict_int_arg(E, <<"partition_seq">>),
             Accepted = strict_int_arg(E, <<"accepted_at_ms">>),
@@ -1105,7 +1141,8 @@ c2c_mutation_event_arg(Args) ->
                 byte_size(EventId) > 0 andalso byte_size(Idem) > 0 andalso
                     byte_size(Partition) > 0 andalso byte_size(EventType) > 0 andalso
                     byte_size(Producer) > 0 andalso
-                    is_binary(Payload) andalso byte_size(Payload) =< ?DEFAULT_MAX_REQUEST_BYTES andalso
+                    is_binary(Payload) andalso byte_size(Payload) > 0 andalso
+                    byte_size(Payload) =< ?DEFAULT_MAX_REQUEST_BYTES andalso
                     Schema > 0 andalso is_integer(Seq) andalso Seq > 0 andalso
                     is_integer(Accepted) andalso Accepted > 0 andalso RequestTime =/= invalid,
             case WellFormed of
@@ -1485,7 +1522,20 @@ failure(ReqId, Code) ->
     }.
 
 %% JSON-safety: stringify atoms/tuples; never crash on unexpected shapes.
-jsonable(T) when is_integer(T); is_binary(T); is_boolean(T) -> T;
+jsonable(T) when is_integer(T); is_boolean(T) -> T;
+%% ETF payload（如 c2cmut: 的 term_to_binary）含非 UTF-8 字节，直接交给
+%% json:encode 会抛 badarg；非合法 UTF-8 binary 统一包成 {"$et_b64": base64}
+%% 标记对象，客户端按该单键标记还原回原始二进制（UTF-8 文本 binary 保持
+%% 普通 JSON 字符串不变，线上契约对既有通道逐字节不变）。
+%% ETF payloads (e.g. c2cmut: term_to_binary) are not valid UTF-8 and crash
+%% json:encode; non-UTF-8 binaries travel as a {"$et_b64": base64} tag object
+%% that the backend codec restores byte-for-byte. UTF-8 binaries stay plain
+%% JSON strings (wire shape unchanged for existing text-payload channels).
+jsonable(B) when is_binary(B) ->
+    case is_utf8_binary(B) of
+        true -> B;
+        false -> #{<<"$et_b64">> => base64:encode(B)}
+    end;
 jsonable(null) ->
     null;
 jsonable(A) when is_atom(A) -> atom_to_binary(A, utf8);
@@ -1505,6 +1555,12 @@ jsonable_key(K) when is_atom(K) -> atom_to_binary(K, utf8);
 jsonable_key(K) when is_binary(K) -> K;
 jsonable_key(K) when is_integer(K) -> integer_to_binary(K);
 jsonable_key(_) -> <<"key_unrepresentable">>.
+
+is_utf8_binary(B) ->
+    case unicode:characters_to_binary(B, utf8, utf8) of
+        U when is_binary(U) -> true;
+        _ -> false
+    end.
 
 %% ===================================================================
 %% TLS options and config
