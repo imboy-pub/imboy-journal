@@ -47,7 +47,9 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
   append_c2c_message_ack, append_device_ack, append_recipient,
-  append_c2c_action, append_c2c_revoke_edit, verify_recipient, get_event,
+  append_c2c_action, append_c2c_mutation, c2c_mutation_accepted_at,
+  verify_c2c_mutation, c2c_projected_read_source_positions,
+  verify_recipient, get_event,
   overview, list_partitions, partition_head, read_partition_page,
   checkpoint_position, checkpoint
 
@@ -63,13 +65,22 @@ append_recipient is a system-side type-restricted append (no user proof):
 the event derives server-side and the machine reserves the s2cnotice prefix
 against forgery through other paths.
 
-append_c2c_action / append_c2c_revoke_edit 是类型受限追加：分区
-act:{uid}:{peer}、确定性事件 id 与 message.c2c.action.v1 类型全部由
-imboy_journal_c2c_action 按会话 proof 身份在服务端重建。
-append_c2c_action / append_c2c_revoke_edit are type-restricted appends: the
-act:{uid}:{peer} partition, the deterministic event id and the
-message.c2c.action.v1 type are all rebuilt server-side by
-imboy_journal_c2c_action from the session proof identity.
+append_c2c_action 是类型受限追加：分区 act:{uid}:{peer}、确定性事件 id 与
+message.c2c.action.v1 类型由 imboy_journal_c2c_action 按会话 proof 身份重建。
+append_c2c_action is a type-restricted append: the act:{uid}:{peer}
+partition, the deterministic event id and the message.c2c.action.v1 type are
+rebuilt by imboy_journal_c2c_action from the session proof identity.
+
+append_c2c_mutation / c2c_mutation_accepted_at / verify_c2c_mutation /
+c2c_projected_read_source_positions 覆盖 C2C 撤回/编辑/已读的运行时耐久通道
+（c2cmut: 分区）：wire 只带 c2c_send proof 与 request 标量，事件由机器端按
+proof 派生并做租约授权，写、回执、投影校验、源位置读两侧齐全。
+append_c2c_mutation / c2c_mutation_accepted_at / verify_c2c_mutation /
+c2c_projected_read_source_positions cover the runtime durable C2C
+revoke/edit/read channel (c2cmut: partitions): the wire carries only the
+c2c_send proof and request scalars, the machine derives the event from the
+proof and authorizes the lease, and write, receipt, projection verification
+and source-position reads are all on the wire.
 """.
 -behaviour(gen_server).
 
@@ -107,7 +118,10 @@ imboy_journal_c2c_action from the session proof identity.
     <<"append_device_ack">>,
     <<"append_recipient">>,
     <<"append_c2c_action">>,
-    <<"append_c2c_revoke_edit">>,
+    <<"append_c2c_mutation">>,
+    <<"c2c_mutation_accepted_at">>,
+    <<"verify_c2c_mutation">>,
+    <<"c2c_projected_read_source_positions">>,
     <<"verify_recipient">>,
     <<"get_event">>,
     <<"overview">>,
@@ -679,24 +693,50 @@ decode_op(<<"append_c2c_action">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
-%% C2C revoke/edit 动作（类型受限追加）：同 append_c2c_action 的 proof 身份
-%% 派生；event id 为 act:{uid}:{peer}:{action}:{target_msg_id}，payload 固定
-%% 13 键（env/birth_source/protocol_version 是服务端常量）。
-%% C2C revoke/edit action (type-restricted append): same proof-identity
-%% derivation as append_c2c_action; the event id is
-%% act:{uid}:{peer}:{action}:{target_msg_id} and the payload has 13 fixed keys
-%% (env/birth_source/protocol_version are server-side constants).
-decode_op(<<"append_c2c_revoke_edit">>, Args, DeadlineMax) ->
-    case {proof_arg(session, Args), c2c_revoke_edit_scalars(Args)} of
-        {{ok, Proof}, {ok, Scalars}} ->
-            case imboy_journal_c2c_action:event(Proof, Scalars) of
-                {ok, Event} ->
-                    {ok, {append_c2c_revoke_edit, Event, deadline_arg(Args, DeadlineMax)}};
-                {error, _} ->
-                    {error, <<"bad_request">>}
-            end;
+%% C2C 撤回/编辑/已读耐久通道（proof-carrying，机器端派生+租约授权）：
+%% wire 只带 c2c_send proof（subject = 对端 peer）、cutover epoch 与 request
+%% 标量；事件由机器端 imboy_journal_c2c_mutation:event/3 按 proof 派生、机器
+%% 重新计算同一事件并校验租约围栏。通用 append/2 永不上 wire。
+%% C2C revoke/edit/read durable channel (proof-carrying, machine derivation +
+%% lease authorization): the wire carries only the c2c_send proof (subject =
+%% peer uid), the cutover epoch and request scalars; the machine derives the
+%% event via imboy_journal_c2c_mutation:event/3 from the proof, recomputes the
+%% same event and checks lease fences. Generic append/2 is never on the wire.
+decode_op(<<"append_c2c_mutation">>, Args, DeadlineMax) ->
+    case {proof_arg(c2c_send, Args), epoch_arg(Args), mutation_request_arg(Args)} of
+        {{ok, Proof}, {ok, Epoch}, {ok, Request}} ->
+            {ok, {append_c2c_mutation, Epoch, Request, Proof, deadline_arg(Args, DeadlineMax)}};
         _ ->
             {error, <<"bad_request">>}
+    end;
+%% 回执里判定的权威 accepted_at（后端 accepted/6 逐字使用）。
+%% The authoritative accepted_at echoed in the receipt (used verbatim by the
+%% backend's accepted/6).
+decode_op(<<"c2c_mutation_accepted_at">>, Args, DeadlineMax) ->
+    case bin_arg(Args, <<"event_id">>) of
+        <<"c2cmut:", _:64/binary>> = Id ->
+            {ok, {c2c_mutation_accepted_at, Id, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+%% 投影前机器一致校验（防投影伪造事件）——c2cmut: 投影链 verify 侧。
+%% Pre-projection machine-consistent verification (anti-forgery) — the verify
+%% side of the c2cmut: projection chain.
+decode_op(<<"verify_c2c_mutation">>, Args, DeadlineMax) ->
+    case c2c_mutation_event_arg(Args) of
+        {ok, Event} ->
+            {ok, {verify_c2c_mutation, Event, deadline_arg(Args, DeadlineMax)}};
+        {error, Code} ->
+            {error, Code}
+    end;
+%% read 类动作投影时回查源消息位置（决定是否可推进 read 处置）。
+%% Source-position lookup during read projection (governs read disposition).
+decode_op(<<"c2c_projected_read_source_positions">>, Args, DeadlineMax) ->
+    case c2c_mutation_event_arg(Args) of
+        {ok, Event} ->
+            {ok, {c2c_projected_read_source_positions, Event, deadline_arg(Args, DeadlineMax)}};
+        {error, Code} ->
+            {error, Code}
     end;
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
@@ -959,28 +999,146 @@ c2c_action_scalars(Args) ->
             {error, <<"bad_request">>}
     end.
 
-%% append_c2c_revoke_edit 的 wire 标量（payload map）：content 可到单请求上限，
-%% 不能走 bin_arg 的 512 上限。
-%% append_c2c_revoke_edit wire scalars (payload map): content may reach the
-%% per-request limit and cannot go through bin_arg's 512 cap.
-c2c_revoke_edit_scalars(Args) ->
-    case maps:get(<<"payload">>, Args, undefined) of
-        P when is_map(P) ->
-            {ok, #{
-                channel => revoke_edit,
-                wire_uid => strict_int_arg(P, <<"uid">>),
-                wire_did => bin_arg(P, <<"did">>),
-                peer => strict_int_arg(P, <<"peer">>),
-                action => bin_arg(P, <<"action">>),
-                target_msg_id => bin_arg(P, <<"target_msg_id">>),
-                request_msg_id => bin_arg(P, <<"request_msg_id">>),
-                target_created_at => strict_int_arg(P, <<"target_created_at">>),
-                birth_ms => strict_int_arg(P, <<"birth_ms">>),
-                judged_at => strict_int_arg(P, <<"judged_at">>),
-                content => content_arg(P)
-            }};
+%% append_c2c_mutation 的 request 标量：kind 映射为既有原子（不创建新原子），
+%% target 形状按 kind 分支（read 为列表、edit/revoke 为单目标 binary），content
+%% 上限对齐 imboy_journal_c2c_mutation 的 16384 字节。事件 id/分区/payload 不在
+%% wire 上——由机器端按 proof 与 epoch 派生。
+%% append_c2c_mutation request scalars: kind maps to existing atoms (no new
+%% atom creation), target shape branches on kind (list for read, single binary
+%% for edit/revoke), content is capped at imboy_journal_c2c_mutation's 16384
+%% bytes. The event id/partition/payload never come from the wire — the machine
+%% derives them from the proof and epoch.
+mutation_request_arg(Args) ->
+    case maps:get(<<"request">>, Args, undefined) of
+        R when is_map(R) ->
+            Kind = mutation_kind_arg(bin_arg(R, <<"kind">>)),
+            Target = mutation_target_arg(Kind, R),
+            RequestId = bin_arg(R, <<"request_id">>),
+            Content = content_bin_arg(R),
+            ValidTarget =
+                case Kind of
+                    read ->
+                        is_list(Target) andalso Target =/= [] andalso
+                            length(Target) =< 64 andalso
+                            lists:all(
+                                fun(T) ->
+                                    is_binary(T) andalso byte_size(T) > 0 andalso byte_size(T) =< 40
+                                end,
+                                Target
+                            );
+                    _ ->
+                        is_binary(Target) andalso byte_size(Target) > 0 andalso
+                            byte_size(Target) =< 40
+                end,
+            case
+                Kind =/= invalid andalso ValidTarget andalso
+                    is_binary(RequestId) andalso byte_size(RequestId) > 0 andalso
+                    byte_size(RequestId) =< 40 andalso is_binary(Content)
+            of
+                true ->
+                    {ok, #{
+                        kind => Kind, target => Target, request_id => RequestId, content => Content
+                    }};
+                false ->
+                    {error, <<"bad_request">>}
+            end;
         _ ->
             {error, <<"bad_request">>}
+    end.
+
+mutation_kind_arg(<<"read">>) -> read;
+mutation_kind_arg(<<"edit">>) -> edit;
+mutation_kind_arg(<<"revoke">>) -> revoke;
+mutation_kind_arg(_) -> invalid.
+
+mutation_target_arg(read, R) ->
+    case maps:get(<<"target">>, R, undefined) of
+        L when is_list(L) ->
+            case
+                lists:all(
+                    fun(T) ->
+                        is_binary(T) andalso byte_size(T) > 0 andalso byte_size(T) =< 40
+                    end,
+                    L
+                )
+            of
+                true -> L;
+                false -> invalid
+            end;
+        _ ->
+            invalid
+    end;
+mutation_target_arg(_, R) ->
+    bin_arg(R, <<"target">>).
+
+content_bin_arg(R) ->
+    case maps:get(<<"content">>, R, undefined) of
+        B when is_binary(B), byte_size(B) =< 16384 -> B;
+        _ -> invalid
+    end.
+
+%% verify_c2c_mutation / c2c_projected_read_source_positions 的事件重建：
+%% 机器哈希 = term_to_binary(maps:remove([partition_seq, accepted_at_ms], Event))，
+%% 因此除这两个元数据键外还必须带上 partition_seq、accepted_at_ms 和全部原始
+%% 事件字段（含可选 request_time_ms）——少一个键哈希即不符。payload 是 ETF
+%% （read 批可达数 KB），不能用 bin_arg 的 512 上限。
+%% Event rebuild for verify_c2c_mutation / c2c_projected_read_source_positions:
+%% the machine digest is term_to_binary(maps:without([partition_seq, accepted_at_ms], Event)),
+%% so besides partition_seq and accepted_at_ms every original event field must
+%% be present (optional request_time_ms included when present) or the digest
+%% mismatches. payload is ETF (read batches can reach kilobytes) and cannot go
+%% through bin_arg's 512 cap.
+c2c_mutation_event_arg(Args) ->
+    case maps:get(<<"event">>, Args, undefined) of
+        E when is_map(E) ->
+            EventId = bin_arg(E, <<"event_id">>),
+            Idem = bin_arg(E, <<"idempotency_key">>),
+            Partition = bin_arg(E, <<"partition_key">>),
+            EventType = bin_arg(E, <<"event_type">>),
+            Producer = bin_arg(E, <<"producer_id">>),
+            Payload = maps:get(<<"payload">>, E, undefined),
+            Schema = non_neg_int_arg(E, <<"schema_version">>),
+            Seq = strict_int_arg(E, <<"partition_seq">>),
+            Accepted = strict_int_arg(E, <<"accepted_at_ms">>),
+            RequestTime = optional_pos_int(E, <<"request_time_ms">>),
+            WellFormed =
+                byte_size(EventId) > 0 andalso byte_size(Idem) > 0 andalso
+                    byte_size(Partition) > 0 andalso byte_size(EventType) > 0 andalso
+                    byte_size(Producer) > 0 andalso
+                    is_binary(Payload) andalso byte_size(Payload) =< ?DEFAULT_MAX_REQUEST_BYTES andalso
+                    Schema > 0 andalso is_integer(Seq) andalso Seq > 0 andalso
+                    is_integer(Accepted) andalso Accepted > 0 andalso RequestTime =/= invalid,
+            case WellFormed of
+                true ->
+                    Base = #{
+                        event_id => EventId,
+                        idempotency_key => Idem,
+                        partition_key => Partition,
+                        schema_version => Schema,
+                        event_type => EventType,
+                        producer_id => Producer,
+                        payload => Payload,
+                        partition_seq => Seq,
+                        accepted_at_ms => Accepted
+                    },
+                    Event1 =
+                        case RequestTime of
+                            undefined -> Base;
+                            N when is_integer(N) -> Base#{request_time_ms => N}
+                        end,
+                    {ok, Event1};
+                false ->
+                    {error, <<"bad_request">>}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+optional_pos_int(E, Key) ->
+    case maps:find(Key, E) of
+        error -> undefined;
+        {ok, N} when is_integer(N), N > 0, N < 1 bsl 63 -> N;
+        _ -> invalid
     end.
 
 c2c_targets_arg(P, Key) ->
@@ -999,12 +1157,6 @@ c2c_targets_arg(P, Key) ->
             end;
         _ ->
             invalid
-    end.
-
-content_arg(P) ->
-    case maps:get(<<"content">>, P, undefined) of
-        B when is_binary(B), byte_size(B) =< ?DEFAULT_MAX_REQUEST_BYTES -> B;
-        _ -> invalid
     end.
 
 %% 缺省 <<>>；存在但不是受限长度 binary 时以 invalid 哨兵拒（不静默降级）。
@@ -1302,8 +1454,14 @@ execute({append_recipient, Tenant, Recipient, Source, Payload, Timeout}) ->
     imboy_journal:append_recipient(Tenant, Recipient, Source, Payload, Timeout);
 execute({append_c2c_action, Event, Timeout}) ->
     imboy_journal:append(Event, Timeout);
-execute({append_c2c_revoke_edit, Event, Timeout}) ->
-    imboy_journal:append(Event, Timeout);
+execute({append_c2c_mutation, Epoch, Request, Proof, Timeout}) ->
+    imboy_journal:append_c2c_mutation(Epoch, Request, Proof, Timeout);
+execute({c2c_mutation_accepted_at, EventId, Timeout}) ->
+    imboy_journal:c2c_mutation_accepted_at(EventId, Timeout);
+execute({verify_c2c_mutation, Event, Timeout}) ->
+    imboy_journal:verify_c2c_mutation(Event, Timeout);
+execute({c2c_projected_read_source_positions, Event, Timeout}) ->
+    imboy_journal:c2c_projected_read_source_positions(Event, Timeout);
 execute({verify_recipient, Event, Timeout}) ->
     imboy_journal:verify_recipient(Event, Timeout);
 execute({get_event, EventId, Timeout}) ->

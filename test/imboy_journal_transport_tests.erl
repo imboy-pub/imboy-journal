@@ -80,7 +80,10 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"append_device_ack">>,
         <<"append_recipient">>,
         <<"append_c2c_action">>,
-        <<"append_c2c_revoke_edit">>,
+        <<"append_c2c_mutation">>,
+        <<"c2c_mutation_accepted_at">>,
+        <<"verify_c2c_mutation">>,
+        <<"c2c_projected_read_source_positions">>,
         <<"verify_recipient">>,
         <<"get_event">>,
         <<"overview">>,
@@ -865,86 +868,170 @@ decode_append_c2c_action_c2c_proof_refused_test_() ->
         decode_op(<<"append_c2c_action">>, Args#{<<"proof">> => c2c_proof_wire()}, 5000)
     ).
 
-c2c_revoke_edit_payload() ->
+c2c_mutation_request(Action) ->
+    case Action of
+        read ->
+            #{
+                <<"kind">> => <<"read">>,
+                <<"target">> => [<<"m-1">>],
+                <<"request_id">> => <<"r-1">>,
+                <<"content">> => <<>>
+            };
+        edit ->
+            #{
+                <<"kind">> => <<"edit">>,
+                <<"target">> => <<"m-1">>,
+                <<"request_id">> => <<"r-1">>,
+                <<"content">> => <<"hello">>
+            };
+        revoke ->
+            #{
+                <<"kind">> => <<"revoke">>,
+                <<"target">> => <<"m-1">>,
+                <<"request_id">> => <<"r-1">>,
+                <<"content">> => <<>>
+            }
+    end.
+
+c2c_mutation_args(Action) ->
     #{
-        <<"uid">> => 51,
-        <<"did">> => <<"d1">>,
-        <<"peer">> => 56,
-        <<"action">> => <<"edit">>,
-        <<"target_msg_id">> => <<"m-1">>,
-        <<"request_msg_id">> => <<"r-1">>,
-        <<"target_created_at">> => 1000,
-        <<"birth_ms">> => 1100,
-        <<"judged_at">> => 2000,
-        <<"content">> => <<"hello">>
+        <<"proof">> => c2c_proof_wire(),
+        <<"epoch">> => 3,
+        <<"request">> => c2c_mutation_request(Action)
     }.
 
-c2c_revoke_edit_args() ->
-    #{<<"proof">> => session_proof_wire(), <<"payload">> => c2c_revoke_edit_payload()}.
-
-decode_append_c2c_revoke_edit_ok_test_() ->
-    {ok, {append_c2c_revoke_edit, Event, 5000}} =
-        decode_op(<<"append_c2c_revoke_edit">>, c2c_revoke_edit_args(), 5000),
-    Payload = json:decode(maps:get(payload, Event)),
-    [
-        ?_assertEqual(<<"act:51:56:edit:m-1">>, maps:get(event_id, Event)),
-        ?_assertEqual(maps:get(event_id, Event), maps:get(idempotency_key, Event)),
-        ?_assertEqual(<<"act:51:56">>, maps:get(partition_key, Event)),
-        ?_assertEqual(<<"message.c2c.action.v1">>, maps:get(event_type, Event)),
-        ?_assertEqual(<<"c2c_action_revoke_edit_service">>, maps:get(producer_id, Event)),
-        ?_assertEqual(13, map_size(Payload)),
-        ?_assertEqual(<<"pro">>, maps:get(<<"env">>, Payload)),
-        ?_assertEqual(<<"journal">>, maps:get(<<"birth_source">>, Payload)),
-        ?_assertEqual(1, maps:get(<<"protocol_version">>, Payload)),
-        ?_assertEqual(<<"hello">>, maps:get(<<"content">>, Payload)),
-        ?_assertEqual(1100, maps:get(<<"birth_ms">>, Payload))
-    ].
-
-decode_append_c2c_revoke_edit_bad_scalars_refused_test_() ->
-    Args = c2c_revoke_edit_args(),
-    P0 = maps:get(<<"payload">>, Args),
-    Cases = [
-        P0#{<<"peer">> => 51},
-        P0#{<<"action">> => <<"read">>},
-        P0#{<<"target_msg_id">> => <<>>},
-        P0#{<<"request_msg_id">> => binary:copy(<<"r">>, 51)},
-        P0#{<<"target_created_at">> => 0},
-        P0#{<<"birth_ms">> => 0},
-        P0#{<<"judged_at">> => 0},
-        P0#{<<"content">> => <<>>},
-        maps:remove(<<"content">>, P0),
-        maps:remove(<<"target_msg_id">>, P0)
-    ],
+decode_append_c2c_mutation_ok_test_() ->
     lists:map(
-        fun(Payload) ->
+        fun(Action) ->
+            {ok, {append_c2c_mutation, 3, Req, #{aud := c2c_send, subject := 56}, 5000}} =
+                decode_op(<<"append_c2c_mutation">>, c2c_mutation_args(Action), 5000),
+            ExpectedTarget =
+                case Action of
+                    read -> [<<"m-1">>];
+                    _ -> <<"m-1">>
+                end,
+            ?_assertEqual(
+                #{
+                    kind => Action,
+                    target => ExpectedTarget,
+                    request_id => <<"r-1">>,
+                    content => maps:get(<<"content">>, c2c_mutation_request(Action))
+                },
+                Req
+            )
+        end,
+        [read, edit, revoke]
+    ).
+
+decode_append_c2c_mutation_bad_request_refused_test_() ->
+    Base = c2c_mutation_args(edit),
+    R0 = maps:get(<<"request">>, Base),
+    BadProof = Base#{<<"proof">> => session_proof_wire()},
+    BadEpoch = Base#{<<"epoch">> => 0},
+    Cases = [
+        Base#{<<"epoch">> => 0},
+        Base#{<<"epoch">> => <<"3">>},
+        Base#{<<"request">> => R0#{<<"kind">> => <<"delete">>}},
+        Base#{<<"request">> => R0#{<<"target">> => [<<"m-1">>]}},
+        Base#{<<"request">> => R0#{<<"request_id">> => <<>>}},
+        Base#{<<"request">> => R0#{<<"request_id">> => binary:copy(<<"r">>, 41)}},
+        Base#{<<"request">> => R0#{<<"content">> => binary:copy(<<"a">>, 16385)}},
+        (c2c_mutation_args(read))#{
+            <<"request">> => (c2c_mutation_request(read))#{<<"target">> => <<"m-1">>}
+        },
+        (c2c_mutation_args(read))#{
+            <<"request">> => (c2c_mutation_request(read))#{<<"target">> => []}
+        },
+        maps:remove(<<"request">>, Base)
+    ],
+    [
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_mutation">>, BadProof, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_mutation">>, BadEpoch, 5000)
+        )
+    ] ++
+        [
             ?_assertEqual(
                 {error, <<"bad_request">>},
-                decode_op(
-                    <<"append_c2c_revoke_edit">>,
-                    Args#{<<"payload">> => Payload},
-                    5000
-                )
+                decode_op(<<"append_c2c_mutation">>, Args, 5000)
+            )
+         || Args <- Cases
+        ].
+
+c2c_mutation_event() ->
+    #{
+        <<"event_id">> => <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
+        <<"idempotency_key">> => <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
+        <<"partition_key">> => <<"c2cmut:51:56">>,
+        <<"partition_seq">> => 2,
+        <<"schema_version">> => 1,
+        <<"event_type">> => <<"message.c2c.mutation.v1">>,
+        <<"producer_id">> => <<"51">>,
+        <<"payload">> => binary:copy(<<"p">>, 1200),
+        <<"accepted_at_ms">> => 1700000000123
+    }.
+
+decode_verify_and_positions_ok_test_() ->
+    Args = #{<<"event">> => c2c_mutation_event()},
+    {ok, {verify_c2c_mutation, E1, _}} = decode_op(<<"verify_c2c_mutation">>, Args, 5000),
+    {ok, {c2c_projected_read_source_positions, E2, _}} =
+        decode_op(<<"c2c_projected_read_source_positions">>, Args, 5000),
+    [
+        ?_assertEqual(c2c_mutation_event(), to_wire_map(E1)),
+        ?_assertEqual(E1, E2),
+        %% ETF payload 超过 bin_arg 的 512 上限也不能被截断
+        ?_assertEqual(1200, byte_size(maps:get(payload, E1)))
+    ].
+
+%% 辅助：把 atom 键事件转回 binary 键 map 便于比较
+to_wire_map(Event) ->
+    maps:from_list([
+        {atom_to_binary(K, utf8), V}
+     || {K, V} <- maps:to_list(Event)
+    ]).
+
+c2c_mutation_event_bad_shape_refused_test_() ->
+    Args0 = #{<<"event">> => c2c_mutation_event()},
+    E0 = maps:get(<<"event">>, Args0),
+    Cases = [
+        Args0#{<<"event">> => maps:remove(<<"accepted_at_ms">>, E0)},
+        Args0#{<<"event">> => E0#{<<"accepted_at_ms">> => 0}},
+        Args0#{<<"event">> => maps:remove(<<"partition_seq">>, E0)},
+        Args0#{<<"event">> => E0#{<<"partition_seq">> => 0}},
+        Args0#{<<"event">> => maps:remove(<<"producer_id">>, E0)},
+        Args0#{<<"event">> => E0#{<<"request_time_ms">> => 0}},
+        #{<<"event">> => maps:remove(<<"payload">>, E0)}
+    ],
+    lists:map(
+        fun(Args) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(<<"verify_c2c_mutation">>, Args, 5000)
             )
         end,
         Cases
     ).
 
-%% revoke 不带正文（content 必须为空）；edit 必须带正文。
-%% Revoke carries no content (must be empty); edit must carry content.
-decode_append_c2c_revoke_edit_revoke_content_rules_test_() ->
-    Args = c2c_revoke_edit_args(),
-    P0 = maps:get(<<"payload">>, Args),
-    RevokeOk = Args#{<<"payload">> => P0#{<<"action">> => <<"revoke">>, <<"content">> => <<>>}},
-    RevokeWithContent =
-        Args#{<<"payload">> => P0#{<<"action">> => <<"revoke">>, <<"content">> => <<"x">>}},
+c2c_mutation_event_optional_request_time_test_() ->
+    E0 = (c2c_mutation_event())#{<<"request_time_ms">> => 1699999999999},
+    {ok, {verify_c2c_mutation, Event, _}} =
+        decode_op(<<"verify_c2c_mutation">>, #{<<"event">> => E0}, 5000),
+    ?_assertEqual(1699999999999, maps:get(request_time_ms, Event)).
+
+c2c_mutation_accepted_at_decode_test_() ->
+    Id = <<"c2cmut:", (binary:copy(<<"a">>, 64))/binary>>,
     [
         ?_assertMatch(
-            {ok, {append_c2c_revoke_edit, #{event_id := <<"act:51:56:revoke:m-1">>}, _}},
-            decode_op(<<"append_c2c_revoke_edit">>, RevokeOk, 5000)
+            {ok, {c2c_mutation_accepted_at, Id, 5000}},
+            decode_op(<<"c2c_mutation_accepted_at">>, #{<<"event_id">> => Id}, 5000)
         ),
         ?_assertEqual(
             {error, <<"bad_request">>},
-            decode_op(<<"append_c2c_revoke_edit">>, RevokeWithContent, 5000)
+            decode_op(<<"c2c_mutation_accepted_at">>, #{<<"event_id">> => <<"m-1">>}, 5000)
         )
     ].
 

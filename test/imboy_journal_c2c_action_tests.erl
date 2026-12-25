@@ -1,12 +1,12 @@
 -module(imboy_journal_c2c_action_tests).
 
 -moduledoc """
-C2C 动作通道事件派生的单测：身份只取自 proof、wire uid/did 必须一致、
+C2C read/ack 动作通道事件派生的单测：身份只取自 proof、wire uid/did 必须一致、
 确定性事件 id/分区/类型、payload 键集与排序去重。
 
-Unit tests for the C2C action event derivation: identity comes only from the
-proof, wire uid/did must agree, deterministic event id/partition/type, and the
-payload key set with sorted/deduped targets.
+Unit tests for the C2C read/ack event derivation: identity comes only from
+the proof, wire uid/did must agree, deterministic event id/partition/type,
+and the payload key set with sorted/deduped targets.
 """.
 -include_lib("eunit/include/eunit.hrl").
 
@@ -34,21 +34,6 @@ read_ack_request() ->
         judged_at => 2000,
         correlation => <<"corr-1">>,
         env => <<"pro">>
-    }.
-
-revoke_edit_request() ->
-    #{
-        channel => revoke_edit,
-        wire_uid => 51,
-        wire_did => <<"d1">>,
-        peer => 56,
-        action => <<"edit">>,
-        target_msg_id => <<"m-1">>,
-        request_msg_id => <<"r-1">>,
-        target_created_at => 1000,
-        birth_ms => 1100,
-        judged_at => 2000,
-        content => <<"hello">>
     }.
 
 read_ack_single_target_test() ->
@@ -129,64 +114,6 @@ read_ack_bad_scalars_refused_test() ->
         Req#{judged_at => <<"2000">>},
         Req#{env => <<>>},
         Req#{correlation => invalid}
-    ],
-    lists:foreach(
-        fun(Bad) ->
-            ?assertEqual(
-                {error, invalid_c2c_action_event},
-                imboy_journal_c2c_action:event(session_proof(), Bad)
-            )
-        end,
-        Cases
-    ).
-
-revoke_edit_edit_event_test() ->
-    {ok, Event} = imboy_journal_c2c_action:event(session_proof(), revoke_edit_request()),
-    Payload = json:decode(maps:get(payload, Event)),
-    ?assertEqual(<<"act:51:56:edit:m-1">>, maps:get(event_id, Event)),
-    ?assertEqual(<<"act:51:56">>, maps:get(partition_key, Event)),
-    ?assertEqual(<<"c2c_action_revoke_edit_service">>, maps:get(producer_id, Event)),
-    ?assertEqual(13, map_size(Payload)),
-    ?assertEqual(<<"pro">>, maps:get(<<"env">>, Payload)),
-    ?assertEqual(<<"journal">>, maps:get(<<"birth_source">>, Payload)),
-    ?assertEqual(1, maps:get(<<"protocol_version">>, Payload)),
-    ?assertEqual(<<"hello">>, maps:get(<<"content">>, Payload)),
-    ?assertEqual(1100, maps:get(<<"birth_ms">>, Payload)).
-
-revoke_edit_revoke_event_test() ->
-    Req = (revoke_edit_request())#{action => <<"revoke">>, content => <<>>},
-    {ok, Event} = imboy_journal_c2c_action:event(session_proof(), Req),
-    Payload = json:decode(maps:get(payload, Event)),
-    ?assertEqual(<<"act:51:56:revoke:m-1">>, maps:get(event_id, Event)),
-    ?assertEqual(<<>>, maps:get(<<"content">>, Payload)).
-
-revoke_edit_content_rules_test() ->
-    ?assertEqual(
-        {error, invalid_c2c_action_event},
-        imboy_journal_c2c_action:event(
-            session_proof(), (revoke_edit_request())#{content => <<>>}
-        )
-    ),
-    ?assertEqual(
-        {error, invalid_c2c_action_event},
-        imboy_journal_c2c_action:event(
-            session_proof(),
-            (revoke_edit_request())#{action => <<"revoke">>, content => <<"x">>}
-        )
-    ).
-
-revoke_edit_bad_scalars_refused_test() ->
-    Req = revoke_edit_request(),
-    Cases = [
-        Req#{peer => 51},
-        Req#{action => <<"read">>},
-        Req#{target_msg_id => <<>>},
-        Req#{request_msg_id => binary:copy(<<"r">>, 51)},
-        Req#{target_created_at => 0},
-        Req#{birth_ms => 0},
-        Req#{judged_at => 0},
-        Req#{wire_uid => 52},
-        Req#{wire_did => <<"d2">>}
     ],
     lists:foreach(
         fun(Bad) ->
