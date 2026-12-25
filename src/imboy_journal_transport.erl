@@ -1241,9 +1241,18 @@ verify_recipient_event_arg(Args) ->
                     byte_size(Partition) > 0 andalso byte_size(EventType) > 0 andalso
                     is_binary(Payload) andalso Schema > 0 andalso
                     is_integer(Seq) andalso Seq > 0,
-            case WellFormed of
+            NotBefore = maps:get(<<"not_before_ms">>, E, 0),
+            %% not_before_ms is covered by canonical_hash for scheduled
+            %% (append_recipient_at) recipient events; preserve it only when
+            %% present as a positive integer, never forward arbitrary keys.
+            NotBeforeOk =
+                case maps:is_key(<<"not_before_ms">>, E) of
+                    true -> is_integer(NotBefore) andalso NotBefore > 0;
+                    false -> true
+                end,
+            case WellFormed andalso NotBeforeOk of
                 true ->
-                    {ok, #{
+                    Base = #{
                         event_id => EventId,
                         idempotency_key => Idem,
                         partition_key => Partition,
@@ -1251,7 +1260,13 @@ verify_recipient_event_arg(Args) ->
                         schema_version => Schema,
                         event_type => EventType,
                         payload => Payload
-                    }};
+                    },
+                    Event =
+                        case maps:is_key(<<"not_before_ms">>, E) of
+                            true -> Base#{not_before_ms => NotBefore};
+                            false -> Base
+                        end,
+                    {ok, Event};
                 false ->
                     {error, <<"bad_request">>}
             end;

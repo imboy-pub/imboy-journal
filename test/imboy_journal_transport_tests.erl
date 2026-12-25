@@ -1348,3 +1348,26 @@ decode_reminder_and_c2g_ops_test_() ->
             )
         )
     ].
+
+decode_verify_recipient_not_before_ms_preserved_test_() ->
+    Base = verify_recipient_args(),
+    E0 = maps:get(<<"event">>, Base),
+    With = Base#{<<"event">> => E0#{<<"not_before_ms">> => 1700000001000}},
+    {ok, {verify_recipient, Kept, _}} = decode_op(<<"verify_recipient">>, With, 5000),
+    Bad = [0, -5, <<"123">>, bad],
+    [
+        ?_assertEqual(1700000001000, maps:get(not_before_ms, Kept)),
+        ?_assertEqual(7, map_size(maps:without([not_before_ms], Kept))),
+        ?_assertEqual(maps:get(<<"event_id">>, E0), maps:get(event_id, Kept)),
+        [
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(
+                    <<"verify_recipient">>,
+                    Base#{<<"event">> => E0#{<<"not_before_ms">> => V}},
+                    5000
+                )
+            )
+         || V <- Bad
+        ]
+    ].
