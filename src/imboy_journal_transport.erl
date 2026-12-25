@@ -47,8 +47,9 @@ A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
   append_c2c_message_ack, append_device_ack, append_recipient,
-  verify_recipient, get_event, overview, list_partitions,
-  partition_head, read_partition_page, checkpoint_position, checkpoint
+  append_c2c_action, append_c2c_revoke_edit, verify_recipient, get_event,
+  overview, list_partitions, partition_head, read_partition_page,
+  checkpoint_position, checkpoint
 
 append_device_ack 是类型受限追加：事件类型固定 sync.device_ack.v1，
 分区/事件 id 由会话 proof 身份推导，通用 append 不上 wire。
@@ -61,6 +62,14 @@ append_recipient 是系统侧类型受限追加（无用户 proof）：事件由
 append_recipient is a system-side type-restricted append (no user proof):
 the event derives server-side and the machine reserves the s2cnotice prefix
 against forgery through other paths.
+
+append_c2c_action / append_c2c_revoke_edit 是类型受限追加：分区
+act:{uid}:{peer}、确定性事件 id 与 message.c2c.action.v1 类型全部由
+imboy_journal_c2c_action 按会话 proof 身份在服务端重建。
+append_c2c_action / append_c2c_revoke_edit are type-restricted appends: the
+act:{uid}:{peer} partition, the deterministic event id and the
+message.c2c.action.v1 type are all rebuilt server-side by
+imboy_journal_c2c_action from the session proof identity.
 """.
 -behaviour(gen_server).
 
@@ -97,6 +106,8 @@ against forgery through other paths.
     <<"append_c2c_message_ack">>,
     <<"append_device_ack">>,
     <<"append_recipient">>,
+    <<"append_c2c_action">>,
+    <<"append_c2c_revoke_edit">>,
     <<"verify_recipient">>,
     <<"get_event">>,
     <<"overview">>,
@@ -646,6 +657,47 @@ decode_op(<<"verify_recipient">>, Args, DeadlineMax) ->
         {error, Code} ->
             {error, Code}
     end;
+%% C2C read/ack 动作（类型受限追加）：wire 只带会话 proof 与 payload 标量；
+%% 分区 act:{uid}:{peer}、确定性事件 id（单目标直落 / 多目标 batch:sha256）
+%% 与 message.c2c.action.v1 类型全部由 imboy_journal_c2c_action 按 proof 身份
+%% 重建；payload 的 uid/did 必须与 proof 一致。通用 append/2 永不上 wire。
+%% C2C read/ack action (type-restricted append): the wire carries only the
+%% session proof and payload scalars; the act:{uid}:{peer} partition, the
+%% deterministic event id (plain target or batch:sha256) and the
+%% message.c2c.action.v1 type are rebuilt from the proof identity by
+%% imboy_journal_c2c_action; the payload's uid/did must agree with the proof.
+%% The generic append/2 is never exposed on the wire.
+decode_op(<<"append_c2c_action">>, Args, DeadlineMax) ->
+    case {proof_arg(session, Args), c2c_action_scalars(Args)} of
+        {{ok, Proof}, {ok, Scalars}} ->
+            case imboy_journal_c2c_action:event(Proof, Scalars) of
+                {ok, Event} ->
+                    {ok, {append_c2c_action, Event, deadline_arg(Args, DeadlineMax)}};
+                {error, _} ->
+                    {error, <<"bad_request">>}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end;
+%% C2C revoke/edit 动作（类型受限追加）：同 append_c2c_action 的 proof 身份
+%% 派生；event id 为 act:{uid}:{peer}:{action}:{target_msg_id}，payload 固定
+%% 13 键（env/birth_source/protocol_version 是服务端常量）。
+%% C2C revoke/edit action (type-restricted append): same proof-identity
+%% derivation as append_c2c_action; the event id is
+%% act:{uid}:{peer}:{action}:{target_msg_id} and the payload has 13 fixed keys
+%% (env/birth_source/protocol_version are server-side constants).
+decode_op(<<"append_c2c_revoke_edit">>, Args, DeadlineMax) ->
+    case {proof_arg(session, Args), c2c_revoke_edit_scalars(Args)} of
+        {{ok, Proof}, {ok, Scalars}} ->
+            case imboy_journal_c2c_action:event(Proof, Scalars) of
+                {ok, Event} ->
+                    {ok, {append_c2c_revoke_edit, Event, deadline_arg(Args, DeadlineMax)}};
+                {error, _} ->
+                    {error, <<"bad_request">>}
+            end;
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(<<"get_event">>, Args, DeadlineMax) ->
     EventId = bin_arg(Args, <<"event_id">>),
     case EventId of
@@ -881,6 +933,88 @@ verify_recipient_event_arg(Args) ->
             end;
         _ ->
             {error, <<"bad_request">>}
+    end.
+
+%% append_c2c_action 的 wire 标量（payload map）：逐键显式重建；缺失/类型错
+%% 以 invalid 哨兵落进派生层校验，最终一律 bad_request（fail-closed）。
+%% append_c2c_action wire scalars (payload map): rebuilt key by key; missing
+%% or mistyped keys carry an invalid sentinel into the derivation checks and
+%% end up as bad_request (fail-closed).
+c2c_action_scalars(Args) ->
+    case maps:get(<<"payload">>, Args, undefined) of
+        P when is_map(P) ->
+            {ok, #{
+                channel => read_ack,
+                wire_uid => strict_int_arg(P, <<"uid">>),
+                wire_did => bin_arg(P, <<"did">>),
+                peer => strict_int_arg(P, <<"peer">>),
+                action => bin_arg(P, <<"action">>),
+                msg_ids => c2c_targets_arg(P, <<"msg_ids">>),
+                read_at => strict_int_arg(P, <<"read_at">>),
+                judged_at => strict_int_arg(P, <<"judged_at">>),
+                correlation => optional_bin_arg(P, <<"correlation">>, 256),
+                env => bin_arg(P, <<"env">>)
+            }};
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+%% append_c2c_revoke_edit 的 wire 标量（payload map）：content 可到单请求上限，
+%% 不能走 bin_arg 的 512 上限。
+%% append_c2c_revoke_edit wire scalars (payload map): content may reach the
+%% per-request limit and cannot go through bin_arg's 512 cap.
+c2c_revoke_edit_scalars(Args) ->
+    case maps:get(<<"payload">>, Args, undefined) of
+        P when is_map(P) ->
+            {ok, #{
+                channel => revoke_edit,
+                wire_uid => strict_int_arg(P, <<"uid">>),
+                wire_did => bin_arg(P, <<"did">>),
+                peer => strict_int_arg(P, <<"peer">>),
+                action => bin_arg(P, <<"action">>),
+                target_msg_id => bin_arg(P, <<"target_msg_id">>),
+                request_msg_id => bin_arg(P, <<"request_msg_id">>),
+                target_created_at => strict_int_arg(P, <<"target_created_at">>),
+                birth_ms => strict_int_arg(P, <<"birth_ms">>),
+                judged_at => strict_int_arg(P, <<"judged_at">>),
+                content => content_arg(P)
+            }};
+        _ ->
+            {error, <<"bad_request">>}
+    end.
+
+c2c_targets_arg(P, Key) ->
+    case maps:get(Key, P, undefined) of
+        L when is_list(L) ->
+            case
+                lists:all(
+                    fun(Id) ->
+                        is_binary(Id) andalso byte_size(Id) > 0 andalso byte_size(Id) =< 64
+                    end,
+                    L
+                )
+            of
+                true -> L;
+                false -> invalid
+            end;
+        _ ->
+            invalid
+    end.
+
+content_arg(P) ->
+    case maps:get(<<"content">>, P, undefined) of
+        B when is_binary(B), byte_size(B) =< ?DEFAULT_MAX_REQUEST_BYTES -> B;
+        _ -> invalid
+    end.
+
+%% 缺省 <<>>；存在但不是受限长度 binary 时以 invalid 哨兵拒（不静默降级）。
+%% Missing defaults to <<>>; present but not a bounded binary is refused with
+%% an invalid sentinel instead of silently degrading.
+optional_bin_arg(P, Key, Max) ->
+    case maps:find(Key, P) of
+        error -> <<>>;
+        {ok, B} when is_binary(B), byte_size(B) =< Max -> B;
+        _ -> invalid
     end.
 
 %% Proof: exact rebuild of the facade lease proof — imboy_journal_lease 的
@@ -1166,6 +1300,10 @@ execute({append_device_ack, Event, Timeout}) ->
     imboy_journal:append(Event, Timeout);
 execute({append_recipient, Tenant, Recipient, Source, Payload, Timeout}) ->
     imboy_journal:append_recipient(Tenant, Recipient, Source, Payload, Timeout);
+execute({append_c2c_action, Event, Timeout}) ->
+    imboy_journal:append(Event, Timeout);
+execute({append_c2c_revoke_edit, Event, Timeout}) ->
+    imboy_journal:append(Event, Timeout);
 execute({verify_recipient, Event, Timeout}) ->
     imboy_journal:verify_recipient(Event, Timeout);
 execute({get_event, EventId, Timeout}) ->

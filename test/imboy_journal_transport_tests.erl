@@ -79,6 +79,8 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"append_c2c_message_ack">>,
         <<"append_device_ack">>,
         <<"append_recipient">>,
+        <<"append_c2c_action">>,
+        <<"append_c2c_revoke_edit">>,
         <<"verify_recipient">>,
         <<"get_event">>,
         <<"overview">>,
@@ -745,6 +747,206 @@ decode_get_event_ok_test_() ->
     {ok, {get_event, <<"e-1">>, 5000}} =
         decode_op(<<"get_event">>, #{<<"event_id">> => <<"e-1">>}, 5000),
     ?_assert(true).
+
+%% ===================================================================
+%% decode_op: append_c2c_action / append_c2c_revoke_edit（类型受限追加）
+%% ===================================================================
+
+c2c_action_payload() ->
+    #{
+        <<"env">> => <<"pro">>,
+        <<"uid">> => 51,
+        <<"did">> => <<"d1">>,
+        <<"peer">> => 56,
+        <<"action">> => <<"read">>,
+        <<"msg_ids">> => [<<"m-1">>, <<"m-2">>],
+        <<"read_at">> => 1000,
+        <<"judged_at">> => 2000,
+        <<"correlation">> => <<"corr-1">>
+    }.
+
+c2c_action_args() ->
+    #{<<"proof">> => session_proof_wire(), <<"payload">> => c2c_action_payload()}.
+
+decode_append_c2c_action_ok_test_() ->
+    {ok, {append_c2c_action, Event, 5000}} =
+        decode_op(<<"append_c2c_action">>, c2c_action_args(), 5000),
+    Payload = json:decode(maps:get(payload, Event)),
+    [
+        ?_assertEqual(
+            <<"act:51:56:read:batch:b2436a7834e0aeefcc03806af2f15d0cfc2b3344cb394ff8f459403c14fbc8e7">>,
+            maps:get(event_id, Event)
+        ),
+        ?_assertEqual(maps:get(event_id, Event), maps:get(idempotency_key, Event)),
+        ?_assertEqual(<<"act:51:56">>, maps:get(partition_key, Event)),
+        ?_assertEqual(<<"message.c2c.action.v1">>, maps:get(event_type, Event)),
+        ?_assertEqual(<<"c2c_action_service">>, maps:get(producer_id, Event)),
+        ?_assertEqual(1, maps:get(schema_version, Event)),
+        ?_assertEqual([<<"m-1">>, <<"m-2">>], maps:get(<<"msg_ids">>, Payload)),
+        ?_assertEqual(51, maps:get(<<"uid">>, Payload)),
+        ?_assertEqual(<<"d1">>, maps:get(<<"did">>, Payload)),
+        ?_assertEqual(<<"act:51:56">>, maps:get(<<"partition_key">>, Payload))
+    ].
+
+%% 单目标直落 msg id；多目标排序去重后同一 id（与后端 target_key/1 同式）。
+%% A single target is the plain msg id; multi-targets sort/dedupe to one id
+%% (same formula as the backend target_key/1).
+decode_append_c2c_action_single_and_unsorted_targets_test_() ->
+    Args0 = c2c_action_args(),
+    P0 = maps:get(<<"payload">>, Args0),
+    Single = Args0#{<<"payload">> => P0#{<<"action">> => <<"ack">>, <<"msg_ids">> => [<<"m-9">>]}},
+    Unordered = Args0#{<<"payload">> => P0#{<<"msg_ids">> => [<<"m-2">>, <<"m-1">>, <<"m-2">>]}},
+    {ok, {append_c2c_action, E1, _}} = decode_op(<<"append_c2c_action">>, Single, 5000),
+    {ok, {append_c2c_action, E2, _}} = decode_op(<<"append_c2c_action">>, Unordered, 5000),
+    {ok, {append_c2c_action, E3, _}} = decode_op(<<"append_c2c_action">>, c2c_action_args(), 5000),
+    [
+        ?_assertEqual(<<"act:51:56:ack:m-9">>, maps:get(event_id, E1)),
+        ?_assertEqual(maps:get(event_id, E3), maps:get(event_id, E2)),
+        ?_assertEqual(json:decode(maps:get(payload, E3)), json:decode(maps:get(payload, E2)))
+    ].
+
+decode_append_c2c_action_identity_mismatch_refused_test_() ->
+    Args = c2c_action_args(),
+    P0 = maps:get(<<"payload">>, Args),
+    BadUid = Args#{<<"payload">> => P0#{<<"uid">> => 99}},
+    BadDid = Args#{<<"payload">> => P0#{<<"did">> => <<"other">>}},
+    MissingUid = Args#{<<"payload">> => maps:remove(<<"uid">>, P0)},
+    [
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_action">>, BadUid, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_action">>, BadDid, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_action">>, MissingUid, 5000)
+        )
+    ].
+
+decode_append_c2c_action_bad_scalars_refused_test_() ->
+    Args = c2c_action_args(),
+    P0 = maps:get(<<"payload">>, Args),
+    Cases = [
+        P0#{<<"peer">> => 51},
+        P0#{<<"peer">> => 0},
+        P0#{<<"peer">> => <<"56">>},
+        P0#{<<"action">> => <<"revoke">>},
+        P0#{<<"action">> => <<>>},
+        P0#{<<"msg_ids">> => []},
+        P0#{<<"msg_ids">> => [<<>>]},
+        P0#{<<"msg_ids">> => [1]},
+        P0#{<<"msg_ids">> => lists:duplicate(201, <<"m">>)},
+        P0#{<<"read_at">> => -1},
+        P0#{<<"judged_at">> => <<"2000">>},
+        P0#{<<"env">> => <<>>},
+        P0#{<<"correlation">> => 1}
+    ],
+    lists:map(
+        fun(Payload) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(
+                    <<"append_c2c_action">>,
+                    Args#{<<"payload">> => Payload},
+                    5000
+                )
+            )
+        end,
+        Cases
+    ).
+
+decode_append_c2c_action_c2c_proof_refused_test_() ->
+    Args = c2c_action_args(),
+    ?_assertEqual(
+        {error, <<"bad_request">>},
+        decode_op(<<"append_c2c_action">>, Args#{<<"proof">> => c2c_proof_wire()}, 5000)
+    ).
+
+c2c_revoke_edit_payload() ->
+    #{
+        <<"uid">> => 51,
+        <<"did">> => <<"d1">>,
+        <<"peer">> => 56,
+        <<"action">> => <<"edit">>,
+        <<"target_msg_id">> => <<"m-1">>,
+        <<"request_msg_id">> => <<"r-1">>,
+        <<"target_created_at">> => 1000,
+        <<"birth_ms">> => 1100,
+        <<"judged_at">> => 2000,
+        <<"content">> => <<"hello">>
+    }.
+
+c2c_revoke_edit_args() ->
+    #{<<"proof">> => session_proof_wire(), <<"payload">> => c2c_revoke_edit_payload()}.
+
+decode_append_c2c_revoke_edit_ok_test_() ->
+    {ok, {append_c2c_revoke_edit, Event, 5000}} =
+        decode_op(<<"append_c2c_revoke_edit">>, c2c_revoke_edit_args(), 5000),
+    Payload = json:decode(maps:get(payload, Event)),
+    [
+        ?_assertEqual(<<"act:51:56:edit:m-1">>, maps:get(event_id, Event)),
+        ?_assertEqual(maps:get(event_id, Event), maps:get(idempotency_key, Event)),
+        ?_assertEqual(<<"act:51:56">>, maps:get(partition_key, Event)),
+        ?_assertEqual(<<"message.c2c.action.v1">>, maps:get(event_type, Event)),
+        ?_assertEqual(<<"c2c_action_revoke_edit_service">>, maps:get(producer_id, Event)),
+        ?_assertEqual(13, map_size(Payload)),
+        ?_assertEqual(<<"pro">>, maps:get(<<"env">>, Payload)),
+        ?_assertEqual(<<"journal">>, maps:get(<<"birth_source">>, Payload)),
+        ?_assertEqual(1, maps:get(<<"protocol_version">>, Payload)),
+        ?_assertEqual(<<"hello">>, maps:get(<<"content">>, Payload)),
+        ?_assertEqual(1100, maps:get(<<"birth_ms">>, Payload))
+    ].
+
+decode_append_c2c_revoke_edit_bad_scalars_refused_test_() ->
+    Args = c2c_revoke_edit_args(),
+    P0 = maps:get(<<"payload">>, Args),
+    Cases = [
+        P0#{<<"peer">> => 51},
+        P0#{<<"action">> => <<"read">>},
+        P0#{<<"target_msg_id">> => <<>>},
+        P0#{<<"request_msg_id">> => binary:copy(<<"r">>, 51)},
+        P0#{<<"target_created_at">> => 0},
+        P0#{<<"birth_ms">> => 0},
+        P0#{<<"judged_at">> => 0},
+        P0#{<<"content">> => <<>>},
+        maps:remove(<<"content">>, P0),
+        maps:remove(<<"target_msg_id">>, P0)
+    ],
+    lists:map(
+        fun(Payload) ->
+            ?_assertEqual(
+                {error, <<"bad_request">>},
+                decode_op(
+                    <<"append_c2c_revoke_edit">>,
+                    Args#{<<"payload">> => Payload},
+                    5000
+                )
+            )
+        end,
+        Cases
+    ).
+
+%% revoke 不带正文（content 必须为空）；edit 必须带正文。
+%% Revoke carries no content (must be empty); edit must carry content.
+decode_append_c2c_revoke_edit_revoke_content_rules_test_() ->
+    Args = c2c_revoke_edit_args(),
+    P0 = maps:get(<<"payload">>, Args),
+    RevokeOk = Args#{<<"payload">> => P0#{<<"action">> => <<"revoke">>, <<"content">> => <<>>}},
+    RevokeWithContent =
+        Args#{<<"payload">> => P0#{<<"action">> => <<"revoke">>, <<"content">> => <<"x">>}},
+    [
+        ?_assertMatch(
+            {ok, {append_c2c_revoke_edit, #{event_id := <<"act:51:56:revoke:m-1">>}, _}},
+            decode_op(<<"append_c2c_revoke_edit">>, RevokeOk, 5000)
+        ),
+        ?_assertEqual(
+            {error, <<"bad_request">>},
+            decode_op(<<"append_c2c_revoke_edit">>, RevokeWithContent, 5000)
+        )
+    ].
 
 %% ===================================================================
 %% role_for_cert
