@@ -189,3 +189,28 @@ signed_deadline_test() ->
     lists:foreach(fun(M) ->
         ?assertMatch({A,{error,_}}, ?V63:apply(M,Cmd,A))
     end,[?META,Meta#{system_time := 1001},Meta#{system_time := 1100},Meta#{system_time := -1}]).
+
+%% Replay only. A historical entry must replay identically after its cutoff.
+%% This does not establish when a leader first applied the entry.
+historical_deadline_replay_test() ->
+    Until = 1700000000000,
+    ?assert(erlang:system_time(millisecond) > Until),
+    Meta = #{machine_version => 63, index => 9, term => 1, system_time => Until - 1},
+    {Pub, Key} = crypto:generate_key(eddsa, ed25519),
+    Sign = fun(Op) -> sign(Key, {imboy_projection_v2,?DOM,?K,?A,Op,Until}) end,
+    S = ?V63:init(#{name => test, required_consumers => [<<"c">>, <<"search">>],
+                    projection_deadline => true, projection_authority => {?DOM, Pub}}),
+    E = #{event_id => <<"e1">>, partition_key => <<"p">>, schema_version => 1,
+          payload => <<"synthetic">>, idempotency_key => <<"k">>, event_type => <<"message.created">>},
+    {S1,{ok,committed,_,_,1}} = ?V63:apply(Meta#{index := 6},{append,E},S),
+    Install = sign(Key, {imboy_projection_v1,?DOM,?K,?A,{install,0}}),
+    {I,ok} = ?V63:apply(Meta#{index := 7},Install,S1),
+    {A,ok} = ?V63:apply(Meta#{index := 8},Sign({activate,0}),I),
+    Cmd = Sign({commit,?A,<<"d1">>,0,1,<<"e1">>,1}),
+    Snapshot = term_to_binary({Meta, Cmd, A}),
+    ?assertMatch({_,{active,?A,0},0,0,1}, ?V63:progress(?K,A)),
+    {M, C, Before} = binary_to_term(Snapshot, [safe]),
+    {After, {ok,checkpointed,1}, _} = Result = ?V63:apply(M,C,Before),
+    ?assertEqual(Result, ?V63:apply(Meta,Cmd,A)),
+    ?assertMatch({_,{active,?A,1},1,0,1}, ?V63:progress(?K,After)),
+    ?assertMatch({A,{error,_}}, ?V63:apply(Meta#{system_time := Until},Cmd,A)).
