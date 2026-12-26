@@ -7,6 +7,7 @@
     handle_aux/5,
     version/0,
     apply/3,
+    apply_verified_checkpoint/4,
     tick/2,
     query_event_metadata/2,
     query_scheduled_recipient_holds/4,
@@ -744,6 +745,11 @@ apply(#{machine_version := V, system_time := Now} = Meta, {reclaim_expired_rtc, 
     reclaim_expired_rtc(Meta, Partition, State);
 apply(#{machine_version := V}, {checkpoint, _, <<"rtc:", _/binary>>, _}, State) when V >= 14 ->
     {State, {error, rtc_retention_managed}};
+%% Never let a legacy command advance a registered partition or trigger
+%% reclaim. v62 creates no owner records and replays its original commands.
+apply(_, {checkpoint, C, P, _}, #{checkpoint_owners := Owners} = State)
+  when not is_map(Owners) orelse is_map_key({C, P}, Owners) ->
+    {State, {error, owner_required}};
 apply(Meta, {checkpoint, ConsumerId, Partition, ThroughSeq}, State) ->
     checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State);
 apply(#{machine_version := V} = Meta, {channel_audience, Tenant, Operation}, State) when V >= 51 ->
@@ -4162,6 +4168,26 @@ decode_append_commands(_Commands, _Positions, _Acc) ->
 
 unmarked_read_event(Event, Seq) ->
     maps:remove(enterprise_admitted, Event#{partition_seq => Seq}).
+
+%% Internal deterministic state transform only. Evidence must be supplied by
+%% a trusted verifier independent of the command. No v62 Ra command or
+%% transport request can provide it. Reuse the full reclamation path exactly
+%% once so cursor snapshots include the same owner floor as the checkpoint.
+-spec apply_verified_checkpoint(map(), {imboy_journal_checkpoint_owner:key(),
+    imboy_journal_checkpoint_owner:identity(), non_neg_integer()},
+    imboy_journal_checkpoint_owner:evidence() | unavailable, map()) ->
+    {map(), term()} | {map(), term(), list()}.
+apply_verified_checkpoint(Meta, {{Consumer, Partition}, _, Seq} = Request, Evidence, State) ->
+    case imboy_journal_checkpoint_owner:authorize(Meta, Request, Evidence, State) of
+        {ok, Authorized} ->
+            case query_checkpoint(Consumer, Partition, Authorized) of
+                Seq -> {Authorized, {ok, checkpointed, Seq}, []};
+                _ -> checkpoint(Meta, Consumer, Partition, Seq, Authorized)
+            end;
+        {error, _} = Rejected -> {State, Rejected}
+    end;
+apply_verified_checkpoint(_, _, _, State) ->
+    {State, {error, owner_proof_required}}.
 
 checkpoint(Meta, ConsumerId, Partition, ThroughSeq, State)
     when is_binary(ConsumerId), is_binary(Partition),

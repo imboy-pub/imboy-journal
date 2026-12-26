@@ -201,8 +201,9 @@ start_cluster_member(SystemName, ClusterName, Machine, DataDir, Members, SeedNod
                     %% Ra persists the seed's configuration on every member, so each
                     %% member publishes the cluster it is willing to become. The seed
                     %% only bootstraps once every member publishes the same one.
+                    {module, MachineModule, _} = Machine,
                     BootstrapConfig = {SeedNode, lists:sort(Members), Machine,
-                                       imboy_journal_wal_machine:version()},
+                                       MachineModule:version()},
                     persistent_term:put(
                         {?MODULE, bootstrap_config, SystemName, ClusterName},
                         BootstrapConfig
@@ -478,7 +479,7 @@ existing_uid(_SystemName, _Uid, _Dir, _ClusterName, _Machine, _Members) ->
 %% retention policy. Ra restores state from snapshots, so a changed policy would
 %% otherwise be ignored silently on this node alone.
 verify_persisted_member_config(MemberDir, ClusterName, Uid,
-                               {module, imboy_journal_wal_machine, Config}, Members) ->
+                               {module, Module, Config}, Members) ->
     ServerId = {ClusterName, node()},
     Voters = lists:sort([{ClusterName, N} || N <- Members]),
     Persisted =
@@ -488,9 +489,10 @@ verify_persisted_member_config(MemberDir, ClusterName, Uid,
     case Persisted of
         {ok, #{id := ServerId, cluster_name := ClusterName, uid := Uid,
                initial_members := Ids,
-               machine := {module, imboy_journal_wal_machine, Stored}}} ->
+               machine := {module, Module, Stored}}} ->
             case lists:sort(Ids) =:= Voters andalso
-                 retention_policy(Stored) =:= retention_policy(Config) of
+                 retention_policy(Stored) =:= retention_policy(Config) andalso
+                 maps:find(projection_authority, Stored) =:= maps:find(projection_authority, Config) of
                 true -> ok;
                 false -> {error, {ra_member_config_mismatch, ServerId}}
             end;
@@ -667,17 +669,31 @@ machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
         is_integer(MaxPartitions) andalso MaxPartitions > 0,
     case ValidConsumers andalso ValidLimits of
         true ->
-            {module, imboy_journal_wal_machine,
-             #{name => ClusterName, max_events => MaxEvents,
+            Config = #{name => ClusterName, max_events => MaxEvents,
                max_payload_bytes => MaxPayloadBytes, max_read_page_size => MaxReadPageSize,
                required_consumers => Consumers,
                max_pending_payload_bytes => PendingBytes,
                snapshot_interval => SnapshotInterval,
                max_dedup_entries => MaxDedupEntries,
-               max_partitions => MaxPartitions}};
+               max_partitions => MaxPartitions},
+            projection_machine(application:get_env(imboy_journal, projection_authority), Config);
         false ->
             error(invalid_wal_configuration)
     end.
+
+%% The public trust root selects a distinct Ra module for fresh R2 stores.
+%% Persisted module and authority are checked before any member can restart.
+projection_machine(undefined, Config) ->
+    {module, imboy_journal_wal_machine, Config};
+projection_machine({ok, {{D,T,L},Public}=Root}, Config)
+  when is_binary(Public), byte_size(Public) =:= 32 ->
+    case lists:all(fun(B) -> is_binary(B) andalso byte_size(B)>0 andalso
+                             byte_size(B)=<128 end, [D,T,L]) of
+        true -> {module, imboy_journal_decision_machine, Config#{projection_authority => Root}};
+        false -> error(invalid_projection_authority)
+    end;
+projection_machine(_, _) ->
+    error(invalid_projection_authority).
 
 ra_system_config(SystemName, RaDataDir) ->
     #{

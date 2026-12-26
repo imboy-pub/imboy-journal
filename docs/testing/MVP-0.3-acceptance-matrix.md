@@ -127,3 +127,9 @@ Total disk cost for three replicas must include actual WAL/segment/snapshot usag
 
 **状态 / Status:** 当前未定义正式生产负载 profile，P-001 仍为 NOT_RUN。不得将默认 `max_events=100000` 或 `max_pending_payload_bytes=1GiB` 解释为已满足 30 分钟容量。
 **Status:** The formal production load profile is not yet defined; P-001 remains NOT_RUN. The default `max_events=100000` and `max_pending_payload_bytes=1GiB` must not be represented as proof of 30-minute capacity.
+
+## 投影 checkpoint 所有权 / Projection checkpoint ownership
+
+**HOLD。** `imboy_journal_checkpoint_owner_tests` 通过状态机单测，覆盖已登记分区旧命令拒绝、交接、已提交前缀回退拒绝、同位置重试及多消费者回收边界。测试夹具提供模拟的已验证上下文。内部纯函数 `apply_verified_checkpoint/4` 校验操作、身份、分区、位置及日志索引绑定，再复用原 checkpoint 与回收逻辑。测试覆盖 Erlang term 往返，以及用 Ra 3.3.0 的 `ra_log_snapshot` 对合成状态执行独占临时目录写入、校验与读回。未启动 Ra 节点。v62 没有登记入口，未登记分区仍按旧规则推进。后续版本必须独立验证与本次应用绑定的身份、PG 已提交连续位置及应用时租约有效性。不得从命令直接读取验证结论，也不得依赖 Ra 提交前的时间戳。仍需真实单成员和三成员交接、过期、快照恢复和换主验证。
+
+**HOLD.** `imboy_journal_checkpoint_owner_tests` covers legacy command rejection on registered partitions, handoff, committed prefix regression, retries and multi-consumer reclamation in state-machine unit tests. Fixtures supply synthetic verified contexts. The internal pure function `apply_verified_checkpoint/4` checks operation, identity, partition, position and log index bindings before reusing checkpoint and reclamation logic. Tests cover Erlang term round trips and writing, validating and recovering synthetic state via Ra 3.3.0 `ra_log_snapshot` in a private temporary directory. No Ra server was started. Version 62 has no registration entry point and unregistered partitions retain legacy behavior. A future version must independently verify identity, the committed PG prefix and lease validity at application, bound to that application. Never take verification results from commands or rely on pre-commit Ra timestamps. Real single-member and three-member handoffs, expiry, snapshot recovery and leadership changes remain unverified.

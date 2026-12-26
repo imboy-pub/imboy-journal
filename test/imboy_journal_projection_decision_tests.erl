@@ -1,0 +1,143 @@
+-module(imboy_journal_projection_decision_tests).
+-include_lib("eunit/include/eunit.hrl").
+-define(D, imboy_journal_projection_decision).
+-define(M, imboy_journal_wal_machine).
+-define(K, {<<"c">>, <<"p">>}).
+-define(DOM, {<<"deployment">>, <<"tenant">>, <<"lineage">>}).
+-define(A, {<<"blue">>, 1, <<"one">>}).
+-define(B, {<<"green">>, 2, <<"two">>}).
+-define(C, {<<"blue-restarted">>, 3, <<"three">>}).
+-define(META, #{machine_version => 63, index => 9}).
+-define(FIRST, {commit, ?A, <<"d1">>, 0, 1, <<"e1">>, 2}).
+
+setup() ->
+    {Public, Private} = crypto:generate_key(eddsa, ed25519),
+    S = ?M:init(#{name => test, required_consumers => [<<"c">>]}),
+    Events = #{<<"e1">> => #{event_id => <<"e1">>, partition_key => <<"p">>, partition_seq => 1},
+               <<"e2">> => #{event_id => <<"e2">>, partition_key => <<"p">>, partition_seq => 2}},
+    T = gb_trees:from_orddict([{1, {<<"e1">>, 3}}, {2, {<<"e2">>, 4}}]),
+    {Private, S#{projection_authority => {?DOM, Public}, events => Events,
+                 partition_seq => #{<<"p">> => 2}, partition_index => #{<<"p">> => T}}}.
+
+sign(Key, Payload) ->
+    Sig = crypto:sign(eddsa, none, term_to_binary(Payload, [deterministic]), [Key, ed25519]),
+    {projection_decision, Payload, Sig}.
+
+step(Key, Id, Op, S) ->
+    ?D:apply(?META, sign(Key, {imboy_projection_v1, ?DOM, ?K, Id, Op}), S).
+
+active(Key, Id, Prefix, S) ->
+    {ok, I} = step(Key, Id, {install, Prefix}, S),
+    {ok, I} = step(Key, Id, {install, Prefix}, I),
+    {ok, A} = step(Key, Id, {activate, Prefix}, I),
+    {ok, A} = step(Key, Id, {activate, Prefix}, A),
+    A.
+
+% This unit test models the caller's successful checkpoint, not actual reclaim.
+advance(Key, Id, Op, S) ->
+    {advance, N, <<"c">>, <<"p">>, Seq} = step(Key, Id, Op, S),
+    N#{checkpoints := #{?K => Seq}}.
+
+committed_decision_test() ->
+    {Key, S} = setup(),
+    A = active(Key, ?A, 0, S),
+    ?assertMatch({error, _}, step(Key, ?A, {commit, ?A, <<"d2">>, 1, 2, <<"e2">>, 2}, A)),
+    ?assertMatch({error, _}, step(Key, ?A, setelement(6, ?FIRST, <<"e2">>), A)),
+    ?assertMatch({error, _}, step(Key, ?A, setelement(7, ?FIRST, 0), A)),
+    ?assertMatch({error, _}, step(Key, ?A, ?FIRST, A#{events := #{}})),
+    ?assertMatch({error, _}, step(Key, ?A, ?FIRST, A#{partition_index := #{}})),
+    N = advance(Key, ?A, ?FIRST, A),
+    ?assertEqual({duplicate, 1}, step(Key, ?A, ?FIRST, N#{events := #{}})),
+    ?assertMatch({error, _}, step(Key, ?A, setelement(6, ?FIRST, <<"e2">>), N)),
+    ?assertMatch({error, _}, step(Key, ?A, {commit, ?A, <<"d1">>, 1, 2, <<"e2">>, 2}, N)),
+    ?assertMatch({error, _}, step(Key, ?A, setelement(3, ?FIRST, <<"other">>), N)).
+
+handoff_test() ->
+    {Key, S} = setup(),
+    A = active(Key, ?A, 0, S),
+    {ok, F} = step(Key, ?A, {freeze, 2}, A),
+    ?assertMatch({error, _}, step(Key, ?A, ?FIRST, F)),
+    ?assertMatch({error, _}, step(Key, ?B, {install, 1}, F)),
+    ?assertMatch({error, _}, step(Key, ?A, {activate, 2}, F)),
+    B = active(Key, ?B, 2, binary_to_term(term_to_binary(F), [safe])),
+    ?assertMatch({error, _}, step(Key, ?A, ?FIRST, B)),
+    ?assertMatch({error, _}, step(Key, ?B, setelement(2, ?FIRST, ?B), B)),
+    Recover = setelement(1, ?FIRST, recover),
+    ?assertMatch({error, _}, step(Key, ?B, setelement(2, Recover, ?B), B)),
+    ?assertMatch({error, _}, step(Key, ?B, setelement(2, Recover, {<<"x">>,1,<<"one">>}), B)),
+    N = advance(Key, ?B, Recover, B),
+    {ok, F2} = step(Key, ?B, {freeze, 2}, N),
+    C = active(Key, ?C, 2, binary_to_term(term_to_binary(F2), [safe])),
+    ?assertMatch({error, _}, step(Key, ?B, Recover, C)),
+    Done = advance(Key, ?C, {recover, ?A, <<"d2">>, 1, 2, <<"e2">>, 2}, C),
+    ?assertMatch({error, _}, step(Key, ?C, {freeze, 1}, Done)).
+
+authority_test() ->
+    {Key, S} = setup(),
+    Payload = {imboy_projection_v1, ?DOM, ?K, ?A, {install, 0}},
+    Cmd = sign(Key, Payload),
+    {Wrong, _} = setup(),
+    [?assertMatch({error, _}, ?D:apply(?META, Bad, S))
+        || Bad <- [sign(Wrong, Payload), setelement(3, Cmd, <<>>),
+                   setelement(2, Cmd, setelement(3, Payload, {<<"c">>, <<"other">>})),
+                   sign(Key, setelement(5, Payload, {install, 1})),
+                   sign(Key, setelement(3, Payload, {<<"other">>, <<"p">>})),
+                   sign(Key, setelement(2, Payload, setelement(1, ?DOM, <<"new">>))),
+                   sign(Key, setelement(2, Payload, setelement(2, ?DOM, <<"new">>))),
+                   sign(Key, setelement(2, Payload, setelement(3, ?DOM, <<"new">>)))]],
+    ?assertMatch({error, _}, ?D:apply(?META, Cmd, maps:remove(projection_authority, S))),
+    ?assertMatch({error, _}, ?D:apply(#{index => 1, machine_version => 62}, Cmd, S)).
+
+receipt_boundary_test() ->
+    {Key, S} = setup(),
+    A = active(Key, ?A, 0, S),
+    ?assertEqual({error, projection_receipts_full},
+                 step(Key, ?A, ?FIRST, A#{max_dedup_entries := 0})),
+    N = advance(Key, ?A, ?FIRST, A),
+    ?assertMatch({error, _}, step(Key, ?A, setelement(1, ?FIRST, recover), N)),
+    {ok,F} = step(Key, ?A, {freeze,2}, N),
+    B = active(Key, ?B, 2, F),
+    ?assertMatch({error, _}, step(Key, ?B, ?FIRST, B)),
+    ?assertEqual({duplicate,1}, step(Key, ?B, setelement(1, ?FIRST, recover), B)).
+
+event_length_test() ->
+    {Key, S} = setup(),
+    Event = binary:copy(<<"x">>,1024),
+    Entry = #{event_id => Event, partition_key => <<"p">>, partition_seq => 1},
+    T = gb_trees:from_orddict([{1,{Event,3}}]),
+    A = active(Key, ?A, 0, S#{events := #{Event => Entry}, partition_index := #{<<"p">> => T}}),
+    ?assertMatch({advance,_,_,_,1}, step(Key, ?A, setelement(6,?FIRST,Event), A)),
+    ?assertEqual({error,invalid_projection_decision},
+                 step(Key, ?A, setelement(6,?FIRST,<<Event/binary,1>>), A)).
+
+-define(V63, imboy_journal_decision_machine).
+
+multi_consumer_reclaim_test() ->
+    {Pub, Key} = crypto:generate_key(eddsa, ed25519),
+    S = ?V63:init(#{name => test, required_consumers => [<<"c">>, <<"search">>],
+                    projection_authority => {?DOM, Pub}}),
+    E = #{event_id => <<"e1">>, partition_key => <<"p">>, schema_version => 1,
+          payload => <<"synthetic">>, idempotency_key => <<"k">>, event_type => <<"message.created">>},
+    Apply = fun(N, Cmd, State) ->
+        ?V63:apply(#{index => N, machine_version => 63, system_time => 1000 + N}, Cmd, State)
+    end,
+    {S1, {ok, committed, _, _, 1}} = Apply(1, {append, E}, S),
+    Cmd = fun(C, Op) -> sign(Key, {imboy_projection_v1, ?DOM, {C, <<"p">>}, ?A, Op}) end,
+    {S2, ok} = Apply(2, Cmd(<<"c">>, {install,0}), S1),
+    {S3, ok} = Apply(3, Cmd(<<"c">>, {activate,0}), S2),
+    First = Cmd(<<"c">>, setelement(7, ?FIRST, 1)),
+    {S4, {ok, checkpointed,1}, []} = Apply(4, First, S3),
+    ?assertEqual([1], ?M:live_indexes(S4)),
+    ?assertMatch({S4,{error,_}}, Apply(5, {checkpoint,<<"search">>,<<"p">>,1}, S4)),
+    ?assertMatch({S4,{error,_}}, Apply(6, setelement(3, First, <<0:512>>), S4)),
+    {S7, ok} = Apply(7, Cmd(<<"search">>, {install,0}), S4),
+    {S8, ok} = Apply(8, Cmd(<<"search">>, {activate,0}), S7),
+    ?assertMatch({S8,{error,projection_decision_conflict}},
+                 Apply(9, Cmd(<<"search">>, setelement(7,?FIRST,1)), S8)),
+    Other = Cmd(<<"search">>, {commit,?A,<<"s1">>,0,1,<<"e1">>,1}),
+    Result = Apply(10, Other, S8),
+    ?assertEqual(Result, Apply(10, Other, binary_to_term(term_to_binary(S8), [safe]))),
+    {Done, {ok, checkpointed,1}, [{release_cursor,10,Done}]} = Result,
+    ?assertEqual([], ?M:live_indexes(Done)),
+    ?assertMatch({_,_,1,1,1}, ?V63:progress(?K, Done)),
+    ?assertEqual({Done,{ok,checkpointed,1}}, Apply(11, First, Done)).
