@@ -141,3 +141,32 @@ multi_consumer_reclaim_test() ->
     ?assertEqual([], ?M:live_indexes(Done)),
     ?assertMatch({_,_,1,1,1}, ?V63:progress(?K, Done)),
     ?assertEqual({Done,{ok,checkpointed,1}}, Apply(11, First, Done)).
+
+wire_role_test() ->
+    Ops = [<<"projection_submit">>, <<"projection_progress">>],
+    Role = <<"projection">>,
+    lists:foreach(fun(Op) ->
+        [ ?assertNot(imboy_journal_transport:op_allowed(R,Op,#{}))
+          || R <- [Role,<<"backend">>,<<"read_only">>]],
+        Config = #{role_ops => #{Role => Ops}},
+        ?assert(imboy_journal_transport:op_allowed(Role,Op,Config)),
+        ?assertNot(imboy_journal_transport:op_allowed(Role,Op,Config#{role_deny_ops => #{Role => Ops}})),
+        ?assertMatch({error,_},imboy_journal_transport:decode_op(Op,#{},5000))
+    end,Ops).
+
+wire_actor_binding_test() ->
+    {Key,S} = setup(),
+    {projection_decision,_,Sig} = sign(Key,{imboy_projection_v1,?DOM,?K,?A,{install,0}}),
+    B = fun base64:encode/1,
+    Args = #{<<"domain">> => [B(X) || X <- tuple_to_list(?DOM)],
+             <<"key">> => [B(<<"c">>),B(<<"p">>)],
+             <<"actor">> => [B(<<"blue">>),1,B(<<"one">>)],
+             <<"action">> => [<<"install">>,0], <<"signature">> => B(Sig)},
+    Decode = fun(A) -> imboy_journal_transport:decode_op(<<"projection_submit">>,A,5000) end,
+    {ok,{projection_wire,Cmd,5000}} = Decode(Args),
+    ?assertMatch({ok,_},?D:apply(?META,Cmd,S)),
+    {ok,{projection_wire,Changed,_}} = Decode(Args#{<<"actor">> := [B(<<"green">>),1,B(<<"one">>)]}),
+    ?assertMatch({error,invalid_projection_decision},?D:apply(?META,Changed,S)),
+    ?assertMatch({error,_},Decode(Args#{<<"extra">> => true})),
+    ?assertMatch({error,_},Decode(Args#{<<"signature">> := B(<<1>>)})),
+    ?assertMatch({error,_},Decode(Args#{<<"action">> := [<<"other">>,0]})).

@@ -780,7 +780,7 @@ parse_request(Line) when is_binary(Line) ->
         #{<<"v">> := ?PROTOCOL_VERSION, <<"req">> := ReqId, <<"op">> := Op, <<"args">> := Args} when
             is_binary(ReqId), byte_size(ReqId) =< 128, is_binary(Op), is_map(Args)
         ->
-            case lists:member(Op, ?OPS) of
+            case lists:member(Op, [<<"projection_progress">>, <<"projection_submit">> | ?OPS]) of
                 true -> {ok, ReqId, Op, Args};
                 false -> {error, <<"unknown_op">>}
             end;
@@ -862,6 +862,11 @@ default_role_ops(_) -> [].
 %% Rebuild the exact call shape for each whitelisted op. Unknown keys are
 %% dropped by construction (never forwarded to the facade).
 -spec decode_op(binary(), map(), pos_integer()) -> {ok, term()} | {error, binary()}.
+decode_op(Op, Args, Max) when Op =:= <<"projection_progress">>; Op =:= <<"projection_submit">> ->
+    case imboy_journal_projection_wire:decode(Op, Args) of
+        {ok, Call} -> {ok, {projection_wire, Call, min(5000, Max)}};
+        Error -> Error
+    end;
 decode_op(<<"health">>, _Args, _DeadlineMax) ->
     {ok, {health}};
 decode_op(<<"overview">>, _Args, _DeadlineMax) ->
@@ -2980,6 +2985,8 @@ run_op(ReqId, Op, Call) ->
             failure(ReqId, <<"op_failed">>)
     end.
 
+execute({projection_wire, Call, Timeout}) ->
+    imboy_journal_projection_wire:execute(Call, Timeout);
 execute({health}) ->
     imboy_journal:health();
 execute({overview}) ->
