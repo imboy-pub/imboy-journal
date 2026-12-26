@@ -10,7 +10,11 @@ version() -> 63.
 init(#{projection_authority := {{D,T,L},Key}=Authority, required_consumers := [_|_]}=Conf)
   when is_binary(D), byte_size(D)>0, is_binary(T), byte_size(T)>0,
        is_binary(L), byte_size(L)>0, is_binary(Key), byte_size(Key)=:=32 ->
-    (?W:init(Conf))#{projection_authority => Authority}.
+    State = (?W:init(Conf))#{projection_authority => Authority},
+    case maps:find(projection_deadline, Conf) of
+        error -> State;
+        {ok,true} -> State#{projection_deadline => true}
+    end.
 
 init_aux(N) -> ?W:init_aux(N).
 handle_aux(R,T,C,A,I) -> ?W:handle_aux(R,T,C,A,I).

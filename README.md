@@ -110,3 +110,9 @@ The owner enables encryption once per tenant, group and cutover epoch. Retries r
 control event. Plain messages and plaintext edits are refused after commit. C2G schema 3 carries
 opaque ciphertext. Protocol validation and key distribution belong to the application and clients.
 Do not downgrade a cluster after enabling encryption.
+
+### 投影命令的签名截止时间 / Signed projection command deadline
+
+仅在新建 v63 隔离库中，将所有成员和中继的 `imboy_journal.projection_deadline` 同时设为 `true`。该设置随 Ra 成员配置持久化，重启时不允许切换。启用后，激活、提交和恢复使用 `imboy_projection_v2`，签名覆盖主库租约截止时间（向下取整到 Unix 毫秒）。安装与冻结保留 v1。未启用的旧库保持原协议，不能原地当作新库。Ra 3.3.0 的日志创建时间必须早于截止时间。此检查依赖时钟可比性，只能拒绝在日志创建时已经过期的命令，无法证明排队后应用时仍然有效。正式所有权验收仍为 HOLD。
+
+Set `imboy_journal.projection_deadline` to `true` on every member and relay of a fresh isolated v63 store. Ra persists this setting in member configuration and refuses a change on restart. Activation, commit and recovery use `imboy_projection_v2` with the primary lease deadline signed in Unix milliseconds rounded down. Installation and freezing retain v1. Existing stores without this setting retain their original protocol and require separate migration. The Ra 3.3.0 command creation timestamp must precede the deadline. This check assumes comparable clocks and covers expiry at command creation only. It cannot prove lease validity after queueing at application time. Formal ownership acceptance remains on HOLD.

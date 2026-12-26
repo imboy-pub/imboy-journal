@@ -7,9 +7,21 @@
                  | {duplicate, pos_integer()} | {error, atom()}.
 
 -spec apply(map(), term(), map()) -> outcome().
-apply(#{index := Index, machine_version := 63} = Meta,
-      {projection_decision, {imboy_projection_v1, Domain, K, Id, Op} = Payload, Sig},
-      #{projection_authority := {Domain, Key}} = State)
+%% Ra system_time is command creation time. It cannot certify time spent in the log.
+apply(#{system_time := Ts}=Meta,
+      {projection_decision,{imboy_projection_v2,Domain,K,Id,Op,Until}=Payload,Sig},
+      #{projection_authority := {Domain,Key},projection_deadline := true}=State)
+  when is_integer(Ts), Ts > 0, is_integer(Until), Ts < Until, Until < 1 bsl 63 ->
+    verify(Meta,Payload,Sig,Key,K,Id,Op,State);
+apply(Meta,{projection_decision,{imboy_projection_v1,Domain,K,Id,Op}=Payload,Sig},
+      #{projection_authority := {Domain,Key}}=State)
+  when not is_map_key(projection_deadline,State); element(1,Op) =:= install; element(1,Op) =:= freeze ->
+    verify(Meta,Payload,Sig,Key,K,Id,Op,State);
+apply(_,_,_) ->
+    {error,invalid_projection_authority}.
+
+verify(#{index := Index,machine_version := 63}=Meta,Payload,Sig,Key,K,Id,Op,
+       #{projection_authority := {Domain,Key}}=State)
   when is_integer(Index), Index > 0, is_binary(Key), byte_size(Key) =:= 32,
        is_binary(Sig), byte_size(Sig) =:= 64 ->
     case valid_domain(Domain) andalso valid_key(K) andalso valid_id(Id)
@@ -18,7 +30,7 @@ apply(#{index := Index, machine_version := 63} = Meta,
         true -> dispatch(Meta, K, Id, Op, State);
         false -> {error, invalid_projection_decision}
     end;
-apply(_, _, _) ->
+verify(_, _, _, _, _, _, _, _) ->
     {error, invalid_projection_authority}.
 
 encode(Term) -> term_to_binary(Term, [deterministic]).

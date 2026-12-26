@@ -492,6 +492,7 @@ verify_persisted_member_config(MemberDir, ClusterName, Uid,
                machine := {module, Module, Stored}}} ->
             case lists:sort(Ids) =:= Voters andalso
                  retention_policy(Stored) =:= retention_policy(Config) andalso
+                 maps:find(projection_deadline, Stored) =:= maps:find(projection_deadline, Config) andalso
                  maps:find(projection_authority, Stored) =:= maps:find(projection_authority, Config) of
                 true -> ok;
                 false -> {error, {ra_member_config_mismatch, ServerId}}
@@ -684,12 +685,21 @@ machine_config(ClusterName, MaxEvents, MaxPayloadBytes, MaxReadPageSize) ->
 %% The public trust root selects a distinct Ra module for fresh R2 stores.
 %% Persisted module and authority are checked before any member can restart.
 projection_machine(undefined, Config) ->
-    {module, imboy_journal_wal_machine, Config};
+    case application:get_env(imboy_journal, projection_deadline) of
+        undefined -> {module, imboy_journal_wal_machine, Config};
+        _ -> error(missing_projection_authority)
+    end;
 projection_machine({ok, {{D,T,L},Public}=Root}, Config)
   when is_binary(Public), byte_size(Public) =:= 32 ->
     case lists:all(fun(B) -> is_binary(B) andalso byte_size(B)>0 andalso
                              byte_size(B)=<128 end, [D,T,L]) of
-        true -> {module, imboy_journal_decision_machine, Config#{projection_authority => Root}};
+        true ->
+            Bound = Config#{projection_authority => Root},
+            case application:get_env(imboy_journal, projection_deadline) of
+                undefined -> {module, imboy_journal_decision_machine, Bound};
+                {ok,true} -> {module, imboy_journal_decision_machine, Bound#{projection_deadline => true}};
+                _ -> error(invalid_projection_deadline)
+            end;
         false -> error(invalid_projection_authority)
     end;
 projection_machine(_, _) ->

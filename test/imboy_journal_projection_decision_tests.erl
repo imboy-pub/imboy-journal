@@ -170,3 +170,22 @@ wire_actor_binding_test() ->
     ?assertMatch({error,_},Decode(Args#{<<"extra">> => true})),
     ?assertMatch({error,_},Decode(Args#{<<"signature">> := B(<<1>>)})),
     ?assertMatch({error,_},Decode(Args#{<<"action">> := [<<"other">>,0]})).
+
+signed_deadline_test() ->
+    {Key, S} = setup(),
+    Strict = S#{projection_deadline => true},
+    {ok, I} = step(Key, ?A, {install,0}, Strict),
+    Sign = fun(Op) -> sign(Key,{imboy_projection_v2,?DOM,?K,?A,Op,1001}) end,
+    Meta = maps:put(system_time,1000,?META),
+    ?assertMatch({error,_}, step(Key,?A,{activate,0},I)),
+    {ok, A} = ?D:apply(Meta,Sign({activate,0}),I),
+    Cmd = Sign(?FIRST),
+    ?assertMatch({advance,_,_,_,1}, ?D:apply(Meta,Cmd,A)),
+    ?assertEqual(?D:apply(Meta,Cmd,A), ?D:apply(Meta,Cmd,binary_to_term(term_to_binary(A)))),
+    ?assertMatch({error,_}, step(Key,?A,?FIRST,A)),
+    ?assertMatch({error,_}, ?D:apply(Meta,Cmd,maps:remove(projection_deadline,A))),
+    {projection_decision,Payload,Sig} = Cmd,
+    ?assertMatch({error,_},?D:apply(Meta,{projection_decision,setelement(6,Payload,2000),Sig},A)),
+    lists:foreach(fun(M) ->
+        ?assertMatch({A,{error,_}}, ?V63:apply(M,Cmd,A))
+    end,[?META,Meta#{system_time := 1001},Meta#{system_time := 1100},Meta#{system_time := -1}]).

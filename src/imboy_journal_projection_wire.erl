@@ -9,11 +9,16 @@ decode(Name, Args) ->
         case Name of
             <<"projection_progress">> when map_size(Args) =:= 1 ->
                 {ok,{progress,K}};
-            <<"projection_submit">> when map_size(Args) =:= 5 ->
+            <<"projection_submit">> ->
                 #{<<"domain">> := [D,T,L], <<"actor">> := Actor,
                   <<"action">> := Action, <<"signature">> := Sig} = Args,
                 Domain = {field(D,256),field(T,256),field(L,256)},
-                Payload = {imboy_projection_v1,Domain,K,actor(Actor),action(Action)},
+                Payload = case Args of
+                    #{<<"lease_until_ms">> := Until} when map_size(Args) =:= 6, Until > 0 ->
+                        {imboy_projection_v2,Domain,K,actor(Actor),action(Action),seq(Until)};
+                    _ when map_size(Args) =:= 5 ->
+                        {imboy_projection_v1,Domain,K,actor(Actor),action(Action)}
+                end,
                 <<_:512>> = Signature = field(Sig,64),
                 {ok,{projection_decision,Payload,Signature}}
         end

@@ -20,6 +20,7 @@ three_member_cluster_commits_with_one_follower_down() ->
         ok = ensure_ra_system_local(SystemName, filename:join(BaseDir, "local")),
         ok = ensure_ra_system_remote(Node1, SystemName, filename:join(BaseDir, "peer-a")),
         ok = ensure_ra_system_remote(Node2, SystemName, filename:join(BaseDir, "peer-b")),
+        ok = deadline_quorum(SystemName, Members),
         Machine = {module, imboy_journal_wal_machine,
                    #{name => ClusterName, max_events => 1000,
                      max_payload_bytes => 4096, max_read_page_size => 100,
@@ -49,6 +50,35 @@ three_member_cluster_commits_with_one_follower_down() ->
         _ = try peer:stop(Peer2) catch _:_ -> ok end,
         _ = file:del_dir_r(BaseDir)
     end.
+
+deadline_quorum(SystemName, Members) ->
+    Name = journal_deadline_quorum,
+    [Server|_] = Voters = [{Name,N} || {_,N} <- Members],
+    {Public,Private} = crypto:generate_key(eddsa,ed25519),
+    D = {<<"lab">>,<<"t">>,<<"line">>},
+    K = {<<"pg">>,<<"conversation-1">>},
+    A = {<<"blue">>,1,<<"first">>},
+    Config = #{name => Name,required_consumers => [<<"pg">>,<<"hold">>],
+               projection_authority => {D,Public},projection_deadline => true},
+    {ok,Started,[]} = ra:start_cluster(SystemName,Name,{module,imboy_journal_decision_machine,Config},Voters),
+    ?assertEqual(3,length(Started)),
+    Event = event(<<"e">>,<<"key">>),
+    {ok,{ok,committed,_,_,1},_} = ra:process_command(Server,{append,Event},15000),
+    Send = fun(Payload) ->
+        Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Private,ed25519]),
+        ra:process_command(Server,{projection_decision,Payload,Sig},15000)
+    end,
+    Future = erlang:system_time(millisecond) + 60000,
+    {ok,ok,_} = Send({imboy_projection_v1,D,K,A,{install,0}}),
+    {ok,ok,_} = Send({imboy_projection_v2,D,K,A,{activate,0},Future}),
+    Op = {commit,A,<<"d">>,0,1,<<"e">>,1},
+    {ok,{error,_},_} = Send({imboy_projection_v1,D,K,A,Op}),
+    {ok,{error,_},_} = Send({imboy_projection_v2,D,K,A,Op,1}),
+    Query = {imboy_journal_decision_machine,progress,[K]},
+    {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
+    {ok,{ok,checkpointed,1},_} = Send({imboy_projection_v2,D,K,A,Op,Future}),
+    {ok,{_,{active,A,1},1,0,1},_} = ra:consistent_query(Server,Query,10000),
+    ok.
 
 ensure_distribution() ->
     case node() of
