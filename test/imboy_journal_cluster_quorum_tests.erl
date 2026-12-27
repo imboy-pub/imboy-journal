@@ -18,9 +18,14 @@ apply(#{system_time := Ts}=Meta,
 apply(Meta, Cmd, State) -> ?V63:apply(Meta,Cmd,State).
 
 deadline_crossing_counterexample_test_() ->
-    {timeout, 30, fun deadline_crossing_counterexample/0}.
+    [{"one consumer permits reclaim",
+      {timeout, 30, fun() -> deadline_crossing([<<"pg">>], 1, delayed) end}},
+     {"second consumer retains the event",
+      {timeout, 30, fun() -> deadline_crossing([<<"pg">>,<<"hold">>], 0, delayed) end}},
+     {"timely acceptance survives restart after cutoff",
+      {timeout, 30, fun() -> deadline_crossing([<<"pg">>], 1, timely) end}}].
 
-deadline_crossing_counterexample() ->
+deadline_crossing(Consumers, Reclaimed, Delivery) ->
     ok = ensure_distribution(),
     Suffix = integer_to_list(erlang:unique_integer([positive])),
     System = list_to_atom("journal_crossing_system_" ++ Suffix),
@@ -33,7 +38,7 @@ deadline_crossing_counterexample() ->
         D = {<<"lab">>,<<"t">>,<<"line">>},
         K = {<<"pg">>,<<"conversation-1">>},
         A = {<<"blue">>,1,<<"first">>},
-        Config = #{name => Name, required_consumers => [<<"pg">>,<<"hold">>],
+        Config = #{name => Name, required_consumers => Consumers,
                    projection_authority => {D,Pub}, projection_deadline => true},
         {ok,[Server],[]} = ra:start_cluster(System,Name,{module,?MODULE,Config},[Server]),
         Send = fun(Payload) ->
@@ -46,13 +51,19 @@ deadline_crossing_counterexample() ->
         {ok,ok,_} = Send({imboy_projection_v2,D,K,A,{activate,0},erlang:system_time(millisecond)+60000}),
         {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
         Until = erlang:system_time(millisecond) + 500,
-        Op = {commit,A,<<"delayed">>,0,1,<<"e">>,1},
-        %% Current protocol violates the first-application contract. This must
-        %% become an unchanged-state assertion when the protocol is repaired.
+        Decision = atom_to_binary(Delivery),
+        Op = {commit,A,Decision,0,1,<<"e">>,1},
+        %% The delayed case characterizes a known contract failure.
         {ok,{ok,checkpointed,1},_} = Send({imboy_projection_v2,D,K,A,Op,Until}),
-        ?assert(erlang:system_time(millisecond) >= Until),
+        case Delivery of
+            timely ->
+                ?assert(erlang:system_time(millisecond) < Until),
+                timer:sleep(max(0, Until - erlang:system_time(millisecond) + 10));
+            delayed ->
+                ?assert(erlang:system_time(millisecond) >= Until)
+        end,
         {ok,Progress,_} = ra:consistent_query(Server,Query,10000),
-        ?assertMatch({_,{active,A,1},1,0,1}, Progress),
+        ?assertMatch({_,{active,A,1},1,Reclaimed,1}, Progress),
         ok = ra:stop_server(System,Server),
         ok = ra:restart_server(System,Server),
         {ok,Progress,_} = ra:consistent_query(Server,Query,10000)
