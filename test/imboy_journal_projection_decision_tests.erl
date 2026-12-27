@@ -214,3 +214,27 @@ historical_deadline_replay_test() ->
     ?assertEqual(Result, ?V63:apply(Meta,Cmd,A)),
     ?assertMatch({_,{active,?A,1},1,0,1}, ?V63:progress(?K,After)),
     ?assertMatch({A,{error,_}}, ?V63:apply(Meta#{system_time := Until},Cmd,A)).
+
+expired_authorization_replay_test() ->
+    {Key, S} = setup(),
+    {ok, Installed} = step(Key, ?A, {install,0}, S#{projection_deadline => true}),
+    Until = 1001,
+    Sign = fun(Id, Op) -> sign(Key, {imboy_projection_v2,?DOM,?K,Id,Op,Until}) end,
+    Before = maps:put(system_time, Until - 1, ?META),
+    {Active,ok} = ?V63:apply(Before, Sign(?A,{activate,0}), Installed),
+    {ok,Frozen} = step(Key, ?A, {freeze,0}, Active),
+    {ok,NextInstalled} = step(Key, ?B, {install,0}, Frozen),
+    {NextActive,ok} = ?V63:apply(Before, Sign(?B,{activate,0}), NextInstalled),
+    Cases = [{Installed,Sign(?A,{activate,0})},
+             {Active,Sign(?A,?FIRST)},
+             {NextActive,Sign(?B,{recover,?A,<<"d1">>,0,1,<<"e1">>,2})}],
+    lists:foreach(fun({State, Cmd}) ->
+        lists:foreach(fun(Ts) ->
+            Meta = Before#{system_time := Ts},
+            Expected = {State,{error,invalid_projection_authority}},
+            ?assertEqual(Expected, ?V63:apply(Meta,Cmd,State)),
+            {LoggedMeta, LoggedCmd, Restored} =
+                binary_to_term(term_to_binary({Meta, Cmd, State}), [safe]),
+            ?assertEqual(Expected, ?V63:apply(LoggedMeta,LoggedCmd,Restored))
+        end, [Until, Until + 1])
+    end, Cases).
