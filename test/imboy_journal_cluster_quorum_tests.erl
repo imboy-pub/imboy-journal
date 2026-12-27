@@ -1,5 +1,65 @@
 -module(imboy_journal_cluster_quorum_tests).
 -include_lib("eunit/include/eunit.hrl").
+-export([init/1, version/0, apply/3, overview/1]).
+-define(V63, imboy_journal_decision_machine).
+
+init(Config) -> ?V63:init(Config).
+version() -> ?V63:version().
+overview(State) -> ?V63:overview(State).
+
+%% Test-only delay after Ra has already persisted the command metadata.
+apply(#{system_time := Ts}=Meta,
+      {projection_decision,{imboy_projection_v2,_,_,_,{commit,_,<<"delayed">>,_,_,_,_},Until},_}=Cmd,
+      State) when Ts < Until ->
+    Delay = max(0, Until - erlang:system_time(millisecond) + 10),
+    timer:sleep(Delay),
+    true = erlang:system_time(millisecond) >= Until,
+    ?V63:apply(Meta,Cmd,State);
+apply(Meta, Cmd, State) -> ?V63:apply(Meta,Cmd,State).
+
+deadline_crossing_counterexample_test_() ->
+    {timeout, 30, fun deadline_crossing_counterexample/0}.
+
+deadline_crossing_counterexample() ->
+    ok = ensure_distribution(),
+    Suffix = integer_to_list(erlang:unique_integer([positive])),
+    System = list_to_atom("journal_crossing_system_" ++ Suffix),
+    Name = list_to_atom("journal_crossing_" ++ Suffix),
+    Dir = filename:join("/tmp", atom_to_list(Name)),
+    Server = {Name,node()},
+    try
+        ok = ensure_ra_system_local(System,Dir),
+        {Pub,Key} = crypto:generate_key(eddsa,ed25519),
+        D = {<<"lab">>,<<"t">>,<<"line">>},
+        K = {<<"pg">>,<<"conversation-1">>},
+        A = {<<"blue">>,1,<<"first">>},
+        Config = #{name => Name, required_consumers => [<<"pg">>,<<"hold">>],
+                   projection_authority => {D,Pub}, projection_deadline => true},
+        {ok,[Server],[]} = ra:start_cluster(System,Name,{module,?MODULE,Config},[Server]),
+        Send = fun(Payload) ->
+            Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Key,ed25519]),
+            ra:process_command(Server,{projection_decision,Payload,Sig},10000)
+        end,
+        Query = {?V63,progress,[K]},
+        {ok,{ok,committed,_,_,1},_} = ra:process_command(Server,{append,event(<<"e">>,<<"key">>)},10000),
+        {ok,ok,_} = Send({imboy_projection_v1,D,K,A,{install,0}}),
+        {ok,ok,_} = Send({imboy_projection_v2,D,K,A,{activate,0},erlang:system_time(millisecond)+60000}),
+        {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
+        Until = erlang:system_time(millisecond) + 500,
+        Op = {commit,A,<<"delayed">>,0,1,<<"e">>,1},
+        %% Current protocol violates the first-application contract. This must
+        %% become an unchanged-state assertion when the protocol is repaired.
+        {ok,{ok,checkpointed,1},_} = Send({imboy_projection_v2,D,K,A,Op,Until}),
+        ?assert(erlang:system_time(millisecond) >= Until),
+        {ok,Progress,_} = ra:consistent_query(Server,Query,10000),
+        ?assertMatch({_,{active,A,1},1,0,1}, Progress),
+        ok = ra:stop_server(System,Server),
+        ok = ra:restart_server(System,Server),
+        {ok,Progress,_} = ra:consistent_query(Server,Query,10000)
+    after
+        _ = ra_system:stop(System),
+        _ = file:del_dir_r(Dir)
+    end.
 
 three_member_cluster_commits_with_one_follower_down_test_() ->
     {timeout, 120, fun three_member_cluster_commits_with_one_follower_down/0}.
