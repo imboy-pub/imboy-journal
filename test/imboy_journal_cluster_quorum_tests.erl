@@ -147,8 +147,23 @@ deadline_quorum(SystemName, Members) ->
     {ok,{error,_},_} = Send({imboy_projection_v2,D,K,A,Op,1}),
     Query = {imboy_journal_decision_machine,progress,[K]},
     {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
-    {ok,{ok,checkpointed,1},_} = Send({imboy_projection_v2,D,K,A,Op,Future}),
-    {ok,{_,{active,A,1},1,0,1},_} = ra:consistent_query(Server,Query,10000),
+    Until = erlang:system_time(millisecond) + 1500,
+    Payload = {imboy_projection_v2,D,K,A,Op,Until},
+    {ok,{ok,checkpointed,1},Leader} = Send(Payload),
+    ?assert(erlang:system_time(millisecond) < Until),
+    {ok,Progress,Leader} = ra:consistent_query(Leader,Query,10000),
+    ?assertMatch({_,{active,A,1},1,0,1}, Progress),
+    timer:sleep(max(0, Until - erlang:system_time(millisecond) + 10)),
+    [Survivor|_] = Voters -- [Leader],
+    ok = rpc:call(element(2,Leader),ra,stop_server,[SystemName,Leader]),
+    {ok,Progress,NewLeader} = ra:consistent_query(Survivor,Query,10000),
+    ?assertNotEqual(Leader,NewLeader),
+    Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Private,ed25519]),
+    {ok,{error,invalid_projection_authority},NewLeader} =
+        ra:process_command(NewLeader,{projection_decision,Payload,Sig},10000),
+    {ok,Progress,_} = ra:consistent_query(NewLeader,Query,10000),
+    ok = rpc:call(element(2,Leader),ra,restart_server,[SystemName,Leader]),
+    {ok,Progress,_} = ra:consistent_query(Leader,Query,10000),
     ok.
 
 ensure_distribution() ->
