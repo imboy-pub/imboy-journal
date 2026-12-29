@@ -193,9 +193,13 @@ signed_deadline_test() ->
 %% Replay only. A historical entry must replay identically after its cutoff.
 %% This does not establish when a leader first applied the entry.
 historical_deadline_replay_test() ->
+    ?assertEqual(65, ?V63:version()),
+    lists:foreach(fun historical_deadline_replay/1, [63,65]).
+
+historical_deadline_replay(V) ->
     Until = 1700000000000,
     ?assert(erlang:system_time(millisecond) > Until),
-    Meta = #{machine_version => 63, index => 9, term => 1, system_time => Until - 1},
+    Meta = #{machine_version => V, index => 9, term => 1, system_time => Until - 1},
     {Pub, Key} = crypto:generate_key(eddsa, ed25519),
     Sign = fun(Op) -> sign(Key, {imboy_projection_v2,?DOM,?K,?A,Op,Until}) end,
     S = ?V63:init(#{name => test, required_consumers => [<<"c">>, <<"search">>],
@@ -210,6 +214,9 @@ historical_deadline_replay_test() ->
     Snapshot = term_to_binary({Meta, Cmd, A}),
     ?assertMatch({_,{active,?A,0},0,0,1}, ?V63:progress(?K,A)),
     {M, C, Before} = binary_to_term(Snapshot, [safe]),
+    {Before,ok} = ?V63:apply(M#{machine_version := 65},{machine_version,63,65},Before),
+    ?assertMatch({Before,{error,owner_required}},
+                 ?V63:apply(M#{machine_version := 65},{checkpoint,<<"c">>,<<"p">>,1},Before)),
     {After, {ok,checkpointed,1}, _} = Result = ?V63:apply(M,C,Before),
     ?assertEqual(Result, ?V63:apply(Meta,Cmd,A)),
     ?assertMatch({_,{active,?A,1},1,0,1}, ?V63:progress(?K,After)),

@@ -20,9 +20,9 @@ apply(Meta,{projection_decision,{imboy_projection_v1,Domain,K,Id,Op}=Payload,Sig
 apply(_,_,_) ->
     {error,invalid_projection_authority}.
 
-verify(#{index := Index,machine_version := 63}=Meta,Payload,Sig,Key,K,Id,Op,
+verify(#{index := Index,machine_version := V}=Meta,Payload,Sig,Key,K,Id,Op,
        #{projection_authority := {Domain,Key}}=State)
-  when is_integer(Index), Index > 0, is_binary(Key), byte_size(Key) =:= 32,
+  when (V =:= 63 orelse V =:= 65), is_integer(Index), Index > 0, is_binary(Key), byte_size(Key) =:= 32,
        is_binary(Sig), byte_size(Sig) =:= 64 ->
     case valid_domain(Domain) andalso valid_key(K) andalso valid_id(Id)
          andalso valid_op(Op) andalso

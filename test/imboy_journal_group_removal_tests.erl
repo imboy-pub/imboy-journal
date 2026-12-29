@@ -142,13 +142,15 @@ restart_test_() ->
         end
     end}.
 
-with_store(Dir, Fun) ->
+with_store(Dir, Fun) -> with_store(Dir, [], Fun).
+
+with_store(Dir, Options, Fun) ->
     Paths = [filename:absname(P) || P <- code:get_path(), filelib:is_dir(P)],
     {ok, Peer, _} = peer:start(#{connection => standard_io, peer_down => continue,
                                  args => ["+S", "2", "-pa" | lists:reverse(Paths)]}),
     try
         {ok, _} = peer:call(Peer, imboy_journal_single_recovery_tests, open_store,
-                            [Dir, [{required_consumers, [<<"pg">>]}]], 20000),
+                            [Dir, [{required_consumers, [<<"pg">>]} | Options]], 20000),
         Result = Fun(Peer),
         ok = peer:call(Peer, application, stop, [imboy_journal], 15000),
         Result
@@ -204,12 +206,18 @@ first_admission_role_test() ->
     {New, ok} = imboy_journal_wal_machine:apply(?M64, setelement(5, Add, 102), New).
 
 batch_recovery_test_() ->
+    {Pub, _} = crypto:generate_key(eddsa, ed25519),
+    Authorized = [{projection_authority, {{<<"lab">>, <<"tenant">>, <<"line">>}, Pub}},
+                  {projection_deadline, true}],
+    [batch_recovery([]), batch_recovery(Authorized)].
+
+batch_recovery(Options) ->
     {timeout,90,fun() ->
         Dir = filename:join("/tmp","removal-batch-" ++ os:getpid()),
         ok = file:make_dir(Dir),
         try
-            Ids = with_store(Dir,fun batch_commit/1),
-            with_store(Dir,fun(Peer) ->
+            Ids = with_store(Dir,Options,fun batch_commit/1),
+            with_store(Dir,Options,fun(Peer) ->
                 {ok, already_revoked, 2} = batch_call(Peer,101,[102,104]),
                 Proof = proof(Peer,101),
                 {ok,[#{event_id := First}],C1,true} = call(Peer,s2c_replay_refs,[Proof,0,1]),

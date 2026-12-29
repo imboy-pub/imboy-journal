@@ -5,7 +5,7 @@
 -export([init/1, init_aux/1, handle_aux/5, tick/2, version/0, apply/3, overview/1, progress/2]).
 -define(W, imboy_journal_wal_machine).
 
-version() -> 63.
+version() -> 65.
 
 init(#{projection_authority := {{D,T,L},Key}=Authority, required_consumers := [_|_]}=Conf)
   when is_binary(D), byte_size(D)>0, is_binary(T), byte_size(T)>0,
@@ -27,10 +27,9 @@ progress({C,P}=K, S=#{projection_authority := Authority}) ->
      ?W:query_partition_head(P,S)};
 progress(_,_) -> {error, unsupported_machine}.
 
-apply(#{machine_version := 63}, {machine_version,0,63}, #{projection_authority := _}=S) ->
-    {S,ok};
 apply(_, {checkpoint,_,_,_}, S) -> {S,{error,owner_required}};
-apply(#{machine_version := 63}=Meta, {projection_decision,_,_}=Cmd, S) ->
+apply(#{machine_version := V}=Meta, {projection_decision,_,_}=Cmd, S)
+  when V =:= 63; V =:= 65 ->
     case imboy_journal_projection_decision:apply(Meta,Cmd,S) of
         {ok,Next} -> {Next,ok};
         {advance,Next,C,P,Seq} -> advance(Meta,Next,C,P,Seq,S);
