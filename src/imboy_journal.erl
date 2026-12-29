@@ -2,7 +2,7 @@
 -export([cs_legacy_reservation/4, cs_conversation_replay/3, cs_response_state/4, cs_conversation_response/3]).
 -export([append_cs_widget_event/3, cs_widget_receipt/3, cs_widget_replay/3, cs_widget_response/3]).
 -export([append_cs_device_ack/3, verify_cs_device_ack/2]).
--export([peer_leave_status/8]).
+-export([peer_leave_status/8, remove_group_member/5]).
 -export([append_fenced_event/3, fenced_event_receipt/3, fenced_event_id/4, fenced_event_id_for_request/2, fenced_event_partition/2, verify_fenced_event/2]).
 
 -export([enable_group_encryption/5]).
@@ -481,6 +481,51 @@ group_rejoin_context(Tenant, Group, Epoch, Actor, Timeout) ->
 
 %% The actor is derived only from the signed session proof. ExpectedVersion
 %% makes a retried leave unable to revoke a later membership generation.
+%% Personal-group moderation. Both tenures must remain pinned across retries.
+-spec remove_group_member(pos_integer(), pos_integer(), map() | [map()], map(), timeout_ms()) -> term().
+remove_group_member(G,E,Rows,P,Timeout) when is_list(Rows),
+        (Timeout =:= infinity orelse (is_integer(Timeout) andalso Timeout > 0)) ->
+    End = deadline(Timeout),
+    case imboy_journal_lease:valid_proof(session,P) andalso
+         imboy_journal_group_removal:valid_batch(Rows,G,E) of
+        false -> {error,invalid_group_removal};
+        true ->
+            case wal_owner_command({group_batch_audience,G,E,Rows,P},remaining(End)) of
+                {ok,{ok,Audience},_} ->
+                    Items = imboy_journal_group_removal:batch_items(G,E,Rows,P,Audience),
+                    case remaining(End) of
+                        0 -> {error,group_leave_timeout};
+                        Budget -> with_server(fun(Server) ->
+                            admitted_command(Server,{remove_group_batch,G,E,Items,P},End,Budget)
+                        end)
+                    end;
+                Error -> Error
+            end
+    end;
+remove_group_member(Group, Epoch, Request, Proof, Timeout)
+    when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->
+    End = deadline(Timeout),
+    case {imboy_journal_lease:valid_proof(session, Proof),
+          imboy_journal_group_removal:event(Group, Epoch, Request, Proof)} of
+        {true, {ok, Event}} ->
+            Query = {group_removal_audience, Group, Epoch, Request, Proof},
+            case wal_owner_command(Query, remaining(End)) of
+                {ok, {ok, Audience}, _} ->
+                    Notices = imboy_journal_group_auth:leave_notices(maps:get(tenant, Proof), Event, Audience),
+                    Index = imboy_journal_group_auth:group_notice_index(Notices),
+                    Command = {remove_group_with_notices, Group, Epoch, Request, Proof, Event, Index},
+                    case remaining(End) of
+                        0 -> {error, group_leave_timeout};
+                        Budget -> append_command_for_server(Command, Event, Budget)
+                    end;
+                Other -> Other
+            end;
+        {false, _} -> {error, invalid_lease_proof};
+        {true, Error} -> Error
+    end;
+remove_group_member(_, _, _, _, _) ->
+    {error, invalid_timeout}.
+
 -spec leave_group(pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
 leave_group(Group, Epoch, ExpectedVersion, Proof, Timeout)
     when Timeout =:= infinity; is_integer(Timeout), Timeout > 0 ->

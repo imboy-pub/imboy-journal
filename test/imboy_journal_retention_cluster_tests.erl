@@ -334,12 +334,32 @@ before_restart(_Dir) ->
     snapshot(),
     #{before => Before, id => Id, events => [stored(1), stored(4)]}.
 
+%% Ra 3.3 may recover entirely from a snapshot before the first new entry.
+recovered_snapshot(#{log := #{range := undefined, snapshot_index := S, last_index := S},
+                     commit_index := S, last_applied := S}) ->
+    is_integer(S) andalso S > 0;
+recovered_snapshot(#{log := #{range := {First, Last}, snapshot_index := S}}) ->
+    is_integer(S) andalso S > 0 andalso is_integer(First) andalso is_integer(Last)
+        andalso First >= S andalso Last >= First;
+recovered_snapshot(_) ->
+    false.
+
+recovered_snapshot_test() ->
+    Log = #{range => undefined, snapshot_index => 9, last_index => 9},
+    Overview = #{log => Log, commit_index => 9, last_applied => 9},
+    ?assert(recovered_snapshot(Overview)),
+    ?assertNot(recovered_snapshot(Overview#{last_applied => 8})),
+    ?assertNot(recovered_snapshot(Overview#{commit_index => 8})),
+    ?assertNot(recovered_snapshot(Overview#{log => Log#{last_index => 10}})),
+    ?assertNot(recovered_snapshot(Overview#{log => Log#{range => {8, 9}}})),
+    ?assert(recovered_snapshot(Overview#{log => Log#{range => {9, 9}}})).
+
 after_restart(Facts) ->
     #{before := Before, id := Id, events := Events} = Facts,
     [ets:insert(?TABLE, {{event, N}, Event}) || {N, Event} <- Events],
     {ok, Server} = imboy_journal:server_id(),
-    {ok, #{log := #{range := {First, _}, snapshot_index := Snapshot}}, _} = ra:member_overview(Server, 5000),
-    ?assert(is_integer(Snapshot) andalso First >= Snapshot),
+    {ok, Overview, _} = ra:member_overview(Server, 5000),
+    ?assert(recovered_snapshot(Overview)),
     After = query(?KEYS),
     %% The index, the floor, the counters and the policy came back from the snapshot.
     ?assertEqual(maps:get(idempotency, Before), maps:get(idempotency, After)),

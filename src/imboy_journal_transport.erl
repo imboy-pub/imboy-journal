@@ -220,6 +220,7 @@ and source-position reads are all on the wire.
     <<"group_role_receipt">>,
     <<"hold_group_parent_authority">>,
     <<"leave_group">>,
+    <<"remove_group_member">>,
     <<"parent_group_moderation_roles_ready">>,
     <<"peer_leave_status">>,
     <<"personal_group_scope_ready">>,
@@ -303,6 +304,7 @@ and source-position reads are all on the wire.
     <<"group_role_receipt">>,
     <<"hold_group_parent_authority">>,
     <<"leave_group">>,
+    <<"remove_group_member">>,
     <<"parent_group_moderation_roles_ready">>,
     <<"peer_leave_status">>,
     <<"personal_group_scope_ready">>,
@@ -1898,6 +1900,18 @@ decode_op(<<"leave_group">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"remove_group_member">>, Args, DeadlineMax) ->
+    case
+        [
+            etf_term_arg(Args, K)
+         || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>, <<"arg4_b64">>]
+        ]
+    of
+        [{ok, A1}, {ok, A2}, {ok, A3}, {ok, A4}] ->
+            {ok, {remove_group_member, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
+        _ ->
+            {error, <<"bad_request">>}
+    end;
 decode_op(<<"parent_group_moderation_roles_ready">>, Args, DeadlineMax) ->
     case
         [
@@ -3191,6 +3205,8 @@ execute({hold_group_parent_authority, A1, A2, A3, A4, A5, Timeout}) ->
     imboy_journal:hold_group_parent_authority(A1, A2, A3, A4, A5, Timeout);
 execute({leave_group, A1, A2, A3, A4, Timeout}) ->
     imboy_journal:leave_group(A1, A2, A3, A4, Timeout);
+execute({remove_group_member, A1, A2, A3, A4, Timeout}) ->
+    imboy_journal:remove_group_member(A1, A2, A3, A4, Timeout);
 execute({parent_group_moderation_roles_ready, A1, A2, A3, A4, Timeout}) ->
     imboy_journal:parent_group_moderation_roles_ready(A1, A2, A3, A4, Timeout);
 execute({peer_leave_status, A1, A2, A3, A4, A5, A6, A7, Timeout}) ->

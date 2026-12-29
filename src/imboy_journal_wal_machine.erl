@@ -28,7 +28,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 62).
+-define(MACHINE_VERSION, 65).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -331,8 +331,18 @@ apply(#{machine_version := V} = Meta,
         V, Group, Epoch, Actor, Member, State,
         imboy_journal_group_auth:set_member(Group, Tenant, Epoch, Actor, Member, State)
     ),
+    %% A personal first admission is an ordinary member, never a role update.
+    Ranked = case {V >= 64, Member, Result, Updated =/= State} of
+        {true, #{status := active, version := 1}, ok, true} ->
+            case maps:get(Group, maps:get(personal_group_scopes, State, #{}), undefined) of
+                {Tenant, Epoch} ->
+                    imboy_journal_group_auth:rejoin_moderation_role(Group, Epoch, {Actor, 1}, Updated);
+                _ -> Updated
+            end;
+        _ -> Updated
+    end,
     control_result(Meta, imboy_journal_s2c_delete:member_transition(
-        Meta, Group, Tenant, Epoch, Actor, Member, State, {Updated, Result}
+        Meta, Group, Tenant, Epoch, Actor, Member, State, {Ranked, Result}
     ));
 apply(#{machine_version := V} = Meta,
       {record_personal_group_scope, Tenant, Group, Epoch}, State)
@@ -509,6 +519,35 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V} = Meta,
       {leave_group_and_append, Group, Epoch, Version, Proof, Event}, State) when V >= 9, V < 36 ->
     leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State);
+apply(#{machine_version := V} = Meta, {group_batch_audience,G,E,Rows,P}, State) when V >= 65 ->
+    case imboy_journal_group_removal:valid_batch(Rows,G,E) of
+        true -> control_result(Meta,{State,batch_audience(Rows,G,E,P,Meta,State)});
+        false -> {State,{error,invalid_group_removal}}
+    end;
+apply(#{machine_version := V} = Meta, {remove_group_batch,G,E,Items,P}, State)
+        when V >= 65, is_list(Items), length(Items) =< 128 ->
+    Rows = [R || {R,_,Index} <- Items, is_map(Index)],
+    case length(Rows) =:= length(Items) andalso imboy_journal_group_removal:valid_batch(Rows,G,E) of
+        true ->
+            case apply_removals(Items,G,E,P,Meta,State,already_revoked) of
+                {error,_} = Error -> {State,Error};
+                {Next,Reply} -> maybe_release_cursor(maps:get(index,Meta),Next,Reply)
+            end;
+        false -> {State,{error,invalid_group_removal}}
+    end;
+apply(#{machine_version := V} = Meta, {group_removal_audience, G, E, R, P}, State) when V >= 64 ->
+    Reply = case imboy_journal_group_removal:transition(G, E, R, P, Meta, State) of
+        {_, {ok, revoked, _}} -> {ok, imboy_journal_group_auth:active_recipients(G, E, State)};
+        {_, {ok, retry, _}} -> {ok, []};
+        {_, Error} -> Error
+    end,
+    control_result(Meta, {State, Reply});
+apply(#{machine_version := V} = Meta,
+      {remove_group_with_notices, G, E, R, P, Event, Index}, State) when V >= 64 ->
+    case imboy_journal_group_removal:event(G, E, R, P) of
+        {ok, Event} -> remove_group_with_notices(Meta, G, E, R, P, Event, Index, State);
+        _ -> {State, {error, invalid_group_removal_event}}
+    end;
 %% New callers must not prepare a leave until Ra has activated the owner fence.
 apply(#{machine_version := V} = Meta, {group_self_leave_audience, Group, Epoch, Version, Proof}, State) when V >= 48 ->
     control_result(Meta, {State, group_leave_audience(Meta, Group, Epoch, Version, Proof, State)});
@@ -1488,7 +1527,7 @@ cancel_scheduled_recipient(Tenant, Recipient, Id, Now, #{events := Events} = Sta
             Inbox = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
             Cancelled = Entry#{s2c_delete_scope := Scope#{cancelled => true}},
             Next = State#{events := Events#{Id := Cancelled},
-                          s2c_delete_replay_inbox => gb_trees:delete_any(Key, Inbox)},
+                          s2c_delete_replay_inbox => gb_trees:delete_any(replay_key(Entry,Key), Inbox)},
             {remove_recipient_hint(Due, Id, Next), ok};
         {ok, #{s2c_delete_inbox_keys := [{Tenant, Recipient, _}],
                s2c_delete_scope := #{lane := recipient, not_before_ms := _}}} ->
@@ -1578,9 +1617,9 @@ update_scheduled_scope(#{event_id := Id} = Entry, Scope, #{events := Events} = S
     State#{events := Events#{Id := Entry#{s2c_delete_scope := Scope}}}.
 
 remove_scheduled_visibility(#{event_id := Id, s2c_delete_inbox_keys := [Key],
-                              s2c_delete_scope := #{not_before_ms := Due}}, State) ->
+                              s2c_delete_scope := #{not_before_ms := Due}} = Entry, State) ->
     Inbox = maps:get(s2c_delete_replay_inbox, State),
-    remove_recipient_hint(Due, Id, State#{s2c_delete_replay_inbox := gb_trees:delete_any(Key, Inbox)}).
+    remove_recipient_hint(Due, Id, State#{s2c_delete_replay_inbox := gb_trees:delete_any(replay_key(Entry,Key), Inbox)}).
 
 due_recipient_hints(Now, Limit, State) ->
     Queue = maps:get(recipient_due_hints, State, gb_trees:empty()),
@@ -1735,11 +1774,22 @@ matches_replay_lane(all, _) -> true;
 matches_replay_lane(Lane, Lane) -> true;
 matches_replay_lane(_, _) -> false.
 
+%% Keep the authentic Ra index for tenure proofs and WAL reads. Only
+%% the ordered S2C inbox uses the persisted cursor, including on reclaim.
+replay_cursor(#{s2c_delete_inbox_keys := _, raft_index := I} = M, V,
+              #{s2c_cursor_offset := Offset}) when V >= 65 ->
+    M#{s2c_replay_cursor => I + Offset};
+replay_cursor(M, V, _) when V >= 65 -> maps:remove(s2c_replay_cursor,M);
+replay_cursor(M, _, _) -> M.
+
+replay_key(#{s2c_replay_cursor := Cursor}, {T,U,_}) -> {T,U,Cursor};
+replay_key(_, Key) -> Key.
+
 remember_s2c_delete_replay(#{s2c_delete_inbox_keys := Keys,
                             s2c_delete_scope := Scope} = Metadata, State) ->
     Inbox = maps:get(s2c_delete_replay_inbox, State, gb_trees:empty()),
     Ref = maps:merge(maps:with([event_id, partition_key, partition_seq], Metadata), Scope),
-    Indexed = lists:foldl(fun(Key, Acc) -> gb_trees:insert(Key, Ref, Acc) end, Inbox, Keys),
+    Indexed = lists:foldl(fun(Key, Acc) -> gb_trees:insert(replay_key(Metadata,Key), Ref, Acc) end, Inbox, Keys),
     State#{s2c_delete_replay_inbox => Indexed};
 remember_s2c_delete_replay(_, State) ->
     State.
@@ -2739,12 +2789,52 @@ group_leave_audience(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Sta
     end;
 group_leave_audience(_, _, _, _, _, _) -> {error, invalid_group_leave}.
 
+batch_audience([],G,E,_,_,S) ->
+    {ok,imboy_journal_group_auth:active_recipients(G,E,S)};
+batch_audience([R|Rest],G,E,P,Meta,S) ->
+    case imboy_journal_group_removal:transition(G,E,R,P,Meta,S) of
+        {_,{ok,_,_}} -> batch_audience(Rest,G,E,P,Meta,S);
+        {_,Error} -> Error
+    end.
+
+%% Publish only the final state and cursor. A later failure discards every
+%% preceding control, notice, receipt and membership change in this command.
+apply_removals([{#{target_version := TV} = R,Event,Index}|Rest],G,E,P,Meta,S,Kind) ->
+    %% All notices for a target share one slot. Another removal in this
+    %% Ra entry needs a distinct cursor for recipients who see both.
+    Start = case Kind of
+        revoked -> S#{s2c_cursor_offset => maps:get(s2c_cursor_offset,S,0) + 1};
+        already_revoked -> S
+    end,
+    Result = ?MODULE:apply(Meta,{remove_group_with_notices,G,E,R,P,Event,Index},Start),
+    case element(2,Result) of
+        {ok,Status,Next} when Next =:= TV + 1 ->
+            Outcome = case Status of revoked -> revoked; already_revoked -> Kind end,
+            Updated = case Status of revoked -> element(1,Result); already_revoked -> S end,
+            case Rest of
+                [] -> {Updated,{ok,Outcome,Next}};
+                _ -> apply_removals(Rest,G,E,P,Meta,Updated,Outcome)
+            end;
+        {error,_} = Error -> Error
+    end.
+
+remove_group_with_notices(Meta, G, E, R, P, Event, Index, State) ->
+    case imboy_journal_group_removal:transition(G, E, R, P, Meta, State) of
+        {Changed, {ok, revoked, _} = Reply} ->
+            commit_leave_batch(Meta, G, E, maps:get(tenant, P), maps:get(target, R),
+                               Event, Index, State, Changed, Reply);
+        {State, {ok, retry, Version}} ->
+            verify_leave_batch_retry(Meta, Event, Event, State, {ok, already_revoked, Version});
+        Error -> Error
+    end.
+
 leave_group_with_notices(Meta, Group, Epoch, Version, Proof, Event, Index, State) ->
     case imboy_journal_group_auth:leave_event(Group, Epoch, Version, Proof) of
         {ok, OldEvent} when Event =:= OldEvent#{schema_version := 2} ->
             case imboy_journal_group_auth:leave(Group, Epoch, Version, Proof, Meta, State) of
                 {Changed, {ok, revoked, _} = Reply} ->
-                    commit_leave_batch(Meta, Group, Epoch, Proof, Event, Index, State, Changed, Reply);
+                    commit_leave_batch(Meta, Group, Epoch, maps:get(tenant, Proof), maps:get(actor, Proof),
+                                       Event, Index, State, Changed, Reply);
                 {State, {ok, already_revoked, _} = Reply} ->
                     verify_leave_batch_retry(Meta, Event, OldEvent, State, Reply);
                 Error -> Error
@@ -2752,7 +2842,7 @@ leave_group_with_notices(Meta, Group, Epoch, Version, Proof, Event, Index, State
         _ -> {State, {error, invalid_group_leave_event}}
     end.
 
-commit_leave_batch(Meta, Group, Epoch, #{tenant := Tenant, actor := Actor},
+commit_leave_batch(Meta, Group, Epoch, Tenant, Actor,
                    #{event_id := Source} = Event, Index, State, Changed, Reply) ->
     Audience = lists:usort([Actor | imboy_journal_group_auth:active_recipients(Group, Epoch, Changed)]),
     Notices = imboy_journal_group_auth:leave_notices(Tenant, Event, Audience),
@@ -3061,7 +3151,8 @@ read_event(_Meta, _EventId, _ReplyTo, _Ref, State) ->
     {State, {error, invalid_event_id}}.
 
 append_event(#{machine_version := V} = Meta, Event, State) when V >= 9 ->
-    case ((V >= 61 andalso reserved_group_encryption(Event)) orelse
+    case ((V >= 64 andalso maps:get(event_type, Event, undefined) =:= <<"group.member.removed">>) orelse
+          (V >= 61 andalso reserved_group_encryption(Event)) orelse
           (V >= 46 andalso reserved_group_role_change(Event)) orelse reserved_leave_event(Event) orelse (V >= 38 andalso reserved_group_rejoin(Event)) orelse
           (V >= 39 andalso reserved_group_alias(Event)) orelse (V >= 18 andalso reserved_group_receipt(Event)) orelse
           (V >= 24 andalso reserved_group_action(Event)) orelse
@@ -3512,7 +3603,8 @@ append_within_global_capacity(#{index := RaftIndex} = Meta, Event, Version, Stat
                 true -> maps:remove(c2c_inbox_key, Metadata);
                 false -> Metadata
             end,
-            Stored = group_replay_metadata(Version, Meta, ReplayMetadata),
+            Stored0 = group_replay_metadata(Version, Meta, ReplayMetadata),
+            Stored = replay_cursor(Stored0, Version, State),
             Events = maps:put(EventId, Stored, maps:get(events, State)),
             EventIds = maps:put(EventId, EventHash, maps:get(event_ids, State)),
             StoredFingerprint = stored_fingerprint(Meta, EventHash, Fingerprint),
@@ -4123,9 +4215,20 @@ decode_append_commands(
                 _ -> {error, wal_log_entry_identity_mismatch}
             end
     end;
+decode_append_commands([{remove_group_batch,G,E,Items,P}|Commands],
+        [{_,EventId}|_] = Positions, Acc) ->
+    case lists:search(fun({_,#{event_id := Id},Index}) ->
+        Id =:= EventId orelse maps:is_key(EventId,Index)
+    end,Items) of
+        {value,{R,Control,Index}} ->
+            One = {remove_group_with_notices,G,E,R,P,Control,Index},
+            decode_append_commands([One|Commands],Positions,Acc);
+        false -> {error,wal_log_entry_identity_mismatch}
+    end;
 decode_append_commands(
-    [{leave_group_with_notices, _, _, _, #{tenant := Tenant}, #{event_id := Source} = Control, Index} | Commands],
-    [{Seq, EventId} | Positions], Acc) ->
+    [{Op, _, _, _, #{tenant := Tenant}, #{event_id := Source} = Control, Index} | Commands],
+    [{Seq, EventId} | Positions], Acc)
+    when Op =:= leave_group_with_notices; Op =:= remove_group_with_notices ->
     case Source =:= EventId of
         true -> decode_append_commands(Commands, Positions, [Control#{partition_seq => Seq} | Acc]);
         false ->
@@ -4462,7 +4565,7 @@ update_replay_inbox(Key, _, Inbox, State) -> State#{Key => Inbox}.
 
 remove_replay_refs(Metadata, {C2C, S2C, Hints}) ->
     Keys = maps:get(s2c_delete_inbox_keys, Metadata, []),
-    {remove_c2c_replay(Metadata, C2C), lists:foldl(fun gb_trees:delete_any/2, S2C, Keys),
+    {remove_c2c_replay(Metadata, C2C), lists:foldl(fun(K,A) -> gb_trees:delete_any(replay_key(Metadata,K),A) end, S2C, Keys),
      remove_reclaimed_hint(Metadata, Hints)}.
 
 remove_reclaimed_hint(#{event_id := Id, accepted_at_ms := Due,

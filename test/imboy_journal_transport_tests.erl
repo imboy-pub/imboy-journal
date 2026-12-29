@@ -2017,7 +2017,7 @@ window10_roles_and_parse_sync_test() ->
         dispatch(hd(Lines), #{}, <<"read_only">>)
     ).
 
-window11_all_65_ops_whitelist_role_and_parse_test() ->
+window11_all_ops_whitelist_role_and_parse_test() ->
     NewOps = [
         <<"activate_group_baseline">>,
         <<"activate_parent_group_baseline">>,
@@ -2066,6 +2066,7 @@ window11_all_65_ops_whitelist_role_and_parse_test() ->
         <<"group_role_receipt">>,
         <<"hold_group_parent_authority">>,
         <<"leave_group">>,
+        <<"remove_group_member">>,
         <<"parent_group_moderation_roles_ready">>,
         <<"peer_leave_status">>,
         <<"personal_group_scope_ready">>,
@@ -2086,7 +2087,7 @@ window11_all_65_ops_whitelist_role_and_parse_test() ->
         <<"verify_cs_device_ack">>
     ],
     ROAllowed = [<<"c2c_read_source_positions">>, <<"peer_leave_status">>],
-    ?assertEqual(65, length(NewOps)),
+    ?assertEqual(66, length(NewOps)),
     lists:foreach(
         fun(Op) ->
             ?assert(op_allowed(<<"backend">>, Op, #{})),
@@ -2109,7 +2110,7 @@ window11_all_65_ops_whitelist_role_and_parse_test() ->
         [<<"revision_fence">>, <<"append">>, <<"s2c_replay_refs">>, <<"c2c_mutation_replay_refs">>]
     ).
 
-window11_decode_op_all65_etf_roundtrip_and_badarg_test() ->
+window11_decode_op_all_etf_roundtrip_and_badarg_test() ->
     Cases = [
         {<<"activate_group_baseline">>,
             {activate_group_baseline, #{status => <<0, 159, 255>>, mode => active},
@@ -2247,6 +2248,9 @@ window11_decode_op_all65_etf_roundtrip_and_badarg_test() ->
         {<<"leave_group">>,
             {leave_group, #{status => <<0, 159, 255>>, mode => active}, {ok, <<"two-v">>},
                 [1, 2, <<"tri">>], <<"four">>, 250}},
+        {<<"remove_group_member">>,
+            {remove_group_member, #{status => <<0, 159, 255>>, mode => active}, {ok, <<"two-v">>},
+                [1, 2, <<"tri">>], <<"four">>, 250}},
         {<<"parent_group_moderation_roles_ready">>,
             {parent_group_moderation_roles_ready, #{status => <<0, 159, 255>>, mode => active},
                 {ok, <<"two-v">>}, [1, 2, <<"tri">>], <<"four">>, 250}},
@@ -2295,7 +2299,7 @@ window11_decode_op_all65_etf_roundtrip_and_badarg_test() ->
         {<<"verify_cs_device_ack">>,
             {verify_cs_device_ack, #{status => <<0, 159, 255>>, mode => active}, 250}}
     ],
-    ?assertEqual(65, length(Cases)),
+    ?assertEqual(66, length(Cases)),
     lists:foreach(
         fun({OpBin, Expected}) ->
             ?assertEqual({ok, Expected}, decode_op(OpBin, w11_wire_args_from_call(Expected), 5000))

@@ -521,6 +521,9 @@ group_notice_index(Notices) ->
 leave_notices(Tenant, Event, Recipients) ->
     [{Recipient, leave_notice(Tenant, Event, Recipient)} || Recipient <- Recipients].
 
+leave_notice(Tenant, #{event_type := <<"group.member.removed">>,
+                       payload := <<Body:32/binary, _:128>>} = Event, Recipient) ->
+    leave_notice(Tenant, Event#{payload := Body}, Recipient);
 leave_notice(Tenant, #{event_id := Source, payload := <<Group:64, Epoch:64, Actor:64, Version:64>>}, Recipient) ->
     Payload = iolist_to_binary(io_lib:format(
         "{\"from_id\":~B,\"action\":\"group_member_leave\",\"payload\":{\"gid\":~B,\"leave_uid\":~B,\"leave_epoch\":~B,\"leave_version\":~B}}",
