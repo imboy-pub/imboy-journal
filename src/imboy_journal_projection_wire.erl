@@ -7,6 +7,9 @@ decode(Name, Args) ->
         #{<<"key">> := [C,P]} = Args,
         K = {field(C,256),field(P,256)},
         case Name of
+            <<"projection_witness">> -> {ok,{witness,imboy_journal_witness_wire:decode(K,Args)}};
+            <<"projection_binding">> when map_size(Args) =:= 1 ->
+                {ok,{binding,K}};
             <<"projection_progress">> when map_size(Args) =:= 1 ->
                 {ok,{progress,K}};
             <<"projection_submit">> ->
@@ -46,6 +49,14 @@ execute(Call, Timeout) ->
         run(S,Call,Timeout)
     catch _:_ -> <<"unknown">> end.
 
+run(S,{witness,Cmd},Timeout) -> imboy_journal_witness_wire:run(S,Cmd,Timeout);
+run(S,{binding,K},Timeout) ->
+    case ra:consistent_query(S,{imboy_journal_decision_machine,binding,[K]},Timeout) of
+        {ok,{{{{D,T,L},Key},Owner,J,R,Head},{Id,Until,I,Term,H}},_} ->
+            [[[base64:encode(X) || X <- [D,T,L,Key]],owner(Owner),J,R,Head],
+             base64:encode(Id),Until,I,Term,base64:encode(H)];
+        _ -> <<"unknown">>
+    end;
 run(S,{progress,K},Timeout) ->
     Query = {imboy_journal_decision_machine,progress,[K]},
     case ra:consistent_query(S,Query,Timeout) of

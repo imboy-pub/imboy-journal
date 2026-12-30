@@ -1,10 +1,25 @@
 %% A coordinator signs only after reading PG's committed decision.
 %% Trust roots are replicated bootstrap data, never command fields.
 -module(imboy_journal_projection_decision).
--export([apply/3]).
+-export([apply/3, validate_publication/3, settle/3]).
 -define(OWNER, imboy_journal_checkpoint_owner).
 -type outcome() :: {ok, map()} | {advance, map(), binary(), binary(), pos_integer()}
                  | {duplicate, pos_integer()} | {error, atom()}.
+
+%% The publication signature cannot be reused as a checkpoint command.
+%% Validate the origin and event, discarding all trial state transitions.
+validate_publication(#{machine_version := 66}=M,
+    {imboy_publish_v1,D,K,A,{_,_,_,_,_,_,_}=Op,Until}=Payload,
+    {Sig,#{projection_authority := {D,Key},projection_deadline := true}=S})
+  when is_integer(Until), Until > 0, Until < 1 bsl 63 ->
+    case verify(M,Payload,Sig,Key,K,A,Op,S) of
+        {advance,_,_,_,_} -> ok;
+        _ -> error
+    end;
+validate_publication(_,_,_) -> error.
+
+%% Caller verifies the committed PG result against the exact pending slot.
+settle(M,{imboy_publish_v1,_,K,A,Op,_},S) -> dispatch(M,K,A,Op,S).
 
 -spec apply(map(), term(), map()) -> outcome().
 %% Ra system_time is command creation time. It cannot certify time spent in the log.
@@ -22,7 +37,7 @@ apply(_,_,_) ->
 
 verify(#{index := Index,machine_version := V}=Meta,Payload,Sig,Key,K,Id,Op,
        #{projection_authority := {Domain,Key}}=State)
-  when (V =:= 63 orelse V =:= 65), is_integer(Index), Index > 0, is_binary(Key), byte_size(Key) =:= 32,
+  when (V =:= 63 orelse V =:= 65 orelse V =:= 66), is_integer(Index), Index > 0, is_binary(Key), byte_size(Key) =:= 32,
        is_binary(Sig), byte_size(Sig) =:= 64 ->
     case valid_domain(Domain) andalso valid_key(K) andalso valid_id(Id)
          andalso valid_op(Op) andalso

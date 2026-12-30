@@ -2,31 +2,31 @@
 %% machine of an existing Ra member. Its trust root is part of Ra's init data.
 -module(imboy_journal_decision_machine).
 -behaviour(ra_machine).
--export([init/1, init_aux/1, handle_aux/5, tick/2, version/0, apply/3, overview/1, progress/2]).
+-export([init/1, init_aux/1, handle_aux/5, tick/2, version/0, which_module/1, apply/3, overview/1, progress/2, binding/2, publication/2, attestation/3]).
 -define(W, imboy_journal_wal_machine).
 
-version() -> 65.
+version() -> 66.
 
-init(#{projection_authority := {{D,T,L},Key}=Authority, required_consumers := [_|_]}=Conf)
-  when is_binary(D), byte_size(D)>0, is_binary(T), byte_size(T)>0,
-       is_binary(L), byte_size(L)>0, is_binary(Key), byte_size(Key)=:=32 ->
-    State = (?W:init(Conf))#{projection_authority => Authority},
-    case maps:find(projection_deadline, Conf) of
-        error -> State;
-        {ok,true} -> State#{projection_deadline => true}
-    end.
+%% Ra pins this module at the replicated version boundary. An older facade
+%% loaded after admission must never handle a version 66 log entry.
+which_module(66) -> imboy_journal_decision_v66;
+which_module(V) when V < 66 -> ?MODULE.
 
-init_aux(N) -> ?W:init_aux(N).
-handle_aux(R,T,C,A,I) -> ?W:handle_aux(R,T,C,A,I).
-tick(N,S) -> ?W:tick(N,S).
-overview(S) -> ?W:overview(S).
+-define(V66,imboy_journal_decision_v66).
+init(C) -> ?V66:init(C).
+init_aux(N) -> ?V66:init_aux(N).
+handle_aux(R,T,C,A,I) -> ?V66:handle_aux(R,T,C,A,I).
+tick(N,S) -> ?V66:tick(N,S).
+overview(S) -> ?V66:overview(S).
+progress(K,S) -> ?V66:progress(K,S).
+binding(K,S) -> ?V66:binding(K,S).
+publication(K,S) -> ?V66:publication(K,S).
+attestation(K,Stage,S) -> ?V66:attestation(K,Stage,S).
 
-progress({C,P}=K, S=#{projection_authority := Authority}) ->
-    {Authority, maps:get(K,maps:get(checkpoint_owners,S,#{}),none),
-     ?W:query_checkpoint(C,P,S), maps:get(P,maps:get(reclaimed_through,S),0),
-     ?W:query_partition_head(P,S)};
-progress(_,_) -> {error, unsupported_machine}.
-
+apply(#{machine_version := 66}=M,C,S) -> ?V66:apply(M,C,S);
+apply(_, {projection_publish,_,_}, S) -> {S,{error,version_required}};
+apply(_, {projection_settle,_,_,_}, S) -> {S,{error,version_required}};
+apply(_, {projection_release,_,_}, S) -> {S,{error,version_required}};
 apply(_, {checkpoint,_,_,_}, S) -> {S,{error,owner_required}};
 apply(#{machine_version := V}=Meta, {projection_decision,_,_}=Cmd, S)
   when V =:= 63; V =:= 65 ->

@@ -193,7 +193,7 @@ signed_deadline_test() ->
 %% Replay only. A historical entry must replay identically after its cutoff.
 %% This does not establish when a leader first applied the entry.
 historical_deadline_replay_test() ->
-    ?assertEqual(65, ?V63:version()),
+    ?assertEqual(66, ?V63:version()),
     lists:foreach(fun historical_deadline_replay/1, [63,65]).
 
 historical_deadline_replay(V) ->
@@ -245,3 +245,77 @@ expired_authorization_replay_test() ->
             ?assertEqual(Expected, ?V63:apply(LoggedMeta,LoggedCmd,Restored))
         end, [Until, Until + 1])
     end, Cases).
+
+binding_upgrade_test() ->
+    S = ?V63:init(#{name => test, required_consumers => [<<"c">>],
+        projection_deadline => true, projection_authority => {?DOM, <<0:256>>}}),
+    Legacy = S#{checkpoint_owners => #{?K => {active,?A,0}}},
+    Meta = #{machine_version => 65,index => 9},
+    {Legacy,ok} = ?V63:apply(Meta,{machine_version,63,65},Legacy),
+    ?assertEqual(unknown, ?V63:binding(?K,Legacy)),
+    Slot = {?A,<<"id">>,200,9,1,<<1:256>>},
+    New = Legacy#{projection_bindings_v1 => #{?K => Slot}},
+    Restored = binary_to_term(term_to_binary(New),[safe]),
+    {New,ok} = ?V63:apply(Meta,{machine_version,63,65},Restored),
+    ?assertEqual({?V63:progress(?K,Legacy),{<<"id">>,200,9,1,<<1:256>>}},
+                 ?V63:binding(?K,Restored)),
+    ?assertEqual(unknown,?V63:binding(?K,New#{checkpoint_owners => #{?K => {active,?B,0}}})),
+    ?assertEqual(unknown,?V63:binding(?K,New#{projection_bindings_v1 => #{?K => invalid}})).
+
+publication_fence_test() ->
+    {Key,S} = setup(),
+    A = (active(Key,?A,0,S))#{projection_deadline => true},
+    M = #{machine_version => 66,index => 11,term => 3,system_time => 100},
+    P = {imboy_publish_v1,?DOM,?K,?A,?FIRST,200},
+    Cmd = setelement(1,sign(Key,P),projection_publish),
+    {Pending,Receipt={published,11,3,_}} = ?V63:apply(M,Cmd,A),
+    ?assertEqual({pending,P},?V63:publication(?K,Pending)),
+    ?assertEqual(A,maps:without([projection_bindings_v1,projection_pending_v1],Pending)),
+    ?assertEqual({Pending,Receipt},?V63:apply(M#{index := 15,term := 4},Cmd,Pending)),
+    Other = setelement(1,sign(Key,setelement(6,P,201)),projection_publish),
+    Legacy = sign(Key,setelement(1,P,imboy_projection_v2)),
+    Freeze = sign(Key,{imboy_projection_v1,?DOM,?K,?A,{freeze,2}}),
+    [?assertEqual({Pending,{error,unresolved_publication}},?V63:apply(M,C,Pending))
+     || C <- [Other,Legacy,Freeze]],
+    ?assertMatch({A,{error,_}},?V63:apply(M,setelement(1,Legacy,projection_publish),A)).
+
+terminal_release_test() ->
+    {Key,S} = setup(),
+    {_,Pub} = maps:get(projection_authority,S),
+    A = (active(Key,?A,0,S))#{projection_deadline => true},
+    M = #{machine_version => 66,index => 11,term => 3,system_time => 300},
+    P = {imboy_publish_v1,?DOM,?K,?A,?FIRST,200},
+    Cmd = setelement(1,sign(Key,P),projection_publish),
+    {Pending,{published,11,3,_}} = ?V63:apply(M,Cmd,A),
+    {_,Slot} = ?V63:binding(?K,Pending),
+    Sig = fun(Tag,U) -> element(3,sign(Key,{Tag,Pub,?K,?A,Slot,U})) end,
+    Resolve = fun(U) -> {projection_settle,?K,U,Sig(imboy_settle_v1,U)} end,
+    ?assertMatch({Pending,{error,_}},?V63:apply(M,Resolve(200),Pending)),
+    {Done,{error,fenced}} = ?V63:apply(M,Resolve(-1),Pending),
+    ?assertEqual(?V63:progress(?K,A),?V63:progress(?K,Done)),
+    ?assertEqual(maps:get(events,A),maps:get(events,Done)),
+    ?assertMatch({Done,{error,_}},?V63:apply(M,Resolve(199),Done)),
+    Wrong = {projection_release,?K,Sig(imboy_release_v1,199)},
+    ?assertMatch({Done,{error,invalid_release}},?V63:apply(M,Wrong,Done)),
+    {Released,ok} = ?V63:apply(M,{projection_release,?K,Sig(imboy_release_v1,-1)},Done),
+    ?assertEqual({Released,{error,closed}},?V63:apply(M,Cmd,Released)),
+    ?assertMatch({Released,{error,_}},?V63:apply(M,Resolve(199),Released)).
+
+effective_version_fence_test() ->
+    {Key,S}=setup(),
+    A=(active(Key,?A,0,S))#{projection_deadline=>true},
+    P={imboy_publish_v1,?DOM,?K,?A,?FIRST,200},
+    Cmd=setelement(1,sign(Key,P),projection_publish),
+    Old=?V63:which_module(65),
+    New=?V63:which_module(66),
+    ?assertNotEqual(Old,New),
+    Meta=#{machine_version=>65,index=>10,term=>2},
+    {A,{error,version_required}}=Old:apply(Meta,Cmd,A),
+    {A,ok}=New:apply(Meta#{machine_version:=66},{machine_version,65,66},A),
+    {_,{published,11,2,_}}=New:apply(Meta#{machine_version:=66,index:=11},Cmd,A).
+
+sync_barrier_preserves_state_test() ->
+    {_,State}=setup(),
+    Pending=State#{projection_pending_v1=>#{?K=>unresolved}},
+    {Pending,ok}=imboy_journal_decision_v66:apply(
+        #{machine_version=>66,index=>9,term=>1},projection_sync_barrier,Pending).
