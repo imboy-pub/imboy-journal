@@ -9,11 +9,18 @@ overview(State) -> ?V63:overview(State).
 
 %% Test-only delay after Ra has already persisted the command metadata.
 apply(#{system_time := Ts}=Meta,
-      {projection_decision,{imboy_projection_v2,_,_,_,{commit,_,<<"delayed">>,_,_,_,_},Until},_}=Cmd,
-      State) when Ts < Until ->
-    Delay = max(0, Until - erlang:system_time(millisecond) + 10),
-    timer:sleep(Delay),
-    true = erlang:system_time(millisecond) >= Until,
+      {projection_publish,{imboy_publish_v1,_,K,_,{commit,_,<<"delayed">>,_,_,_,_},Until},_}=Cmd,
+      State) ->
+    %% Instrument the first application, not a replay of an already
+    %% released slot (that expired retry must reach the production machine).
+    case ?V63:publication(K,State) of
+        unknown ->
+            true = Ts < Until,
+            Delay = max(0, Until - erlang:system_time(millisecond) + 10),
+            timer:sleep(Delay),
+            true = erlang:system_time(millisecond) >= Until;
+        _ -> ok
+    end,
     ?V63:apply(Meta,Cmd,State);
 apply(Meta, Cmd, State) -> ?V63:apply(Meta,Cmd,State).
 
@@ -41,26 +48,54 @@ deadline_crossing(Consumers, Reclaimed, Delivery) ->
         Config = #{name => Name, required_consumers => Consumers,
                    projection_authority => {D,Pub}, projection_deadline => true},
         {ok,[Server],[]} = ra:start_cluster(System,Name,{module,?MODULE,Config},[Server]),
+        ok = await_decision_version(Server, erlang:monotonic_time(millisecond) + 10000),
         Send = fun(Payload) ->
-            Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Key,ed25519]),
-            ra:process_command(Server,{projection_decision,Payload,Sig},10000)
+            decision(Server, Key, Payload)
         end,
         Query = {?V63,progress,[K]},
         {ok,{ok,committed,_,_,1},_} = ra:process_command(Server,{append,event(<<"e">>,<<"key">>)},10000),
         {ok,ok,_} = Send({imboy_projection_v1,D,K,A,{install,0}}),
         {ok,ok,_} = Send({imboy_projection_v2,D,K,A,{activate,0},erlang:system_time(millisecond)+60000}),
         {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
-        Until = erlang:system_time(millisecond) + 500,
+        Until = erlang:system_time(millisecond) + 1500,
         Decision = atom_to_binary(Delivery),
         Op = {commit,A,Decision,0,1,<<"e">>,1},
-        %% The delayed case characterizes a known contract failure.
-        {ok,{ok,checkpointed,1},_} = Send({imboy_projection_v2,D,K,A,Op,Until}),
+        %% v2 alone cannot advance a deadline-protected v66 checkpoint.
+        {ok,{error,publication_required},_} = Send({imboy_projection_v2,D,K,A,Op,Until}),
+        {ok,Before,_} = ra:consistent_query(Server,Query,10000),
+        ?assertMatch({_,{active,A,0},0,0,1}, Before),
+        {Slot,_} = publish(Server,Key,D,K,A,Op,Until),
+        {ok,Before,_} = ra:consistent_query(Server,Query,10000),
         case Delivery of
             timely ->
-                ?assert(erlang:system_time(millisecond) < Until),
+                U = erlang:system_time(millisecond),
+                ?assert(U < Until),
+                {ok,{ok,checkpointed,1},_} = settle(Server,Key,Pub,K,A,Slot,U),
                 timer:sleep(max(0, Until - erlang:system_time(millisecond) + 10));
             delayed ->
-                ?assert(erlang:system_time(millisecond) >= Until)
+                ?assert(erlang:system_time(millisecond) >= Until),
+                ok = ra:stop_server(System,Server),
+                ok = ra:restart_server(System,Server),
+                {ok,{Before,Slot},_} =
+                    ra:consistent_query(Server,{?V63,binding,[K]},10000),
+                %% Publication applied after cutoff is only a reference. The
+                %% authority reports a fenced outcome; neither failed nor late
+                %% settlement can acknowledge or reclaim the event.
+                {ok,{error,no_matching_publication},_} = settle(Server,Key,Pub,K,A,Slot,Until),
+                {ok,Before,_} = ra:consistent_query(Server,Query,10000),
+                {ok,{error,fenced},_} = settle(Server,Key,Pub,K,A,Slot,-1),
+                {ok,Before,_} = ra:consistent_query(Server,Query,10000),
+                {ok,ok,_} = release(Server,Key,Pub,K,A,Slot,-1),
+                {ok,{error,closed},_} = publish_command(Server,Key,D,K,A,Op,Until),
+                %% A distinct later slot with a timely signed outcome must
+                %% preserve the original positive reclaim/retention contract.
+                NewUntil = erlang:system_time(millisecond) + 5000,
+                NewOp = {commit,A,<<"retry">>,0,1,<<"e">>,1},
+                {NewSlot,_} = publish(Server,Key,D,K,A,NewOp,NewUntil),
+                {ok,Before,_} = ra:consistent_query(Server,Query,10000),
+                NewU = erlang:system_time(millisecond),
+                ?assert(NewU < NewUntil),
+                {ok,{ok,checkpointed,1},_} = settle(Server,Key,Pub,K,A,NewSlot,NewU)
         end,
         {ok,Progress,_} = ra:consistent_query(Server,Query,10000),
         ?assertMatch({_,{active,A,1},1,Reclaimed,1}, Progress),
@@ -133,12 +168,10 @@ deadline_quorum(SystemName, Members) ->
                projection_authority => {D,Public},projection_deadline => true},
     {ok,Started,[]} = ra:start_cluster(SystemName,Name,{module,imboy_journal_decision_machine,Config},Voters),
     ?assertEqual(3,length(Started)),
+    ok = await_decision_version(Server, erlang:monotonic_time(millisecond) + 15000),
     Event = event(<<"e">>,<<"key">>),
     {ok,{ok,committed,_,_,1},_} = ra:process_command(Server,{append,Event},15000),
-    Send = fun(Payload) ->
-        Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Private,ed25519]),
-        ra:process_command(Server,{projection_decision,Payload,Sig},15000)
-    end,
+    Send = fun(Payload) -> decision(Server,Private,Payload) end,
     Future = erlang:system_time(millisecond) + 60000,
     {ok,ok,_} = Send({imboy_projection_v1,D,K,A,{install,0}}),
     {ok,ok,_} = Send({imboy_projection_v2,D,K,A,{activate,0},Future}),
@@ -147,10 +180,14 @@ deadline_quorum(SystemName, Members) ->
     {ok,{error,_},_} = Send({imboy_projection_v2,D,K,A,Op,1}),
     Query = {imboy_journal_decision_machine,progress,[K]},
     {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
-    Until = erlang:system_time(millisecond) + 1500,
+    Until = erlang:system_time(millisecond) + 5000,
     Payload = {imboy_projection_v2,D,K,A,Op,Until},
-    {ok,{ok,checkpointed,1},Leader} = Send(Payload),
-    ?assert(erlang:system_time(millisecond) < Until),
+    {ok,{error,publication_required},_} = Send(Payload),
+    {Slot,_} = publish(Server,Private,D,K,A,Op,Until),
+    {ok,{_,{active,A,0},0,0,1},_} = ra:consistent_query(Server,Query,10000),
+    U = erlang:system_time(millisecond),
+    ?assert(U < Until),
+    {ok,{ok,checkpointed,1},Leader} = settle(Server,Private,Public,K,A,Slot,U),
     {ok,Progress,Leader} = ra:consistent_query(Leader,Query,10000),
     ?assertMatch({_,{active,A,1},1,0,1}, Progress),
     timer:sleep(max(0, Until - erlang:system_time(millisecond) + 10)),
@@ -158,9 +195,9 @@ deadline_quorum(SystemName, Members) ->
     ok = rpc:call(element(2,Leader),ra,stop_server,[SystemName,Leader]),
     {ok,Progress,NewLeader} = ra:consistent_query(Survivor,Query,10000),
     ?assertNotEqual(Leader,NewLeader),
-    Sig = crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Private,ed25519]),
-    {ok,{error,invalid_projection_authority},NewLeader} =
-        ra:process_command(NewLeader,{projection_decision,Payload,Sig},10000),
+    {ok,{error,unreleased_publication},NewLeader} = decision(NewLeader,Private,Payload),
+    {ok,{error,no_matching_publication},NewLeader} =
+        settle(NewLeader,Private,Public,K,A,Slot,U),
     {ok,Progress,_} = ra:consistent_query(NewLeader,Query,10000),
     ok = rpc:call(element(2,Leader),ra,restart_server,[SystemName,Leader]),
     {ok,Progress,_} = ra:consistent_query(Leader,Query,10000),
@@ -226,3 +263,42 @@ event(EventId, IdempotencyKey) ->
         event_type => <<"message.created">>,
         payload => <<"ciphertext">>
     }.
+
+
+decision(Server, Key, Payload) ->
+    ra:process_command(Server,{projection_decision,Payload,signature(Key,Payload)},15000).
+
+signature(Key, Payload) ->
+    crypto:sign(eddsa,none,term_to_binary(Payload,[deterministic]),[Key,ed25519]).
+
+publish_command(Server, Key, D, K, A, Op, Until) ->
+    P = {imboy_publish_v1,D,K,A,Op,Until},
+    ra:process_command(Server,{projection_publish,P,signature(Key,P)},10000).
+
+publish(Server, Key, D, K, A, Op, Until) ->
+    {ok,{published,I,T,H},Leader} = publish_command(Server,Key,D,K,A,Op,Until),
+    P = {imboy_publish_v1,D,K,A,Op,Until},
+    ?assertEqual(crypto:hash(sha256,term_to_binary(P,[deterministic])), H),
+    {_,_,Id,_,_,_,_}=Op,
+    {ok,{{_,{active,A,_},_,_,_},Slot={Id,Until,I,T,H}},_} =
+        ra:consistent_query(Leader,{?V63,binding,[K]},10000),
+    {Slot,Leader}.
+
+settle(Server, Key, Pub, K, A, Slot, U) ->
+    P = {imboy_settle_v1,Pub,K,A,Slot,U},
+    ra:process_command(Server,{projection_settle,K,U,signature(Key,P)},15000).
+
+release(Server, Key, Pub, K, A, Slot, U) ->
+    P = {imboy_release_v1,Pub,K,A,Slot,U},
+    ra:process_command(Server,{projection_release,K,signature(Key,P)},15000).
+
+%% Election can precede the committed machine-version transition.
+await_decision_version(Server, Deadline) ->
+    case erlang:monotonic_time(millisecond) < Deadline of
+        false -> error(decision_version_not_ready);
+        true ->
+            case ra:member_overview(Server,1000) of
+                {ok,#{effective_machine_version := 66},_} -> ok;
+                _ -> timer:sleep(20), await_decision_version(Server,Deadline)
+            end
+    end.

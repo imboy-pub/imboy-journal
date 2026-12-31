@@ -204,7 +204,7 @@ ensure_distribution() ->
         nonode@nohost ->
             _ = os:cmd("epmd -daemon"),
             timer:sleep(100),
-            case net_kernel:start([imboy_journal_wal_cluster_test, shortnames]) of
+            case net_kernel:start(['imboy_journal_wal_cluster_test@127.0.0.1', longnames]) of
                 {ok, _Pid} -> ok;
                 {error, {already_started, _Pid}} -> ok;
                 {error, Reason} -> error({distribution_start_failed, Reason})
@@ -214,8 +214,10 @@ ensure_distribution() ->
 
 start_peer(Name) ->
     PathArgs = lists:append([["-pa", Path] || Path <- code:get_path()]),
-    Args = ["-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
-    peer:start_link(#{name => Name, args => Args, wait_boot => 15000}).
+    Args = ["+S", "2:2", "+SDcpu", "1", "+SDio", "1",
+            "-setcookie", atom_to_list(erlang:get_cookie())] ++ PathArgs,
+    peer:start_link(#{name => Name, host => "127.0.0.1", longnames => true,
+                      connection => standard_io, args => Args, wait_boot => 15000}).
 
 start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir) ->
     start_remote_journal(Node, SystemName, ClusterName, Members, SeedNode, DataDir, true).
