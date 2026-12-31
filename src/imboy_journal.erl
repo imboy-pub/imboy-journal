@@ -9,7 +9,7 @@
 -export([rejoin_group/9, group_rejoin_context/5, check_group_replay_tenure/5]).
 -export([group_control_ready/1, append_group_alias/6, record_personal_group_scope/4, personal_group_scope_ready/4, check_group_alias_notice/8, group_alias_member_context/3]).
 -export([hold_group_parent_authority/6, publish_group_parent_authority/7, check_group_parent_authority/5, revoke_group_parent_member/8, group_parent_departure_snapshot/7, group_parent_departure_ready/5]).
--export([supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
+-export([supports_personal_group_activation/1, supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
 -export([append_enterprise_channel/4, channel_audience/3]).
 -export([append_group_with_sequence/6, append_enterprise_group/7, enterprise_group_send_context/4]).
 -export([append_group_role_change/4, group_role_receipt/4, check_group_role_notice/5, bind_parent_group_moderation_roles/5, bind_channel_group_moderation_roles/5, parent_group_moderation_roles_ready/5]).
@@ -386,6 +386,12 @@ publish_group_parent_authority(Tenant, Group, Epoch, Revision, Token, Grants, Ti
 
 supports_read_only_group_parent(Timeout) ->
     wal_owner_command(supports_read_only_group_parent, Timeout).
+
+%% Probe an already-replicated capability (V >= 42, above the personal
+%% scope V39 and role-binding V41 boundaries). No new Ra command or state.
+-spec supports_personal_group_activation(timeout_ms()) -> term().
+supports_personal_group_activation(Timeout) ->
+    supports_read_only_group_parent(Timeout).
 
 check_group_parent_authority(Tenant, Group, Epoch, Uid, Timeout) ->
     wal_owner_command({check_group_parent_authority, Tenant, Group, Epoch, Uid}, Timeout).

@@ -2021,6 +2021,8 @@ window11_all_ops_whitelist_role_and_parse_test() ->
     NewOps = [
         <<"activate_group_baseline">>,
         <<"activate_parent_group_baseline">>,
+        <<"bind_group_moderation_roles">>,
+        <<"supports_personal_group_activation">>,
         <<"admit_channel_group_member">>,
         <<"append">>,
         <<"append_authorized_group_mute">>,
@@ -2087,7 +2089,7 @@ window11_all_ops_whitelist_role_and_parse_test() ->
         <<"verify_cs_device_ack">>
     ],
     ROAllowed = [<<"c2c_read_source_positions">>, <<"peer_leave_status">>],
-    ?assertEqual(66, length(NewOps)),
+    ?assertEqual(68, length(NewOps)),
     lists:foreach(
         fun(Op) ->
             ?assert(op_allowed(<<"backend">>, Op, #{})),
@@ -2334,3 +2336,39 @@ w11_wire_args_from_call(T) ->
         Base,
         lists:zip(lists:seq(1, length(Middles)), Middles)
     ).
+
+
+personal_group_activation_wire_test() ->
+    Bind = <<"bind_group_moderation_roles">>,
+    Supports = <<"supports_personal_group_activation">>,
+    Role = <<"backend">>,
+    Args = #{<<"tenant">> => <<"t">>, <<"group">> => 19, <<"epoch">> => 1,
+             <<"roles">> => [[101,1,5],[102,1,3],[103,2,1]], <<"timeout_ms">> => 250},
+    ?assertEqual({ok,{bind_group_moderation_roles,<<"t">>,19,1,
+                     #{101=>{1,5},102=>{1,3},103=>{2,1}},250}},
+                 decode_op(Bind, Args, 5000)),
+    ?assertEqual({ok,{supports_personal_group_activation,250}},
+                 decode_op(Supports, #{<<"timeout_ms">>=>250}, 5000)),
+    Bad = [
+        maps:remove(<<"tenant">>, Args), Args#{<<"tenant">> := <<>>},
+        Args#{<<"group">> := 0}, Args#{<<"epoch">> := -1},
+        Args#{<<"group">> := 16#8000000000000000},
+        Args#{<<"roles">> := []}, Args#{<<"roles">> := #{}},
+        Args#{<<"roles">> := [[101,1,5],[101,1,1]]},
+        Args#{<<"roles">> := [[101,1,6]]}, Args#{<<"roles">> := [[101,2,5]]},
+        Args#{<<"roles">> := [[0,1,1]]}, Args#{<<"roles">> := [[101,0,1]]},
+        Args#{<<"roles">> := [[101,1,1,1]]},
+        Args#{<<"roles">> := [[X,1,1] || X <- lists:seq(1,5001)]}
+    ],
+    [?assertEqual({error,<<"bad_request">>}, decode_op(Bind, B, 5000)) || B <- Bad],
+    [?assert(op_allowed(Role, Op, #{})) || Op <- [Bind, Supports]],
+    [?assertNot(op_allowed(<<"read_only">>, Op, #{})) || Op <- [Bind, Supports]],
+    [?assertNot(op_allowed(<<"unconfigured">>, Op, #{})) || Op <- [Bind, Supports]],
+    Prerequisites = [<<"activate_group_baseline">>,<<"record_personal_group_scope">>,Bind],
+    [?assertNot(op_allowed(Role, Supports,
+        #{role_deny_ops => #{Role => [Op]}})) || Op <- Prerequisites],
+    ?assertNot(op_allowed(Role, Supports, #{role_ops => #{Role => [Supports]}})),
+    ?assert(op_allowed(Role, Supports, #{role_ops => #{Role => [Supports|Prerequisites]}})),
+    DenyLine = iolist_to_binary(json:encode(#{v=>1,req=><<"no">>,op=>Bind,args=>Args})),
+    ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>,result_unknown:=false},
+                 dispatch(DenyLine, #{}, <<"read_only">>)).

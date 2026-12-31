@@ -175,6 +175,8 @@ and source-position reads are all on the wire.
     <<"fenced_partition_progress">>,
     <<"activate_group_baseline">>,
     <<"activate_parent_group_baseline">>,
+    <<"bind_group_moderation_roles">>,
+    <<"supports_personal_group_activation">>,
     <<"admit_channel_group_member">>,
     <<"append">>,
     <<"append_authorized_group_mute">>,
@@ -259,6 +261,8 @@ and source-position reads are all on the wire.
     <<"fenced_partition_progress">>,
     <<"activate_group_baseline">>,
     <<"activate_parent_group_baseline">>,
+    <<"bind_group_moderation_roles">>,
+    <<"supports_personal_group_activation">>,
     <<"admit_channel_group_member">>,
     <<"append">>,
     <<"append_authorized_group_mute">>,
@@ -849,9 +853,19 @@ op_allowed(Role, Op, Config) when
             {ok, DList} when is_list(DList) -> lists:member(Op, DList);
             _ -> false
         end,
-    BaseAllow andalso not Denied;
+    BaseAllow andalso not Denied andalso activation_prerequisites_allowed(Role, Op, Config);
 op_allowed(_, _, _) ->
     false.
+
+%% Advertising a capability must not conceal a per-certificate/config denial
+%% of any operation in the actual strict activation sequence.
+activation_prerequisites_allowed(Role, <<"supports_personal_group_activation">>, Config) ->
+    lists:all(fun(Op) -> op_allowed(Role, Op, Config) end, [
+        <<"activate_group_baseline">>, <<"record_personal_group_scope">>,
+        <<"bind_group_moderation_roles">>
+    ]);
+activation_prerequisites_allowed(_, _, _) ->
+    true.
 
 default_role_ops(<<"backend">>) -> ?OPS;
 default_role_ops(<<"read_only">>) -> ?READ_ONLY_OPS;
@@ -1422,6 +1436,23 @@ decode_op(<<"fenced_partition_progress">>, Args, DeadlineMax) ->
             {ok, {fenced_partition_progress, Consumer, Partition, deadline_arg(Args, DeadlineMax)}};
         false ->
             {error, <<"bad_request">>}
+    end;
+decode_op(<<"supports_personal_group_activation">>, Args, DeadlineMax) ->
+    {ok, {supports_personal_group_activation, deadline_arg(Args, DeadlineMax)}};
+decode_op(<<"bind_group_moderation_roles">>, Args, DeadlineMax) ->
+    Tenant = maps:get(<<"tenant">>, Args, undefined),
+    Group = maps:get(<<"group">>, Args, undefined),
+    Epoch = maps:get(<<"epoch">>, Args, undefined),
+    case is_binary(Tenant) andalso byte_size(Tenant) > 0 andalso byte_size(Tenant) =< 128
+         andalso moderation_positive(Group) andalso moderation_positive(Epoch) of
+        true ->
+            case moderation_roles_arg(maps:get(<<"roles">>, Args, undefined)) of
+                {ok, Roles} ->
+                    {ok, {bind_group_moderation_roles, Tenant, Group, Epoch, Roles,
+                          deadline_arg(Args, DeadlineMax)}};
+                error -> {error, <<"bad_request">>}
+            end;
+        false -> {error, <<"bad_request">>}
     end;
 decode_op(<<"activate_group_baseline">>, Args, DeadlineMax) ->
     case
@@ -2097,6 +2128,29 @@ decode_op(<<"verify_cs_device_ack">>, Args, DeadlineMax) ->
     end;
 decode_op(_, _, _) ->
     {error, <<"unknown_op">>}.
+
+%% Explicit bounded JSON tuples: no arbitrary ETF on this write command.
+%% Reject duplicate UIDs before conversion to the map consumed by Ra.
+moderation_positive(N) ->
+    is_integer(N) andalso N > 0 andalso N =< 16#7fffffffffffffff.
+
+moderation_roles_arg(Roles) when is_list(Roles), length(Roles) > 0, length(Roles) =< 5000 ->
+    try lists:foldl(
+        fun([Uid, Version, Rank], Acc) ->
+            case moderation_positive(Uid) andalso moderation_positive(Version) andalso
+                 is_integer(Rank) andalso Rank >= 1 andalso Rank =< 5 andalso
+                 (Version =:= 1 orelse Rank =:= 1) andalso not maps:is_key(Uid, Acc) of
+                true -> Acc#{Uid => {Version, Rank}};
+                false -> throw(invalid_moderation_role)
+            end;
+           (_, _) -> throw(invalid_moderation_role)
+        end, #{}, Roles) of
+        Map -> {ok, Map}
+    catch
+        throw:invalid_moderation_role -> error
+    end;
+moderation_roles_arg(_) ->
+    error.
 
 etf_term_arg(Args, Key) ->
     case maps:get(Key, Args, undefined) of
@@ -3111,6 +3165,10 @@ execute({c2c_projected_read_source_positions, Event, Timeout}) ->
     imboy_journal:c2c_projected_read_source_positions(Event, Timeout);
 execute({verify_recipient, Event, Timeout}) ->
     imboy_journal:verify_recipient(Event, Timeout);
+execute({supports_personal_group_activation, Timeout}) ->
+    imboy_journal:supports_personal_group_activation(Timeout);
+execute({bind_group_moderation_roles, Tenant, Group, Epoch, Roles, Timeout}) ->
+    imboy_journal:bind_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout);
 execute({activate_group_baseline, A1, A2, A3, A4, A5, Timeout}) ->
     imboy_journal:activate_group_baseline(A1, A2, A3, A4, A5, Timeout);
 execute({activate_parent_group_baseline, A1, A2, A3, A4, A5, A6, Timeout}) ->

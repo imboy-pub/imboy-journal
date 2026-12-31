@@ -272,3 +272,55 @@ batch_atomicity_test() ->
     {Limited,{error,{capacity_exceeded,event_count}}} = Apply(Items,Limited),
     {Next,{ok,revoked,2}} = Apply(Items,S),
     ?assertEqual(9,map_size(maps:get(events,Next))).
+
+
+%% Exercise real Ra through the new server decode/execute and native reply
+%% path, not a fake binder. The socket/mTLS perimeter is a separate gate.
+remote_personal_role_binding_contract_test_() ->
+    {timeout, 60, fun() ->
+        Dir = filename:join("/tmp","role-bind-remote-" ++ os:getpid() ++ "-" ++
+                            integer_to_list(erlang:unique_integer([positive]))),
+        ok = file:make_dir(Dir),
+        try
+            with_store(Dir, fun(Peer) ->
+                Member = #{version=>1,status=>active,muted_until_ms=>0},
+                Roles = [[101,1,5],[102,1,3],[104,1,1]],
+                Members = #{101=>Member,102=>Member,104=>Member},
+                Supports = <<"supports_personal_group_activation">>,
+                Bind = <<"bind_group_moderation_roles">>,
+                Args = #{<<"tenant">>=>?TENANT,<<"group">>=>19,<<"epoch">>=>1,
+                         <<"roles">>=>Roles,<<"timeout_ms">>=>5000},
+                ?assertEqual(ok, dispatch_reply(Peer, Supports, #{}, <<"backend">>)),
+                {ok,_} = call(Peer,activate_group_baseline,[19,?TENANT,1,0,Members]),
+                ?assertEqual({error,group_moderation_authority_changed},
+                             dispatch_reply(Peer,Bind,Args,<<"backend">>)),
+                ok = call(Peer,record_personal_group_scope,[?TENANT,19,1]),
+                ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>},
+                             dispatch_reply(Peer,Bind,Args,<<"read_only">>)),
+                ?assertEqual({error,group_moderation_authority_changed},
+                             dispatch_reply(Peer,Bind,Args#{<<"roles">>:=[[101,1,5]]},<<"backend">>)),
+                ?assertEqual({error,group_moderation_authority_changed},
+                             dispatch_reply(Peer,Bind,Args#{<<"epoch">>:=2},<<"backend">>)),
+                ?assertEqual({error,group_moderation_authority_changed},
+                             dispatch_reply(Peer,Bind,Args#{<<"tenant">>:=<<"wrong">>},<<"backend">>)),
+                ?assertEqual(ok,dispatch_reply(Peer,Bind,Args,<<"backend">>)),
+                ?assertEqual(ok,dispatch_reply(Peer,Bind,Args,<<"backend">>)),
+                ?assertEqual({error,group_moderation_authority_changed},
+                             dispatch_reply(Peer,Bind,
+                                 Args#{<<"roles">>:=[[101,1,1],[102,1,5],[104,1,1]]},<<"backend">>)),
+                {ok,revoked,2} = call(Peer,remove_group_member,[19,1,request(104),proof(Peer,102)]),
+                {ok,revoked,2} = call(Peer,group_member_status,[19,?TENANT,1,104])
+            end)
+        after
+            _ = file:del_dir_r(Dir)
+        end
+    end}.
+
+dispatch_reply(Peer, Op, Args, Role) ->
+    Line = iolist_to_binary(json:encode(#{v=>1,req=><<"role-bind-test">>,op=>Op,args=>Args})),
+    case peer:call(Peer,imboy_journal_transport,dispatch,[Line,#{},Role],15000) of
+        #{ok:=true,result:=#{<<"$etf_b64">>:=B64}} ->
+            {ok,Reply,_} = binary_to_term(base64:decode(B64), [safe]),
+            Reply;
+        Other -> Other
+    end.
