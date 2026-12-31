@@ -5,10 +5,11 @@
 -export([init/1, init_aux/1, handle_aux/5, tick/2, version/0, which_module/1, apply/3, overview/1, progress/2, binding/2, publication/2, attestation/3]).
 -define(W, imboy_journal_wal_machine).
 
-version() -> 66.
+version() -> 67.
 
 %% Ra pins this module at the replicated version boundary. An older facade
 %% loaded after admission must never handle a version 66 log entry.
+which_module(67) -> imboy_journal_decision_v67;
 which_module(66) -> imboy_journal_decision_v66;
 which_module(V) when V < 66 -> ?MODULE.
 
@@ -23,6 +24,7 @@ binding(K,S) -> ?V66:binding(K,S).
 publication(K,S) -> ?V66:publication(K,S).
 attestation(K,Stage,S) -> ?V66:attestation(K,Stage,S).
 
+apply(#{machine_version := 67}=M,C,S) -> imboy_journal_decision_v67:apply(M,C,S);
 apply(#{machine_version := 66}=M,C,S) -> ?V66:apply(M,C,S);
 apply(_, {projection_publish,_,_}, S) -> {S,{error,version_required}};
 apply(_, {projection_settle,_,_,_}, S) -> {S,{error,version_required}};

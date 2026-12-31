@@ -12,6 +12,7 @@
 -export([supports_personal_group_activation/1, supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
 -export([append_enterprise_channel/4, channel_audience/3]).
 -export([append_group_with_sequence/6, append_enterprise_group/7, enterprise_group_send_context/4]).
+-export([c2g_reader_floor_status/1, c2g_attachment_write_ready/1, c2g_attachment_reader_identity/1, ensure_embedded_reader_floor/2, install_c2g_reader_floor/5, append_group_with_reader_epoch/8]).
 -export([append_group_role_change/4, group_role_receipt/4, check_group_role_notice/5, bind_parent_group_moderation_roles/5, bind_channel_group_moderation_roles/5, parent_group_moderation_roles_ready/5]).
 -export([append_group_mute/5, append_authorized_group_mute/4, check_group_mute_notice/8, bind_group_moderation_roles/5]).
 -export([expiring_grant/3, publish_enterprise_resource/3, reserve_enterprise_nonce/4, enterprise_nonce_cutover/3, enterprise_receipt_cutover/3, claim_external_enterprise_receipt/4, settle_external_enterprise_receipt/4]).
@@ -34,6 +35,7 @@
     read_rtc_call/3,
     reclaim_expired_rtc/2,
     append_if_owner_and_lease/4,
+    append_if_owner_and_revisions/5,
     append_if_session_lease/3,
     append_enterprise_c2c/5,
     transition_partition_owner/4,
@@ -187,6 +189,10 @@ remaining(Deadline) -> max(0, Deadline - erlang:monotonic_time(millisecond)).
 %% Revocation is ordered by the same Ra log: a revocation before this command
 %% rejects it; a revocation after it cannot retroactively revoke the append.
 -spec append_if_owner_and_lease(event(), pos_integer(), map(), timeout_ms()) -> term().
+append_if_owner_and_lease(Event, _, _, _)
+    when is_map_key(revision_preconditions_required,Event);
+         is_map_key(revision_precondition_digest,Event) ->
+    {error,revision_precondition_required};
 append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
     when is_integer(Epoch), Epoch > 0, is_map(Proof) ->
     case {validate(Event), imboy_journal_lease:valid_proof(c2c_send, Proof)} of
@@ -199,6 +205,19 @@ append_if_owner_and_lease(Event, Epoch, Proof, Timeout)
     end;
 append_if_owner_and_lease(_, _, _, _) ->
     {error, invalid_owner_lease_append}.
+
+-spec append_if_owner_and_revisions(event(), pos_integer(), map(), list(), timeout_ms()) -> term().
+append_if_owner_and_revisions(#{revision_preconditions_required:=true}=Event,Epoch,Proof,Expected,Timeout)
+    when is_integer(Epoch),Epoch>0,is_map(Proof),not is_map_key(revision_precondition_digest,Event) ->
+    case {validate(Event),imboy_journal_lease:valid_proof(c2c_send,Proof),
+          imboy_journal_revision_fence:valid_expected(Expected)} of
+        {ok,true,true} ->
+            append_command_for_server({append_if_owner_and_revisions,Epoch,Proof,Expected,Event},Event,Timeout);
+        {{error,_}=Error,_,_} -> Error;
+        {_,false,_} -> {error,invalid_lease_proof};
+        _ -> {error,invalid_revision_precondition}
+    end;
+append_if_owner_and_revisions(_,_,_,_,_) -> {error,invalid_revision_precondition}.
 
 %% Atomic machine-verified session lease append for proof-derived channels
 %% (devack device_ack and act read/ack). Used identically by embedded local
@@ -1100,8 +1119,89 @@ check_group_action_replay(_, _, _, _, _) ->
 append_group(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
     append_group_command(append_group, Event, Group, Epoch, MemberVersion, Proof, Timeout).
 
+append_group_with_sequence(#{schema_version := 4} = Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
+    case embedded_reader_epoch(Timeout) of
+        {ok, Fp, ReaderEpoch} ->
+            append_group_with_reader_epoch(Event, Group, Epoch, MemberVersion, Proof, Fp, ReaderEpoch, Timeout);
+        _ -> {error, reader_admission_required}
+    end;
 append_group_with_sequence(Event, Group, Epoch, MemberVersion, Proof, Timeout) ->
     append_group_command(append_group_with_sequence, Event, Group, Epoch, MemberVersion, Proof, Timeout).
+
+%% A single dedicated transport owner serializes the reader drain and durable
+%% admission update. This local admin control is intentionally not wire-exposed.
+-spec install_c2g_reader_floor(pos_integer(), [binary()], [binary()], binary(), timeout_ms()) -> term().
+install_c2g_reader_floor(Epoch, Cohort, Retiring, Receipt, Timeout) ->
+    case self() =:= whereis(imboy_journal_transport) of
+        true -> wal_owner_command({install_c2g_reader_floor, Epoch, Cohort, Retiring, Receipt}, Timeout);
+        false -> {error, reader_floor_controller_required}
+    end.
+
+%% Embedded single member owns the WAL and its only ordinary consumer.
+%% No remote listener may be configured or running; the logical fingerprint
+%% is independent of the Erlang release node name (metadata-only rekey).
+embedded_reader_identity() ->
+    case {application:get_env(imboy_journal, mode, single),
+          imboy_journal_sup:transport_children(), whereis(imboy_journal_transport), health()} of
+        {single, [], undefined, {ok, [Member], Member}} when element(2, Member) =:= node() ->
+            {ok,binary:encode_hex(crypto:hash(sha256, <<"imboy-embedded-reader-v4">>), lowercase)};
+        _ -> {error, reader_topology_unverified}
+    end.
+
+embedded_reader_epoch(Timeout) ->
+    case {embedded_reader_identity(), c2g_reader_floor_status(Timeout)} of
+        {{ok,Fp}, {ok,#{epoch := Epoch, cohort := [Fp]},_}} -> {ok,Fp,Epoch};
+        _ -> {error,reader_admission_required}
+    end.
+
+%% Called by the embedded deployment's trusted application, after binding the
+%% loaded reader module identities. Never expose this action through transport.
+-spec ensure_embedded_reader_floor(binary(), timeout_ms()) -> boolean().
+ensure_embedded_reader_floor(Receipt, Timeout) when is_binary(Receipt), byte_size(Receipt) =:= 32,
+    is_integer(Timeout), Timeout > 0 ->
+    case {embedded_reader_identity(), c2g_reader_floor_status(Timeout)} of
+        {{ok,Fp}, {ok,legacy,_}} ->
+            case wal_owner_command({install_c2g_reader_floor,1,[Fp],Receipt}, Timeout) of
+                {ok,ok,_} -> c2g_attachment_write_ready(Timeout);
+                _ -> false
+            end;
+        {{ok,Fp}, {ok,#{cohort := [Fp]},_}} -> true;
+        _ -> false
+    end;
+ensure_embedded_reader_floor(_,_) -> false.
+
+-spec c2g_attachment_write_ready(timeout_ms()) -> boolean() | {error, invalid_timeout}.
+c2g_attachment_write_ready(Timeout) when is_integer(Timeout), Timeout > 0 ->
+    case embedded_reader_epoch(Timeout) of {ok,_,_} -> true; _ -> false end;
+c2g_attachment_write_ready(_) -> {error, invalid_timeout}.
+%% Remote peer identity is transport-derived; the local facade cannot assert it.
+-spec c2g_attachment_reader_identity(timeout_ms()) -> {error, reader_admission_required | invalid_timeout}.
+c2g_attachment_reader_identity(Timeout) when is_integer(Timeout), Timeout > 0 ->
+    {error,reader_admission_required};
+c2g_attachment_reader_identity(_) -> {error,invalid_timeout}.
+
+-spec c2g_reader_floor_status(timeout_ms()) -> term().
+c2g_reader_floor_status(Timeout) ->
+    with_server(fun(Server) ->
+        safe_call(fun() ->
+            ra:consistent_query(Server, {imboy_journal_reader_floor, status, []}, Timeout)
+        end)
+    end).
+
+%% Peer certificate and epoch are derived by the transport, not wire values.
+-spec append_group_with_reader_epoch(event(), pos_integer(), pos_integer(), pos_integer(),
+    map(), binary(), pos_integer(), timeout_ms()) -> term().
+append_group_with_reader_epoch(#{schema_version := 4} = Event, Group, Epoch, MemberVersion,
+    Proof, Fingerprint, ReaderEpoch, Timeout) ->
+    case {validate(Event), imboy_journal_lease:valid_proof(session, Proof)} of
+        {ok,true} ->
+            Command = {append_group_with_reader_epoch, Group, Epoch, MemberVersion,
+                Proof, Event, Fingerprint, ReaderEpoch},
+            append_command_for_server(Command, Event, Timeout);
+        {{error,_}=Error,_} -> Error;
+        _ -> {error,invalid_lease_proof}
+    end;
+append_group_with_reader_epoch(_,_,_,_,_,_,_,_) -> {error,invalid_event}.
 
 -spec append_enterprise_group(event(), pos_integer(), pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
 append_enterprise_group(Event, Group, Epoch, MemberVersion, Proof, Authority, Timeout) when is_map(Authority) ->

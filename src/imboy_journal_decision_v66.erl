@@ -24,10 +24,11 @@ handle_aux(Role,{call,_},{member_statement,Server,Root,Members,Request},A,I)
     Info=ra_aux:members_info(I),
     Result=case {ra_aux:effective_machine_version(I),ra_aux:machine_state(I),
                  lists:sort(maps:keys(Info)),maps:get(Server,Info,undefined)} of
-        {66,#{projection_authority:=Root,projection_deadline:=true}=State,
-         Members,#{voter_status:=#{membership:=voter}}} ->
+        {V,#{projection_authority:=Root,projection_deadline:=true}=State,
+         Members,#{voter_status:=#{membership:=voter}}} when V =:= 66; V =:= 67 ->
             case Request of
-                capability -> ready;
+                capability when V =:= 66 -> ready;
+                capability when V =:= 67 -> {ready,67};
                 {K,Stage} when Stage=:=pending; Stage=:=terminal -> attestation(K,Stage,State);
                 _ -> unknown
             end;
@@ -55,7 +56,7 @@ handle_aux(leader,cast,{sync_committed_tail,Term,Last},A,I) ->
     %% idle, fully applied leader in this term. Normal Ra quorum rules apply.
     case {ra_aux:effective_machine_version(I),ra_aux:current_term(I),
           ra_aux:last_applied(I),ra_aux:log_last_index_term(I)} of
-        {66,Term,Last,{Last,_}} ->
+        {V,Term,Last,{Last,_}} when V =:= 66; V =:= 67 ->
             %% Ra 3.3.0 dispatches external aux effects from handle_aux_command,
             %% where a leader-only append effect is ignored. Role checked above.
             {no_reply,A,I,[{try_append,projection_sync_barrier,noreply}]};

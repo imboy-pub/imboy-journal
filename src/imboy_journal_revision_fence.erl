@@ -1,6 +1,6 @@
 -module(imboy_journal_revision_fence).
 -moduledoc "Tenant-scoped revision fences for externally resolved state transitions.".
--export([apply/3, capacity/0]).
+-export([apply/3, capacity/0, valid_expected/1, matches_expected/3, expected_digest/1]).
 
 -define(MAX_KEYS, 100000).
 -define(MAX_REVISION, 16#7fffffffffffffff).
@@ -67,3 +67,25 @@ transition(resolve, Revision, Value, {resolved, Revision, Value} = Current, _) -
     {ok, Current};
 transition(_, _, _, _, _) ->
     {error, revision_fence_conflict}.
+
+
+%% Generic atomic append preconditions. Bounded, nonempty, exact keys with
+%% no ambiguous duplicates; callers own the business meaning of each key.
+-spec valid_expected(term()) -> boolean().
+valid_expected(Rs) when is_list(Rs), Rs=/=[], length(Rs)=<16 ->
+    lists:all(fun
+        ({K,R,V}) when is_integer(R), R>0, R=< ?MAX_REVISION,
+                       is_binary(V), byte_size(V)=<256 -> valid_key(K);
+        (_) -> false
+    end,Rs) andalso length(lists:usort([K||{K,_,_}<-Rs]))=:=length(Rs);
+valid_expected(_) -> false.
+
+-spec matches_expected(binary(), list(), map()) -> boolean().
+matches_expected(Tenant,Rs,State) ->
+    valid_expected(Rs) andalso lists:all(fun(R)->
+        imboy_journal_fenced_append:matches(Tenant,R,maps:get(revision_fences,State,#{}))
+    end,Rs).
+
+-spec expected_digest(list()) -> binary().
+expected_digest(Rs) ->
+    crypto:hash(sha256,term_to_binary(lists:sort(Rs),[deterministic,{minor_version,2}])).

@@ -2372,3 +2372,22 @@ personal_group_activation_wire_test() ->
     DenyLine = iolist_to_binary(json:encode(#{v=>1,req=><<"no">>,op=>Bind,args=>Args})),
     ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>,result_unknown:=false},
                  dispatch(DenyLine, #{}, <<"read_only">>)).
+
+organization_revision_append_wire_test() ->
+    Op = <<"append_owned_c2c_with_revisions">>,
+    E=#{<<"event_id">>=><<"e">>,<<"idempotency_key">>=><<"e">>,<<"partition_key">>=><<"c2c:51:56">>,
+        <<"schema_version">>=>1,<<"event_type">>=><<"message.c2c.accepted">>,
+        <<"producer_id">>=><<"51">>,<<"payload">>=><<"ref">>,<<"revision_preconditions_required">>=>true},
+    R=[{<<"k1">>,1,<<"owner">>},{<<"k2">>,2,<<"member">>}],
+    Args=#{<<"event">>=>E,<<"epoch">>=>1,<<"proof">>=>c2c_proof_wire(),<<"timeout_ms">>=>900,
+           <<"expected_revisions_b64">>=>etf_b64(R)},
+    ?assertMatch({ok,{append_owned_c2c_with_revisions,#{revision_preconditions_required:=true},1,_,R,900}},
+        decode_op(Op,Args,5000)),
+    ?assertEqual({error,<<"bad_request">>},decode_op(<<"append_owned_c2c">>,Args,5000)),
+    ?assertEqual({error,<<"bad_request">>},decode_op(Op,Args#{<<"event">>:=maps:remove(<<"revision_preconditions_required">>,E)},5000)),
+    [?assertEqual({error,<<"bad_request">>},decode_op(Op,Args#{<<"expected_revisions_b64">>:=etf_b64(X)},5000))
+        || X <- [[],[hd(R),hd(R)],[{<<"k">>,0,<<"member">>}],lists:duplicate(17,hd(R))]],
+    ?assert(op_allowed(<<"backend">>,Op,#{})),
+    ?assertNot(op_allowed(<<"read_only">>,Op,#{})),
+    ?assertNot(op_allowed(<<"backend">>,Op,#{role_deny_ops=>#{<<"backend">>=>[<<"append_owned_c2c">>]}})),
+    ?assertMatch({ok,_,Op,_},parse_request(iolist_to_binary(json:encode(#{v=>1,req=><<"r">>,op=>Op,args=>Args})))).

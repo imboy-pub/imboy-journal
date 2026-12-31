@@ -41,12 +41,23 @@ challenge(Pub,Sign) ->
 capability(Server) ->
     try
         {Root,Pub,[_|_],Sign,Inventory,Members}=provider(Server),
-        66 = ?M:version(),
+        Version = ?M:version(),
+        true = (Version =:= 66 orelse Version =:= 67),
         imboy_journal_decision_v66=?M:which_module(66),
-        ready=ra:aux_command(Server,{member_statement,Server,Root,Members,capability},750),
+        Digests = case ra:aux_command(Server,{member_statement,Server,Root,Members,capability},750) of
+            ready ->
+                {?M:module_info(md5),imboy_journal_decision_v66:module_info(md5),
+                 imboy_journal_projection_decision:module_info(md5)};
+            {ready,67} when Version =:= 67 ->
+                imboy_journal_decision_v67 = ?M:which_module(67),
+                {?M:module_info(md5),imboy_journal_decision_v66:module_info(md5),
+                 imboy_journal_projection_decision:module_info(md5),
+                 imboy_journal_decision_v67:module_info(md5),imboy_journal_reader_floor:module_info(md5),
+                 imboy_journal_wal_machine:module_info(md5)};
+            _ -> error(unconfirmed_machine_version)
+        end,
         ok=challenge(Pub,Sign),
-        {v2,Pub,Inventory,{?M:module_info(md5),imboy_journal_decision_v66:module_info(md5),
-                 imboy_journal_projection_decision:module_info(md5)}}
+        {v2,Pub,Inventory,Digests}
     catch _:_ -> unknown end.
 
 receipt(Server,{C,P}=K,Stage)

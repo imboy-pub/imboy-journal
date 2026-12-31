@@ -28,7 +28,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 65).
+-define(MACHINE_VERSION, 67).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -141,6 +141,17 @@ apply(#{machine_version := V} = Meta,
     ));
 apply(#{machine_version := V} = Meta, {partition_cutover, Partition}, State) when V >= 6 ->
     control_result(Meta, {State, query_partition_cutover(Partition, State)});
+%% The revision check and original C2C lease/append are one Ra transition.
+%% The immutable expected-revision digest participates in event idempotency.
+apply(#{machine_version := V} = Meta,
+      {append_if_owner_and_revisions, Epoch, Proof, Expected, Event}, State)
+    when V >= 67, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
+         is_map(Proof), is_map(Event) ->
+    append_if_owner_and_revisions(Meta,Epoch,Proof,Expected,Event,State);
+apply(_, {append_if_owner_and_lease, _, _, Event}, State)
+    when is_map_key(revision_preconditions_required,Event);
+         is_map_key(revision_precondition_digest,Event) ->
+    {State,{error,revision_precondition_required}};
 apply(#{machine_version := V} = Meta,
       {append_if_owner_and_lease, Epoch, Proof, Event}, State)
     when V >= 5, is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH,
@@ -708,6 +719,26 @@ apply(#{machine_version := V} = Meta,
     when V >= 51 ->
     enterprise_group_apply(Meta#{enterprise_bound_group_lease => true},
         Group, Epoch, MemberVersion, Proof, Authority, Event, State);
+%% Only the trusted deployment controller can commit the certificate cohort.
+%% Do not expose this command as a backend/read-only transport operation.
+apply(#{machine_version := V} = Meta,
+      {install_c2g_reader_floor, ReaderEpoch, Cohort, ReceiptDigest}, State) when V >= 67 ->
+    control_result(Meta, imboy_journal_reader_floor:install(ReaderEpoch, Cohort, ReceiptDigest, State));
+apply(#{machine_version := V} = Meta,
+      {install_c2g_reader_floor, ReaderEpoch, Cohort, Retiring, ReceiptDigest}, State) when V >= 67 ->
+    control_result(Meta, imboy_journal_reader_floor:install(ReaderEpoch, Cohort, Retiring, ReceiptDigest, State));
+apply(#{machine_version := V} = Meta,
+      {append_group_with_reader_epoch, Group, Epoch, MemberVersion, Proof,
+       #{schema_version := 4} = Event, Fingerprint, ReaderEpoch}, State) when V >= 67 ->
+    case imboy_journal_reader_floor:admitted(Fingerprint, ReaderEpoch, State) of
+        true -> group_append_sequence(append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State));
+        false -> {State, {error, reader_admission_required}}
+    end;
+%% Legacy/stale callers cannot create a new schema event through the old
+%% group operation. The new transport derives the admission from mTLS.
+apply(_, {C, _, _, _, _, #{schema_version := 4}}, State)
+  when C =:= append_group_with_sequence; C =:= append_group ->
+    {State, {error, reader_admission_required}};
 apply(#{machine_version := V} = Meta,
       {append_group_with_sequence, Group, Epoch, MemberVersion, Proof, Event}, State) when V >= 42 ->
     group_append_sequence(append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State));
@@ -1294,7 +1325,31 @@ has_active_fence(Prefix, Revisions) ->
         (_) -> false
     end, Revisions).
 
+append_if_owner_and_revisions(Meta,Epoch,#{tenant:=Tenant}=Proof,Expected,
+    #{revision_preconditions_required:=true}=Event,State)
+    when not is_map_key(revision_precondition_digest,Event) ->
+    case imboy_journal_revision_fence:valid_expected(Expected) of
+        true ->
+            Bound=Event#{revision_precondition_digest=>imboy_journal_revision_fence:expected_digest(Expected)},
+            Idem=maps:get(idempotency_key,Bound,undefined),
+            case maps:is_key(Idem,maps:get(idempotency,State)) orelse
+                 imboy_journal_revision_fence:matches_expected(Tenant,Expected,State) of
+                true -> append_if_owner_and_lease_checked(Meta,Epoch,Proof,Bound,State);
+                false -> {State,{error,revision_precondition_failed}}
+            end;
+        false -> {State,{error,invalid_revision_precondition}}
+    end;
+append_if_owner_and_revisions(_,_,_,_,_,State) ->
+    {State,{error,invalid_revision_precondition}}.
+
+append_if_owner_and_lease(_, _, _, Event, State)
+    when is_map_key(revision_preconditions_required,Event);
+         is_map_key(revision_precondition_digest,Event) ->
+    {State,{error,revision_precondition_required}};
 append_if_owner_and_lease(Meta, Epoch, Proof, Event, State) ->
+    append_if_owner_and_lease_checked(Meta, Epoch, Proof, Event, State).
+
+append_if_owner_and_lease_checked(Meta, Epoch, Proof, Event, State) ->
     case c2c_append_context(Meta, Epoch, Proof, Event, State) of
         {ok, _Partition, Tenant, Actor, Subject} ->
             %% Already committed identical events only recover the original
@@ -4054,6 +4109,12 @@ decode_append_commands(
 ) when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH ->
     decode_append_commands(Commands, Positions, [unmarked_read_event(Event, Seq) | Acc]);
 decode_append_commands(
+    [{append_if_owner_and_revisions, Epoch, Proof, Expected, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc)
+    when is_integer(Epoch), Epoch > 0, Epoch =< ?MAX_EPOCH, is_map(Proof) ->
+    Bound=Event#{revision_precondition_digest=>imboy_journal_revision_fence:expected_digest(Expected)},
+    decode_append_commands(Commands, Positions, [unmarked_read_event(Bound, Seq) | Acc]);
+decode_append_commands(
     [{append_if_owner_and_lease, Epoch, Proof, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],
     Acc
@@ -4119,6 +4180,10 @@ decode_append_commands(
     [{append_enterprise_group, _, _, _, _, _, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq, enterprise_admitted => true} | Acc]);
+decode_append_commands(
+    [{append_group_with_reader_epoch, _, _, _, _, #{event_id := EventId} = Event, _, _} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [unmarked_read_event(Event, Seq) | Acc]);
 decode_append_commands(
     [{Command, _Group, _Epoch, _Version, _Proof, #{event_id := EventId} = Event} | Commands],
     [{Seq, EventId} | Positions],

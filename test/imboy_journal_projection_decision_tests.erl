@@ -193,7 +193,8 @@ signed_deadline_test() ->
 %% Replay only. A historical entry must replay identically after its cutoff.
 %% This does not establish when a leader first applied the entry.
 historical_deadline_replay_test() ->
-    ?assertEqual(66, ?V63:version()),
+    ?assertEqual(66, imboy_journal_decision_v66:version()),
+    ?assertEqual(67, ?V63:version()),
     lists:foreach(fun historical_deadline_replay/1, [63,65]).
 
 historical_deadline_replay(V) ->

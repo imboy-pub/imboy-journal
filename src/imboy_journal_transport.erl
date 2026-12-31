@@ -84,7 +84,7 @@ and source-position reads are all on the wire.
 """.
 -behaviour(gen_server).
 
--export([start_link/0]).
+-export([start_link/0, install_reader_floor/4, reader_floor_inventory/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -export([
     parse_request/1,
@@ -129,6 +129,7 @@ and source-position reads are all on the wire.
     <<"current_lease_versions">>,
     <<"ensure_lease_versions">>,
     <<"append_owned_c2c">>,
+    <<"append_owned_c2c_with_revisions">>,
     <<"activate_partition_cutover">>,
     <<"partition_cutover">>,
     <<"c2c_replay_refs">>,
@@ -162,6 +163,8 @@ and source-position reads are all on the wire.
     <<"expiring_grant">>,
     <<"group_send_context">>,
     <<"append_group_with_sequence">>,
+    <<"c2g_attachment_write_ready">>,
+    <<"c2g_attachment_reader_identity">>,
     <<"group_member_status_batch">>,
     <<"append_group_device_ack">>,
     <<"append_s2c_device_ack">>,
@@ -246,8 +249,11 @@ and source-position reads are all on the wire.
 %% 回复含多层普通元组/原子词且要求与 facade term 级相等的 op：
 %% 用确定性 ETF + base64 单键标记返回，避免 JSON list/binary 扁平化失真。
 -define(ETF_REPLY_OPS, [
+    <<"append_owned_c2c_with_revisions">>,
     <<"group_send_context">>,
     <<"append_group_with_sequence">>,
+    <<"c2g_attachment_write_ready">>,
+    <<"c2g_attachment_reader_identity">>,
     <<"group_member_status_batch">>,
     <<"append_group_device_ack">>,
     <<"append_s2c_device_ack">>,
@@ -389,21 +395,121 @@ init([]) ->
             %% acceptor 持有已 accept 的原始 socket 并完成 controlling_process
             %% 交接（ssl 要求当前 owner 调用）；gen_server 只持有 listener。
             Acceptor = spawn_link(fun() -> acceptor_loop(Listener, Config) end),
-            {ok, #{listener => Listener, acceptor => Acceptor, config => Config}};
+            {ok, #{listener => Listener, acceptor => Acceptor, config => Config,
+                   inflight => #{}, reader_floor => unknown, observed_readers => #{}}};
         {error, Reason} ->
             {stop, {transport_listen_failed, Port, Reason}}
     end.
 
+%% Local deployment-admin RPC; deliberately absent from the wire op registry.
+%% The controller must first prove all old Backend slots and workers drained.
+%% We also require the local transport to have no in-flight requests and a
+%% single dedicated Journal member, so a competing reader cannot cross the
+%% durable commit boundary. Multi-member transport fleets require a separate
+%% distributed drain protocol and remain refused.
+-spec install_reader_floor(pos_integer(), [binary()], [binary()], binary()) -> term().
+install_reader_floor(Epoch, Cohort, Retiring, ReceiptDigest) ->
+    gen_server:call(?MODULE, {install_reader_floor, Epoch, Cohort, Retiring, ReceiptDigest}, 15000).
+
+%% Local trusted controller only, no web/mTLS op. Fingerprints are public
+%% identity hashes, never private keys or certificate contents.
+-spec reader_floor_inventory() -> term().
+reader_floor_inventory() ->
+    gen_server:call(?MODULE, reader_floor_inventory, 6000).
+
+handle_call(reader_floor_inventory, _From, #{config := Config, observed_readers := Observed} = State) ->
+    RoleMap = maps:get(roles,Config,#{}),
+    Backend = lists:sort([Fp || {Fp,<<"backend">>} <- maps:to_list(RoleMap)]),
+    {Floor, Updated} = current_reader_floor(State),
+    {reply, #{floor=>Floor,backend_fingerprints=>Backend,
+              observed_backend=>lists:sort([Fp || Fp <- maps:keys(Observed),lists:member(Fp,Backend)])},
+     Updated};
+handle_call({install_reader_floor, Epoch, Cohort, Retiring, ReceiptDigest}, _From,
+            #{config := Config, inflight := Inflight} = State) ->
+    Result = case {map_size(Inflight), imboy_journal_reader_floor:valid_cohort(Cohort) andalso
+            imboy_journal_reader_floor:valid_retired(Retiring)} of
+        {0, true} ->
+            case {imboy_journal:health(), lists:all(fun(Fp) ->
+                       role_for_cert(Fp, Config) =:= {ok, <<"backend">>} andalso
+                       op_allowed(<<"backend">>, <<"c2g_attachment_write_ready">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"c2g_attachment_reader_identity">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"append_group_with_sequence">>, Config)
+                   end, Cohort)} of
+                {{ok, [Member], Member}, true} when element(2, Member) =:= node() ->
+                    imboy_journal:install_c2g_reader_floor(Epoch, Cohort, Retiring, ReceiptDigest, 5000);
+                _ -> {error, reader_floor_topology_or_cohort_unverified}
+            end;
+        {0, false} -> {error, invalid_reader_floor};
+        _ -> {error, readers_inflight}
+    end,
+    %% A timeout is an unknown outcome. Drop the cached floor even on failure;
+    %% subsequent requests must read the committed state again.
+    {reply, Result, State#{reader_floor := unknown}};
+handle_call({begin_reader, Fingerprint}, From, State) ->
+    handle_call({begin_reader, Fingerprint, ordinary},From,State);
+handle_call({begin_reader, Fingerprint, Purpose}, {Pid, _}, #{inflight := Inflight} = State) ->
+    {Floor, FloorState} = current_reader_floor(State),
+    Observed = maps:get(observed_readers,FloorState),
+    Updated = FloorState#{observed_readers := Observed#{Fingerprint=>true}},
+    case {maps:is_key(Pid, Inflight), Floor} of
+        {false, legacy} ->
+            Ref = erlang:monitor(process, Pid),
+            {reply, {ok, legacy}, Updated#{inflight := Inflight#{Pid => Ref}}};
+        {false, #{epoch := Epoch, cohort := Cohort, retired := Retired}} ->
+            case {lists:member(Fingerprint, Cohort), Purpose,lists:member(Fingerprint,Retired)} of
+                {true,_,false} ->
+                    Ref = erlang:monitor(process, Pid),
+                    {reply, {ok, {active, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                {false,diagnostic,false} ->
+                    Ref = erlang:monitor(process, Pid),
+                    {reply, {ok, {diagnostic, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                {false,identity,false} ->
+                    Ref = erlang:monitor(process, Pid),
+                    {reply, {ok, {inactive, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                _ -> {reply, {error, <<"reader_admission_required">>}, Updated}
+            end;
+        _ -> {reply, {error, <<"reader_admission_unavailable">>}, Updated}
+    end;
 handle_call(_Request, _From, State) ->
     {reply, {error, bad_call}, State}.
 
+handle_cast({end_reader, Pid}, State) ->
+    {noreply, release_reader(Pid, State)};
 handle_cast(_Msg, State) ->
     {noreply, State}.
+
+%% Only the single dedicated local transport can commit floor changes. Cache
+%% that monotone state in its owner process; never cache a multi-member view
+%% and never convert unknown to legacy.
+current_reader_floor(#{reader_floor := Cached} = State) ->
+    case {application:get_env(imboy_journal, mode, single), Cached} of
+        {single, legacy} -> {legacy, State};
+        {single, #{epoch := _}} -> {Cached, State};
+        _ ->
+            case imboy_journal:c2g_reader_floor_status(1000) of
+                {ok, Floor, _} ->
+                    {Floor, State#{reader_floor := Floor}};
+                _ -> {unknown, State#{reader_floor := unknown}}
+            end
+    end.
+
+release_reader(Pid, #{inflight := Inflight} = State) ->
+    case maps:take(Pid, Inflight) of
+        {Ref, Next} ->
+            erlang:demonitor(Ref, [flush]),
+            State#{inflight := Next};
+        error -> State
+    end.
 
 handle_info({'EXIT', Acceptor, Reason}, #{acceptor := Acceptor, listener := Listener} = State) ->
     logger:warning("imboy_journal_transport acceptor exited: ~p", [Reason]),
     NewAcceptor = spawn_link(fun() -> acceptor_loop(Listener, maps:get(config, State)) end),
     {noreply, State#{acceptor => NewAcceptor}};
+handle_info({'DOWN', Ref, process, Pid, _}, #{inflight := Inflight} = State) ->
+    case maps:get(Pid, Inflight, undefined) of
+        Ref -> {noreply, release_reader(Pid, State)};
+        _ -> {noreply, State}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -474,8 +580,8 @@ serve_connection1(Socket, Config) ->
     case ssl:handshake(Socket, ?HANDSHAKE_TIMEOUT_MS) of
         {ok, Conn} ->
             case peer_role(Conn, Config) of
-                {ok, Role} ->
-                    serve_loop(Conn, Config, Role, #{}, <<>>);
+                {ok, Role, Fingerprint} ->
+                    serve_loop(Conn, Config, Role, Fingerprint, #{}, <<>>);
                 {error, Code} ->
                     reply_raw(Conn, #{
                         v => ?PROTOCOL_VERSION,
@@ -497,7 +603,7 @@ serve_connection1(Socket, Config) ->
 %% Rate-limit bucket state must thread through serve_loop recursion. The
 %% per-connection budget is checked first, then the cross-connection global
 %% per-role budget in ETS; either limit rejects before the op executes.
-serve_loop(Conn, Config, Role, Buckets, Buf) ->
+serve_loop(Conn, Config, Role, Fingerprint, Buckets, Buf) ->
     MaxBytes = erlang:max(1024, maps:get(max_request_bytes, Config, ?DEFAULT_MAX_REQUEST_BYTES)),
     MaxRespBytes = erlang:max(
         1024, maps:get(max_response_bytes, Config, ?DEFAULT_MAX_RESPONSE_BYTES)
@@ -510,22 +616,20 @@ serve_loop(Conn, Config, Role, Buckets, Buf) ->
                     allow -> check_global_rate(Role, Config);
                     {deny, _} = Deny -> Deny
                 end,
-            Response =
-                case Verdict of
-                    allow ->
-                        dispatch(Line, Config, Role);
-                    {deny, RetryAfterMs} ->
-                        #{
-                            v => ?PROTOCOL_VERSION,
-                            req => request_id(Line),
-                            ok => false,
-                            error => <<"rate_limited">>,
-                            result_unknown => false,
-                            retry_after_ms => RetryAfterMs
-                        }
-                end,
-            reply_raw(Conn, Response, MaxRespBytes),
-            serve_loop(Conn, Config, Role, NextBuckets, RestBuf);
+            case Verdict of
+                allow ->
+                    serve_reader_request(Conn, Line, Config, Role, Fingerprint, MaxRespBytes);
+                {deny, RetryAfterMs} ->
+                    reply_raw(Conn, #{
+                        v => ?PROTOCOL_VERSION,
+                        req => request_id(Line),
+                        ok => false,
+                        error => <<"rate_limited">>,
+                        result_unknown => false,
+                        retry_after_ms => RetryAfterMs
+                    }, MaxRespBytes)
+            end,
+            serve_loop(Conn, Config, Role, Fingerprint, NextBuckets, RestBuf);
         {error, too_large} ->
             reply_raw(
                 Conn,
@@ -643,11 +747,41 @@ response_failure(Map, Code, ResultUnknown) ->
         result_unknown => ResultUnknown
     }.
 
+%% Keep the admission lease until the response has been sent. The controller
+%% refuses to change the floor while any such request remains outstanding.
+serve_reader_request(Conn, Line, Config, Role, Fingerprint, MaxRespBytes) ->
+    Owner = whereis(?MODULE),
+    Purpose = case {Role,parse_request(Line)} of
+        {<<"read_only">>,{ok,_,Op,_}} when Op =:= <<"health">>; Op =:= <<"overview">> -> diagnostic;
+        {_,{ok,_,<<"c2g_attachment_reader_identity">>,_}} -> identity;
+        _ -> ordinary
+    end,
+    case gen_server:call(Owner, {begin_reader, Fingerprint, Purpose}, 6000) of
+        {ok, Admission} ->
+            try
+                Response = dispatch_reader(Line, Config, Role, Fingerprint, Admission),
+                %% If the transport owner died/restarted during this request,
+                %% its drain ledger was lost; suppress the result rather than
+                %% releasing a potentially incompatible response.
+                case whereis(?MODULE) =:= Owner of
+                    true -> reply_raw(Conn, Response, MaxRespBytes);
+                    false -> ssl:close(Conn), exit(transport_owner_changed)
+                end
+            after
+                gen_server:cast(Owner, {end_reader, self()})
+            end;
+        {error, Code} ->
+            reply_raw(Conn, failure(request_id(Line), Code), MaxRespBytes)
+    end.
+
 peer_role(Conn, Config) ->
     case ssl:peercert(Conn) of
         {ok, Der} ->
             Fingerprint = binary:encode_hex(crypto:hash(sha256, Der), lowercase),
-            role_for_cert(Fingerprint, Config);
+            case role_for_cert(Fingerprint, Config) of
+                {ok, Role} -> {ok, Role, Fingerprint};
+                Error -> Error
+            end;
         {error, no_peercert} ->
             {error, <<"no_client_cert">>};
         {error, _} ->
@@ -821,6 +955,45 @@ dispatch(Line, Config, Role) ->
             failure(request_id(Line), Code)
     end.
 
+%% Fingerprint and reader epoch are never accepted from the wire.
+dispatch_reader(Line, Config, Role, Fingerprint, Admission) ->
+    case parse_request(Line) of
+        {ok, ReqId, <<"c2g_attachment_reader_identity">> = Op, Args} ->
+            case op_allowed(Role, Op, Config) andalso valid_reader_probe(Args) of
+                true -> etf_success(ReqId, {ok,Fingerprint,Admission});
+                false -> failure(ReqId, <<"forbidden_for_role">>)
+            end;
+        {ok, ReqId, <<"c2g_attachment_write_ready">> = Op, Args} ->
+            case op_allowed(Role, Op, Config) andalso valid_reader_probe(Args) of
+                true -> etf_success(ReqId, case Admission of {active,_}->true; _->false end);
+                false -> failure(ReqId, <<"forbidden_for_role">>)
+            end;
+        {ok, ReqId, <<"append_group_with_sequence">> = Op, Args} ->
+            case {op_allowed(Role, Op, Config),
+                  decode_op(Op, Args, maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS))} of
+                {false, _} -> failure(ReqId, <<"forbidden_for_role">>);
+                {true, {ok, {append_group_with_sequence, #{schema_version := 4}=Event,
+                             Group, Epoch, MV, Proof, Timeout}}} ->
+                    case Admission of
+                        {active, ReaderEpoch} ->
+                            run_op(ReqId, Op, {append_group_with_reader_epoch, Event, Group,
+                                Epoch, MV, Proof, Fingerprint, ReaderEpoch, Timeout});
+                        _ -> failure(ReqId, <<"reader_admission_required">>)
+                    end;
+                {true, {ok, Call}} -> run_op(ReqId, Op, Call);
+                {true, {error, Code}} -> failure(ReqId, Code)
+            end;
+        _ -> dispatch(Line, Config, Role)
+    end.
+
+valid_reader_probe(Args) when is_map(Args) ->
+    case Args of
+        #{} when map_size(Args) =:= 0 -> true;
+        #{<<"timeout_ms">> := N} when map_size(Args) =:= 1, is_integer(N), N > 0 -> true;
+        _ -> false
+    end;
+valid_reader_probe(_) -> false.
+
 %% Per-role op authorization. Config supports:
 %%   role_ops:     #{RoleBin => [OpBin...]}  — explicit allowlist override
 %%   role_deny_ops: #{RoleBin => [OpBin...]} — additional per-role denylist
@@ -859,6 +1032,8 @@ op_allowed(_, _, _) ->
 
 %% Advertising a capability must not conceal a per-certificate/config denial
 %% of any operation in the actual strict activation sequence.
+activation_prerequisites_allowed(Role, <<"append_owned_c2c_with_revisions">>, Config) ->
+    op_allowed(Role,<<"append_owned_c2c">>,Config);
 activation_prerequisites_allowed(Role, <<"supports_personal_group_activation">>, Config) ->
     lists:all(fun(Op) -> op_allowed(Role, Op, Config) end, [
         <<"activate_group_baseline">>, <<"record_personal_group_scope">>,
@@ -968,6 +1143,23 @@ decode_op(<<"checkpoint">>, Args, DeadlineMax) ->
         {_, <<>>} -> {error, <<"bad_request">>};
         _ -> {ok, {checkpoint, Consumer, Key, Through, deadline_arg(Args, DeadlineMax)}}
     end;
+decode_op(<<"append_owned_c2c_with_revisions">>, Args, DeadlineMax) ->
+    Marked=maps:get(<<"event">>,Args,#{}),
+    case {event_arg(Args),epoch_arg(Args),proof_arg(c2c_send,Args),
+          etf_term_arg(Args,<<"expected_revisions_b64">>),Marked} of
+        {{ok,E},{ok,Epoch},{ok,Proof},{ok,Expected},#{<<"revision_preconditions_required">>:=true}}
+            when not is_map_key(<<"revision_precondition_digest">>,Marked) ->
+            case imboy_journal_revision_fence:valid_expected(Expected) of
+                true -> {ok,{append_owned_c2c_with_revisions,E#{revision_preconditions_required=>true},
+                    Epoch,Proof,Expected,deadline_arg(Args,DeadlineMax)}};
+                false -> {error,<<"bad_request">>}
+            end;
+        _ -> {error,<<"bad_request">>}
+    end;
+decode_op(<<"append_owned_c2c">>, #{<<"event">>:=E}, _)
+    when is_map_key(<<"revision_preconditions_required">>,E);
+         is_map_key(<<"revision_precondition_digest">>,E) ->
+    {error,<<"bad_request">>};
 decode_op(<<"append_owned_c2c">>, Args, DeadlineMax) ->
     case {event_arg(Args), epoch_arg(Args), proof_arg(c2c_send, Args)} of
         {{ok, Event}, {ok, Epoch}, {ok, Proof}} ->
@@ -1323,6 +1515,16 @@ decode_op(<<"group_send_context">>, Args, DeadlineMax) ->
             {ok, {group_send_context, Group, Epoch, Proof, deadline_arg(Args, DeadlineMax)}};
         _ ->
             {error, <<"bad_request">>}
+    end;
+decode_op(<<"c2g_attachment_reader_identity">>, Args, DeadlineMax) ->
+    case valid_reader_probe(Args) of
+        true -> {ok, {c2g_attachment_reader_identity, deadline_arg(Args, DeadlineMax)}};
+        false -> {error, <<"bad_request">>}
+    end;
+decode_op(<<"c2g_attachment_write_ready">>, Args, DeadlineMax) ->
+    case valid_reader_probe(Args) of
+        true -> {ok, {c2g_attachment_write_ready, deadline_arg(Args, DeadlineMax)}};
+        false -> {error, <<"bad_request">>}
     end;
 decode_op(<<"append_group_with_sequence">>, Args, DeadlineMax) ->
     Group = strict_int_arg(Args, <<"group">>),
@@ -3093,6 +3295,8 @@ execute({checkpoint, Consumer, Key, Through, Timeout}) ->
     imboy_journal:checkpoint(Consumer, Key, Through, Timeout);
 execute({append_owned_c2c, Event, Epoch, Proof, Timeout}) ->
     imboy_journal:append_if_owner_and_lease(Event, Epoch, Proof, Timeout);
+execute({append_owned_c2c_with_revisions, Event, Epoch, Proof, Expected, Timeout}) ->
+    imboy_journal:append_if_owner_and_revisions(Event, Epoch, Proof, Expected, Timeout);
 execute({c2c_replay_refs, Proof, After, Limit, Timeout}) ->
     imboy_journal:c2c_replay_refs(Proof, After, Limit, Timeout);
 execute({confirmed_c2c_devices, Target, Tenant, To, Devices, Timeout}) ->
@@ -3131,8 +3335,13 @@ execute({expiring_grant, Tenant, Operation, Timeout}) ->
     imboy_journal:expiring_grant(Tenant, Operation, Timeout);
 execute({group_send_context, Group, Epoch, Proof, Timeout}) ->
     imboy_journal:group_send_context(Group, Epoch, Proof, Timeout);
+%% Unauthenticated test/local dispatch never confers reader admission.
+execute({c2g_attachment_write_ready, _Timeout}) -> false;
+execute({c2g_attachment_reader_identity, _Timeout}) -> {error,reader_admission_required};
 execute({append_group_with_sequence, Event, Group, Epoch, MV, Proof, Timeout}) ->
     imboy_journal:append_group_with_sequence(Event, Group, Epoch, MV, Proof, Timeout);
+execute({append_group_with_reader_epoch, Event, Group, Epoch, MV, Proof, Fingerprint, ReaderEpoch, Timeout}) ->
+    imboy_journal:append_group_with_reader_epoch(Event, Group, Epoch, MV, Proof, Fingerprint, ReaderEpoch, Timeout);
 execute({group_member_status_batch, Tenant, Actor, Groups, Timeout}) ->
     imboy_journal:group_member_status_batch(Tenant, Actor, Groups, Timeout);
 execute({append_group_device_ack, Group, Epoch, Target, Proof, Timeout}) ->
