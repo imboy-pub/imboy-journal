@@ -1312,6 +1312,12 @@ system_correlation_matches(Org, Source, Correlation, ReceiptKey) ->
 
 %% Read-only canonical context; exact bundle goes in Ra command for log
 %% decoding. Replan and compare against current state on actual apply.
+%% Exact positive readiness probe; only reached through the V68 typed
+%% member-context + current admitted reader/marker guard above.  This
+%% never creates a business intent, receipt, parent hold or event.
+system_member_context(Meta,#{<<"capability_probe">> := <<"member-control-v68">>}=Probe,State)
+    when map_size(Probe)=:=1 ->
+    control_result(Meta,{State,<<"member-control-v68">>});
 system_member_context(Meta,#{intent:=Intent}=Command,State) ->
     Auth=imboy_journal_enterprise_group_member_authority,
     case Auth:replay(Intent,State) of

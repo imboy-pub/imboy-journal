@@ -102,6 +102,22 @@ published_before_settlement_and_marker_gap_test() ->
     ?assertEqual(1,head(Refreshed)),
     ?assertEqual({ok,active,1},imboy_journal_group_auth:member_status(?G,?T,?E,103,Refreshed)).
 
+capability_probe_requires_exact_v68_reader_and_member_marker_test() ->
+    {NoFloor,OnlySystem}=fixture(),
+    Probe=#{<<"capability_probe">>=><<"member-control-v68">>},
+    C={enterprise_system_group_member_context,Probe,?FP,1},
+    {NoFloor,{error,reader_admission_required}}=apply(C,NoFloor),
+    {OnlySystem,{error,reader_admission_required}}=apply(C,OnlySystem),
+    {Ready,ok}=apply({install_enterprise_group_member_control_floor,1,?HASH},OnlySystem),
+    {Ready,<<"member-control-v68">>}=apply(C,Ready),
+    {Ready,{error,reader_admission_required}}=
+        apply({enterprise_system_group_member_context,Probe,<<"retired-peer">>,1},Ready),
+    {Ready,{error,reader_admission_required}}=
+        apply({enterprise_system_group_member_context,Probe,?FP,2},Ready),
+    {Ready,{error,invalid_system_member_authority}}=
+        apply({enterprise_system_group_member_context,Probe#{extra=>true},?FP,1},Ready),
+    ?assertEqual(0,head(Ready)).
+
 fixture()->
     Empty=?W:init(#{name=>oa_member_apply}),
     Member=#{version=>1,status=>active,muted_until_ms=>0},
