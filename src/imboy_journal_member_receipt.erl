@@ -1,6 +1,10 @@
 %% Trusted Erlang distribution only. Never sign a caller-provided message.
 -module(imboy_journal_member_receipt).
 -export([capability/1, receipt/3, preflight/1]).
+-export([workspace_ready/2, workspace_capability/2, workspace_bundle/0]).
+-ifdef(TEST).
+-export([workspace_replies_match/4]).
+-endif.
 -define(M,imboy_journal_decision_machine).
 
 %% Authenticate the node-to-key mapping with the same authority as Ra.
@@ -64,7 +68,8 @@ capability(Server) ->
                  imboy_journal_enterprise_system_group:module_info(md5),imboy_journal_group_auth:module_info(md5),
                  imboy_journal_enterprise_group_member_batch:module_info(md5),
                  imboy_journal_enterprise_group_member_event:module_info(md5),
-                 imboy_journal_enterprise_group_member_authority:module_info(md5)};
+                 imboy_journal_enterprise_group_member_authority:module_info(md5),
+                 imboy_journal_group_removal:module_info(md5),imboy_journal:module_info(md5)};
             _ -> error(unconfirmed_machine_version)
         end,
         ok=challenge(Pub,Sign),
@@ -85,3 +90,67 @@ receipt(Server,{C,P}=K,Stage)
         {ok,Inventory,crypto:hash(sha256,Msg),Sig}
     catch _:_ -> unknown end;
 receipt(_,_,_) -> unknown.
+
+
+%% Exact loaded executable inventory, not a string version. The previously
+%% unpublished V68 binary cannot pass because this explicit capability and
+%% the new module digests differ. Never add a generic remote-code operation.
+workspace_bundle() ->
+    try
+        Modules=[imboy_journal,imboy_journal_wal_machine,imboy_journal_decision_machine,
+            imboy_journal_decision_v68,imboy_journal_group_auth,imboy_journal_group_removal,
+            imboy_journal_parent_auth,imboy_journal_member_receipt,imboy_journal_retention],
+        Loaded=[begin
+            {module,M}=code:ensure_loaded(M),
+            Md5=M:module_info(md5),
+            {M,Bytes,_}=code:get_object_code(M),
+            {ok,{M,Md5}}=beam_lib:md5(Bytes),
+            {M,Md5}
+        end||M<-Modules],
+        {ok,crypto:hash(sha256,term_to_binary({workspace_human_v68,Loaded},[deterministic]))}
+    catch _:_ -> unknown end.
+
+%% Standalone uses its true local sole voter; the clustered path uses the
+%% existing signed provider inventory and explicit current per-voter statement.
+workspace_ready(Server,Timeout) when Timeout=:=infinity; is_integer(Timeout),Timeout>0 ->
+    End=erlang:monotonic_time(millisecond)+min(2000,Timeout),
+    try
+        {ok,Digest}=workspace_bundle(),
+        {ok,Members0,_}=ra:members(Server,workspace_remaining(End)),
+        Members=lists:sort(Members0),
+        case {application:get_env(imboy_journal,mode,single),Members} of
+            {single,[Server]} when element(2,Server)=:=node() ->
+                {ready,68,Digest}=ra:aux_command(Server,{workspace_human_capability,Server},workspace_remaining(End)),
+                true;
+            {cluster,[_,_,_]} ->
+                {_,_,_,_,Inventory,Members}=provider(Server),
+                {ok,#{member_pins:=Pins}}=application:get_env(imboy_journal,member_receipt),
+                Requests=[{V,erpc:send_request(N,?MODULE,workspace_capability,
+                    [V,workspace_remaining(End)])}||V={_,N}<-Members],
+                Replies=[{V,try erpc:receive_response(R,workspace_remaining(End))
+                    catch _:_ -> unknown end}||{V,R}<-Requests],
+                workspace_replies_match(Replies,Members,Pins,{Inventory,Digest});
+            _ -> false
+        end
+    catch _:_ -> false end;
+workspace_ready(_,_) -> false.
+
+workspace_remaining(End) -> max(0,End-erlang:monotonic_time(millisecond)).
+
+workspace_capability(Server,Timeout) when is_integer(Timeout),Timeout>0 ->
+    try
+        {Root,Pub,_,Sign,Inventory,Members}=provider(Server),
+        {ok,Digest}=workspace_bundle(),
+        {ready,68,Digest}=ra:aux_command(Server,{member_statement,Server,Root,Members,workspace_human_capability},min(750,Timeout)),
+        ok=challenge(Pub,Sign),
+        {workspace_human_v68,Pub,Inventory,Digest}
+    catch _:_ -> unknown end;
+workspace_capability(_,_) -> unknown.
+
+workspace_replies_match(Replies,Members,Pins,{Inventory,Digest}) ->
+    length(Replies)=:=length(Members) andalso
+    lists:sort([V||{V,_}<-Replies])=:=Members andalso
+    lists:all(fun({V,{workspace_human_v68,Pub,Inv,D}})->
+        Pub=:=maps:get(V,Pins,undefined) andalso Inv=:=Inventory andalso D=:=Digest;
+        (_)->false
+    end,Replies).

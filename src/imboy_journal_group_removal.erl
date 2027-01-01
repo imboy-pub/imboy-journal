@@ -5,6 +5,7 @@ The caller may publish the resulting state only with its durable control
 event and notification batch. No actor identity is taken from the request.
 """.
 -export([prepare/6, event/4, transition/6, valid_batch/3, batch_items/5]).
+-export([workspace_transition/6]).
 
 -define(MAX_INT, 16#7fffffffffffffff).
 
@@ -75,6 +76,62 @@ transition(G, E, R, P, Meta, S) ->
                 _ -> Failure
             end;
         Result -> Result
+    end.
+
+
+%% Workspace-local human moderation is distinct from parent departure and
+%% system/OA membership mutation. The current parent grant is retained for
+%% authorized QR rejoin, but cannot authorize the revoked member generation.
+%% Invoked only by the explicit V68 workspace command identities.
+-spec workspace_transition(pos_integer(), pos_integer(), map(), map(), map(), map()) ->
+    {map(), {ok, revoked | retry, pos_integer()} | {error, term()}}.
+workspace_transition(G,E,#{target:=U,actor_version:=AV,target_version:=TV},
+        #{actor:=A,tenant:=T}=P,#{system_time:=Now}=Meta,S)
+    when U =/= A, is_integer(U), U>0, U=< ?MAX_INT,
+         is_integer(TV), TV>0, TV< ?MAX_INT, is_integer(AV), AV>0, AV=< ?MAX_INT ->
+    Key={G,E},
+    Parent=maps:get(Key,maps:get(group_parent_authority,S,#{}),undefined),
+    Personal=maps:get(G,maps:get(personal_group_scopes,S,#{}),undefined),
+    Channel=maps:is_key(Key,maps:get(channel_discussion_role_scopes,S,#{})),
+    Pending=maps:get(Key,maps:get(enterprise_group_member_receipts,S,#{}),undefined),
+    case {Personal,Channel,Parent,Pending,imboy_journal_lease:check(session,P,Meta,S)} of
+        {undefined,false,{T,_,{active,_,_,Grants}},Settled,ok}
+            when is_map(Grants), (Settled=:=undefined orelse
+                (is_map(Settled) andalso map_get(settled,Settled)=:=true)) ->
+            case imboy_journal_parent_auth:check_write(T,G,E,A,Meta,S) of
+                ok -> workspace_target(G,E,U,A,T,AV,TV,Grants,Now,Meta,S);
+                Error -> {S,Error}
+            end;
+        {undefined,false,{T,_,{active,_,_,_}},_,ok} ->
+            {S,{error,system_member_receipt_pending}};
+        {_,_,_,_,{error,_}=Error} -> {S,Error};
+        _ -> {S,{error,group_role_scope_unavailable}}
+    end;
+workspace_transition(_,_,_,_,_,S) -> {S,{error,invalid_group_removal}}.
+
+workspace_target(G,E,U,A,T,AV,TV,Grants,Now,Meta,S) ->
+    case imboy_journal_group_auth:member_status(G,T,E,U,S) of
+        {ok,active,TV} ->
+            case imboy_journal_parent_auth:check_write(T,G,E,U,Meta,S) of
+                ok ->
+                    case imboy_journal_group_auth:check_moderation_roles(G,T,E,A,U,S) of
+                        {ok,AV,TV} -> revoke(G,T,E,U,TV,S);
+                        {ok,_,_} -> {S,{error,group_member_version_mismatch}};
+                        Error -> {S,Error}
+                    end;
+                Error -> {S,Error}
+            end;
+        {ok,revoked,Next} when Next=:=TV+1 ->
+            %% The append still has to verify the exact WAL receipt. A revoked
+            %% parent grant or a later tenure is never an authorization to retry.
+            Roles=maps:get({G,E},maps:get(group_moderation_roles,S,#{}),#{}),
+            case {maps:get(A,Roles,undefined),maps:get(U,Grants,undefined),
+                  imboy_journal_group_auth:member_status(G,T,E,A,S)} of
+                {{AV,Rank},{TV,Deadline},{ok,active,AV}} when is_integer(Rank), Rank>=3, Rank=<5, is_integer(Deadline), Now<Deadline ->
+                    {S,{ok,retry,Next}};
+                _ -> {S,{error,group_moderation_authority_unavailable}}
+            end;
+        _ -> {S,{error,group_member_version_mismatch}}
     end.
 
 

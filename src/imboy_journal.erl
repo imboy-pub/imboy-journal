@@ -409,6 +409,13 @@ check_group_mute_notice(Tenant, Group, Epoch, Target, TargetVersion, Recipient, 
 hold_group_parent_authority(Tenant, Group, Epoch, Revision, Token, Timeout) ->
     wal_owner_command({hold_group_parent_authority, Tenant, Group, Epoch, Revision, Token}, Timeout).
 
+publish_group_parent_authority(Tenant,Group,Epoch,Revision,<<"workspace-refresh:qr-rejoin:",_/binary>>=Token,Grants,Timeout)
+  when Timeout=:=infinity; is_integer(Timeout),Timeout>0 ->
+    End=deadline(Timeout),
+    case workspace_cohort_ready(End) of
+        true->wal_owner_command({publish_workspace_rejoin_parent,Tenant,Group,Epoch,Revision,Token,Grants},remaining(End));
+        false->{error,workspace_human_cohort_unverified}
+    end;
 publish_group_parent_authority(Tenant, Group, Epoch, Revision, Token, Grants, Timeout) ->
     wal_owner_command({publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}, Timeout).
 
@@ -470,10 +477,27 @@ set_group_member(Group, Tenant, Epoch, Actor, Member, Timeout) ->
 rejoin_group(Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Timeout) ->
     case imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, Actor, Version, Position) of
         {ok, Event} ->
-            Command = {rejoin_group, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event},
-            append_command_for_server(Command, Event, Timeout);
+            case Authority of
+                {workspace_inviter,_,_,_,_,_} ->
+                    workspace_rejoin_command(Tenant,Group,Epoch,Actor,Version,Position,MaxMembers,Authority,Event,Timeout);
+                {workspace_inviter_replay,_,_,_} ->
+                    workspace_rejoin_command(Tenant,Group,Epoch,Actor,Version,Position,MaxMembers,Authority,Event,Timeout);
+                _ ->
+                    Command = {rejoin_group, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event},
+                    append_command_for_server(Command, Event, Timeout)
+            end;
         Error -> Error
     end.
+
+workspace_rejoin_command(T,G,E,U,V,Position,Capacity,Authority,Event,Timeout)
+  when Timeout=:=infinity; is_integer(Timeout),Timeout>0 ->
+    End=deadline(Timeout),
+    case workspace_cohort_ready(End) of
+        true -> append_command_for_server({rejoin_workspace_group,T,G,E,U,V,Position,Capacity,Authority,Event},
+                    Event,remaining(End));
+        false -> {error,workspace_human_cohort_unverified}
+    end;
+workspace_rejoin_command(_,_,_,_,_,_,_,_,_,_)->{error,invalid_timeout}.
 
 %% Trusted cutover caller records the group scope from the fenced PostgreSQL row.
 -spec record_personal_group_scope(binary(), pos_integer(), pos_integer(), timeout_ms()) -> term().
@@ -530,14 +554,18 @@ remove_group_member(G,E,Rows,P,Timeout) when is_list(Rows),
          imboy_journal_group_removal:valid_batch(Rows,G,E) of
         false -> {error,invalid_group_removal};
         true ->
-            case wal_owner_command({group_batch_audience,G,E,Rows,P},remaining(End)) of
-                {ok,{ok,Audience},_} ->
+            case removal_audience(group_batch_audience,workspace_group_batch_audience,G,E,Rows,P,End) of
+                {ok,Scope,Audience} when (Scope=:=personal orelse Scope=:=workspace), is_list(Audience) ->
                     Items = imboy_journal_group_removal:batch_items(G,E,Rows,P,Audience),
-                    case remaining(End) of
-                        0 -> {error,group_leave_timeout};
-                        Budget -> with_server(fun(Server) ->
-                            admitted_command(Server,{remove_group_batch,G,E,Items,P},End,Budget)
-                        end)
+                    Op=removal_command(Scope,remove_group_batch,remove_workspace_group_batch),
+                    case workspace_append_ready(Scope,End) of
+                        true->case remaining(End) of
+                            0 -> {error,group_leave_timeout};
+                            Budget -> with_server(fun(Server) ->
+                                admitted_command(Server,{Op,G,E,Items,P},End,Budget)
+                            end)
+                        end;
+                        false->{error,workspace_human_cohort_unverified}
                     end;
                 Error -> Error
             end
@@ -548,15 +576,19 @@ remove_group_member(Group, Epoch, Request, Proof, Timeout)
     case {imboy_journal_lease:valid_proof(session, Proof),
           imboy_journal_group_removal:event(Group, Epoch, Request, Proof)} of
         {true, {ok, Event}} ->
-            Query = {group_removal_audience, Group, Epoch, Request, Proof},
-            case wal_owner_command(Query, remaining(End)) of
-                {ok, {ok, Audience}, _} ->
+            case removal_audience(group_removal_audience,workspace_group_removal_audience,
+                    Group,Epoch,Request,Proof,End) of
+                {ok,Scope,Audience} when (Scope=:=personal orelse Scope=:=workspace), is_list(Audience) ->
                     Notices = imboy_journal_group_auth:leave_notices(maps:get(tenant, Proof), Event, Audience),
                     Index = imboy_journal_group_auth:group_notice_index(Notices),
-                    Command = {remove_group_with_notices, Group, Epoch, Request, Proof, Event, Index},
-                    case remaining(End) of
-                        0 -> {error, group_leave_timeout};
-                        Budget -> append_command_for_server(Command, Event, Budget)
+                    Op=removal_command(Scope,remove_group_with_notices,remove_workspace_group_with_notices),
+                    Command = {Op, Group, Epoch, Request, Proof, Event, Index},
+                    case workspace_append_ready(Scope,End) of
+                        true->case remaining(End) of
+                            0 -> {error, group_leave_timeout};
+                            Budget -> append_command_for_server(Command, Event, Budget)
+                        end;
+                        false->{error,workspace_human_cohort_unverified}
                     end;
                 Other -> Other
             end;
@@ -565,6 +597,35 @@ remove_group_member(Group, Epoch, Request, Proof, Timeout)
     end;
 remove_group_member(_, _, _, _, _) ->
     {error, invalid_timeout}.
+
+%% This is scope selection, never a legacy write fallback. Only the exact
+%% personal-scope denial selects a new, separately authorized V68 command.
+%% Timeouts, revoked leases, role denial and all other errors are terminal.
+removal_audience(Personal,Workspace,G,E,R,P,End) ->
+    case wal_owner_command({Personal,G,E,R,P},remaining(End)) of
+        {ok,{ok,Audience},_} -> {ok,personal,Audience};
+        {ok,{error,group_role_scope_unavailable},_}=Denied ->
+            case workspace_cohort_ready(End) of
+                true->case wal_owner_command({Workspace,G,E,R,P},remaining(End)) of
+                    {ok,{ok,Audience},_} -> {ok,workspace,Audience};
+                    {ok,{error,unsupported_command},_} -> Denied;
+                    Error -> Error
+                end;
+                false->{error,workspace_human_cohort_unverified}
+            end;
+        Error -> Error
+    end.
+
+removal_command(personal,Personal,_) -> Personal;
+removal_command(workspace,_,Workspace) -> Workspace.
+
+workspace_append_ready(personal,_)->true;
+workspace_append_ready(workspace,End)->workspace_cohort_ready(End).
+
+workspace_cohort_ready(End)->
+    with_server(fun(Server)->imboy_journal_member_receipt:workspace_ready(Server,remaining(End)) end)=:=true.
+
+
 
 -spec leave_group(pos_integer(), pos_integer(), pos_integer(), map(), timeout_ms()) -> term().
 leave_group(Group, Epoch, ExpectedVersion, Proof, Timeout)

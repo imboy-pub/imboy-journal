@@ -24,6 +24,8 @@ handle_aux(Role,{call,_},{member_statement,Server,Root,Members,Request},A,I)
          Members,#{voter_status:=#{membership:=voter}}} ->
             case Request of
                 capability -> {ready,68};
+                workspace_human_capability ->
+                    case imboy_journal_member_receipt:workspace_bundle() of {ok,D}->{ready,68,D}; _->unknown end;
                 {K,Stage} when Stage=:=pending; Stage=:=terminal -> ?V66:attestation(K,Stage,State);
                 _ -> unknown
             end;
@@ -49,6 +51,12 @@ apply(#{machine_version := 68}=M,{enterprise_system_group_member_receipt,_,_,_}=
 apply(#{machine_version := 68}=M,{enterprise_system_group_member_publication,_,_}=C,S)->?W:apply(M,C,S);
 apply(#{machine_version := 68}=M,{settle_enterprise_system_group_member_receipt,_,_,_}=C,S)->?W:apply(M,C,S);
 apply(#{machine_version := 68}=M,{install_enterprise_group_member_control_floor,_,_}=C,S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{workspace_group_batch_audience,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{remove_workspace_group_batch,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{workspace_group_removal_audience,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{remove_workspace_group_with_notices,_,_,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{rejoin_workspace_group,_,_,_,_,_,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
+apply(#{machine_version := 68}=M,{publish_workspace_rejoin_parent,_,_,_,_,_,_}=C,#{projection_authority:=_}=S)->?W:apply(M,C,S);
 apply(#{machine_version := 68}, {machine_version,Old,68}, S) when Old < 68 -> {S,ok};
 apply(#{machine_version := 68}=M,C,S) ->
     %% Historical V67 behavior remains unchanged for old entries; new V68

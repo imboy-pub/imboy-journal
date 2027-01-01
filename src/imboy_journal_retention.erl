@@ -739,6 +739,7 @@ tombstone_class({_, {guarded_c2c_ack_v29, _}, _, _}) -> ack;
 tombstone_class({_, {guarded_s2c_ack_v30, _}, _, _}) -> ack;
 tombstone_class({_, {guarded_recipient_v31, _}, _, _}) -> notice;
 tombstone_class({_, {cs_legacy_v54, _}, _, _}) -> legacy;
+tombstone_class({_, {workspace_rejoin_v68, {canonical_etf_v1, _}, _}, _, _}) -> message;
 tombstone_class({_, {canonical_etf_v1, _}, _, _}) -> message;
 tombstone_class(_) -> legacy.
 

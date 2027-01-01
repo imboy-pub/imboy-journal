@@ -4,6 +4,7 @@
 
 -export([admission_event/5, admit/6, enterprise_system_send_context/5]).
 -export([rejoin_event/6, rejoin_notice/5, rejoin/8]).
+-export([workspace_rejoin_token/9]).
 -export([alias_event/6, alias_notice/5, alias_index/3, alias_audience/6]).
 -export([bind_moderation_roles/5, bind_parent_moderation_roles/5, bind_channel_moderation_roles/5, parent_moderation_roles_ready/4, check_moderation_roles/6, rejoin_moderation_role/4]).
 -export([mute_event/4, decode_mute_event/1, apply_mute/5, mute_audience/4, mute_notice/5]).
@@ -422,6 +423,21 @@ rejoin_event(Tenant, Group, Epoch, Actor, Version, Position)
            payload => <<Identity/binary, Position:64, Tenant/binary>>}};
 rejoin_event(_, _, _, _, _, _) ->
     {error, invalid_group_rejoin}.
+
+%% Canonical token authority for one verified workspace QR rejoin attempt.
+%% The previous parent revision is part of identity, so another refresh cannot
+%% publish stale eligibility under an already-used token.
+-spec workspace_rejoin_token(binary(),pos_integer(),pos_integer(),pos_integer(),pos_integer(),
+    pos_integer(),pos_integer(),binary(),pos_integer()) -> {ok,binary()} | {error,invalid_group_invitation}.
+workspace_rejoin_token(T,G,E,U,V,I,IV,H,Base) when is_binary(T), byte_size(T)>0, byte_size(T)=<128,
+        is_integer(G),G>0,G=< ?MAX_INT,is_integer(E),E>0,E=< ?MAX_INT,
+        is_integer(U),U>0,U=< ?MAX_INT,is_integer(V),V>1,V< ?MAX_INT,
+        is_integer(I),I>0,I=< ?MAX_INT,U=/=I,is_integer(IV),IV>0,IV=< ?MAX_INT,
+        is_binary(H),byte_size(H)=:=32,is_integer(Base),Base>0,Base< ?MAX_INT ->
+    Digest=crypto:hash(sha256,term_to_binary({workspace_qr_rejoin_v1,T,G,E,U,V,I,IV,H,Base},
+        [deterministic,{minor_version,2}])),
+    {ok,<<"workspace-refresh:qr-rejoin:",(binary:encode_hex(Digest,lowercase))/binary>>};
+workspace_rejoin_token(_,_,_,_,_,_,_,_,_) -> {error,invalid_group_invitation}.
 
 %% The notice is generated from ordered input and reproducible from the WAL.
 rejoin_notice(Tenant, Group, Epoch, Actor, #{event_id := Source, payload :=

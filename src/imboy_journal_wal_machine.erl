@@ -85,6 +85,16 @@ handle_aux(leader, {call, _From}, {admit, Bytes}, Aux, Internal)
         {true, false} -> {error, invalid_disk_guard_configuration}
     end,
     {reply, Result, Aux, Internal};
+handle_aux(Role,{call,_},{workspace_human_capability,Server},Aux,Internal)
+  when Role=:=leader; Role=:=follower ->
+    Info=ra_aux:members_info(Internal),
+    Result=case {application:get_env(imboy_journal,mode,single),ra_aux:effective_machine_version(Internal),
+                 maps:keys(Info),maps:get(Server,Info,undefined)} of
+        {single,68,[Server],#{voter_status:=#{membership:=voter}}} when element(2,Server)=:=node() ->
+            case imboy_journal_member_receipt:workspace_bundle() of {ok,D}->{ready,68,D}; _->unknown end;
+        _->unknown
+    end,
+    {reply,Result,Aux,Internal};
 handle_aux(_Role, {call, _From}, _Command, Aux, Internal) ->
     {reply, {error, unavailable}, Aux, Internal};
 handle_aux(_Role, cast, _Command, Aux, Internal) ->
@@ -427,9 +437,15 @@ apply(#{machine_version := V} = Meta, supports_read_only_group_parent, State) wh
     control_result(Meta, {State, ok});
 apply(#{machine_version := V} = Meta, supports_workspace_group_activation, State) when V >= 46 ->
     control_result(Meta, {State, ok});
+apply(#{machine_version:=68}=Meta,{publish_workspace_rejoin_parent,T,G,E,Rev,Token,Grants},State)->
+    control_result(Meta,publish_workspace_rejoin_parent(T,G,E,Rev,Token,Grants,Meta,State));
+%% This prefix is reserved for the new V68 command; an old generic publish
+%% cannot create a predecessor grant consumable without the scoped marker.
+apply(#{machine_version:=V},{publish_group_parent_authority,_,_,_,_,<<"workspace-refresh:qr-rejoin:",_/binary>>,_},State)
+  when V>=41->{State,{error,invalid_group_parent_grants}};
 apply(#{machine_version := V} = Meta, {publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}, State)
     when V >= 41 ->
-    control_result(Meta, imboy_journal_parent_auth:publish(Tenant, Group, Epoch, Revision, Token, Grants, Meta, State));
+    control_result(Meta, publish_ordinary_parent(Tenant,Group,Epoch,Revision,Token,Grants,Meta,State));
 apply(#{machine_version := V, system_time := Now} = Meta, {check_group_parent_authority, Tenant, Group, Epoch, Uid}, State)
     when V >= 41 ->
     control_result(Meta, {State, imboy_journal_parent_auth:check(Tenant, Group, Epoch, Uid, Now, State)});
@@ -535,6 +551,12 @@ apply(#{machine_version := V} = Meta,
         Error -> Error
     end,
     control_result(Meta, {State, Reply});
+apply(#{machine_version := 68}=Meta,
+      {rejoin_workspace_group,T,G,E,U,V,Position,Capacity,Authority,Event},State) ->
+    case imboy_journal_group_auth:rejoin_event(T,G,E,U,V,Position) of
+        {ok,Event}->workspace_rejoin(Meta,T,G,E,U,V,Position,Capacity,Authority,Event,State);
+        _->{State,{error,invalid_group_rejoin_event}}
+    end;
 apply(#{machine_version := V} = Meta,
       {rejoin_group, Tenant, Group, Epoch, Actor, Version, Position, MaxMembers, Authority, Event}, State) when V >= 38 ->
     case imboy_journal_group_auth:rejoin_event(Tenant, Group, Epoch, Actor, Version, Position) of
@@ -547,6 +569,16 @@ apply(#{machine_version := V} = Meta,
 apply(#{machine_version := V} = Meta,
       {leave_group_and_append, Group, Epoch, Version, Proof, Event}, State) when V >= 9, V < 36 ->
     leave_group_and_append(Meta, Group, Epoch, Version, Proof, Event, State);
+%% Dedicated V68 workspace command identities preserve the historical
+%% personal-only command outcomes. Only replicated dispatch stamps this flag.
+apply(#{machine_version := 68}=Meta,{workspace_group_batch_audience,G,E,Rows,P},State) ->
+    ?MODULE:apply(Meta#{workspace_human_removal=>true},{group_batch_audience,G,E,Rows,P},State);
+apply(#{machine_version := 68}=Meta,{remove_workspace_group_batch,G,E,Items,P},State) ->
+    ?MODULE:apply(Meta#{workspace_human_removal=>true},{remove_group_batch,G,E,Items,P},State);
+apply(#{machine_version := 68}=Meta,{workspace_group_removal_audience,G,E,R,P},State) ->
+    ?MODULE:apply(Meta#{workspace_human_removal=>true},{group_removal_audience,G,E,R,P},State);
+apply(#{machine_version := 68}=Meta,{remove_workspace_group_with_notices,G,E,R,P,Event,Index},State) ->
+    ?MODULE:apply(Meta#{workspace_human_removal=>true},{remove_group_with_notices,G,E,R,P,Event,Index},State);
 apply(#{machine_version := V} = Meta, {group_batch_audience,G,E,Rows,P}, State) when V >= 65 ->
     case imboy_journal_group_removal:valid_batch(Rows,G,E) of
         true -> control_result(Meta,{State,batch_audience(Rows,G,E,P,Meta,State)});
@@ -564,7 +596,7 @@ apply(#{machine_version := V} = Meta, {remove_group_batch,G,E,Items,P}, State)
         false -> {State,{error,invalid_group_removal}}
     end;
 apply(#{machine_version := V} = Meta, {group_removal_audience, G, E, R, P}, State) when V >= 64 ->
-    Reply = case imboy_journal_group_removal:transition(G, E, R, P, Meta, State) of
+    Reply = case removal_transition(G, E, R, P, Meta, State) of
         {_, {ok, revoked, _}} -> {ok, imboy_journal_group_auth:active_recipients(G, E, State)};
         {_, {ok, retry, _}} -> {ok, []};
         {_, Error} -> Error
@@ -3015,9 +3047,132 @@ rejoin_group(#{machine_version := V} = Meta, Tenant, Group, Epoch, Actor, Versio
         error ->
             case group_position(Group, State) of
                 Position ->
-                    commit_group_rejoin(Meta, Tenant, Group, Epoch, Actor, Version, MaxMembers, Authority, Event, State);
+                    case current_workspace_qr_marker(Group,Epoch,State) of
+                        undefined->commit_group_rejoin(Meta,Tenant,Group,Epoch,Actor,Version,MaxMembers,Authority,Event,State);
+                        _->{State,{error,invalid_group_invitation}}
+                    end;
                 _ -> {State, {error, group_rejoin_position_changed}}
             end
+    end.
+
+publish_ordinary_parent(T,G,E,Rev,Token,Grants,Meta,S)->
+    case imboy_journal_parent_auth:publish(T,G,E,Rev,Token,Grants,Meta,S) of
+        {Next,ok}->
+            Markers=maps:get(workspace_qr_parent_markers,Next,#{}),
+            case maps:is_key({G,E},Markers) of
+                true->{Next#{workspace_qr_parent_markers:=maps:remove({G,E},Markers)},ok};
+                false->{Next,ok}
+            end;
+        Error->Error
+    end.
+
+%% The token commits to issuer/request/target/tenure and previous revision.
+%% Recovery can publish the exact recorded snapshot without reconstructing
+%% the request. Independently require precisely one revoked predecessor grant;
+%% all other entries remain actual active member grants.
+publish_workspace_rejoin_parent(T,G,E,Rev,<<"workspace-refresh:qr-rejoin:",Digest:64/binary>>=Token,Grants,
+    #{system_time:=Now}=Meta,S) when is_map(Grants),map_size(Grants)=<5000 ->
+    Key={G,E},Markers=maps:get(workspace_qr_parent_markers,S,#{}),
+    Parent=maps:get(Key,maps:get(group_parent_authority,S,#{}),undefined),
+    case {maps:is_key(G,maps:get(personal_group_scopes,S,#{})),
+          maps:is_key(Key,maps:get(channel_discussion_role_scopes,S,#{})),Parent,maps:get(Key,Markers,undefined)} of
+        {false,false,{T,Rev,{active,Token,_,_}},{Rev,Token,_,_}}->
+            imboy_journal_parent_auth:publish(T,G,E,Rev,Token,Grants,Meta,S);
+        {false,false,{T,Previous,{active,_,_,_}},_} when Rev=:=Previous+1->
+            Checks=[case {imboy_journal_group_auth:member_status(G,T,E,U,S),Grant} of
+                {{ok,active,V},{V,D}} when is_integer(D),Now<D->active;
+                {{ok,active,V},{V,D,read_only}} when is_integer(D),Now<D->active;
+                {{ok,revoked,V},{Prev,D}} when is_integer(Prev),Prev+1=:=V,is_integer(D),Now<D->{predecessor,U,V};
+                _->invalid
+            end||{U,Grant}<-maps:to_list(Grants)],
+            case {re:run(Digest,<<"^[0-9a-f]{64}$">>,[{capture,none}]),[X||X<-Checks,X=/=active]} of
+                {match,[{predecessor,U,V}]}->
+                    case imboy_journal_parent_auth:publish(T,G,E,Rev,Token,Grants,Meta,S) of
+                        {Next,ok}->{Next#{workspace_qr_parent_markers=>Markers#{Key=>{Rev,Token,U,V}}},ok};
+                        Error->Error
+                    end;
+                _->{S,{error,invalid_group_parent_grants}}
+            end;
+        _->{S,{error,group_parent_authority_unavailable}}
+    end;
+publish_workspace_rejoin_parent(_,_,_,_,_,_,_,S)->{S,{error,invalid_group_parent_grants}}.
+
+current_workspace_qr_marker(G,E,S)->
+    case {maps:get({G,E},maps:get(workspace_qr_parent_markers,S,#{}),undefined),
+          maps:get({G,E},maps:get(group_parent_authority,S,#{}),undefined)} of
+        {{Rev,Token,U,V},{_,Rev,{active,Token,_,_}}}->{Rev,Token,U,V};
+        _->undefined
+    end.
+
+%% The distinct workspace command verifies the invitation binding and current
+%% parent authority. Its durable receipt stores the issuer/version/request hash
+%% privately; the canonical control event and notice remain schema 1.
+workspace_rejoin(Meta,T,G,E,U,V,Position,Capacity,Authority,Event,S) ->
+    case workspace_rejoin_authority(T,G,E,U,V,Authority) of
+        {ok,{I,IV,_H}=Binding,Mode} ->
+            case workspace_rejoin_scope(T,G,E,I,IV,Meta,S) of
+                {ok,Rev,Token} ->
+                    case imboy_journal_group_auth:member_status(G,T,E,U,S) of
+                        {ok,revoked,V} when Mode=:={initial,Rev,Token} ->
+                            Roles=maps:get({G,E},maps:get(group_moderation_roles,S,#{}),#{}),
+                            case {maps:get(U,Roles,undefined),group_position(G,S),
+                                  maps:is_key(maps:get(idempotency_key,Event),maps:get(idempotency,S)),
+                                  current_workspace_qr_marker(G,E,S)} of
+                                {{Previous,1},Position,false,{Rev,Token,U,V}} when Previous=:=V-1 ->
+                                    commit_group_rejoin(Meta#{workspace_rejoin_receipt=>Binding},T,G,E,U,V,
+                                        Capacity,{inviter,I,IV},Event,S);
+                                {{Previous,1},_,false,{Rev,Token,U,V}} when Previous=:=V-1 ->
+                                    {S,{error,group_rejoin_position_changed}};
+                                _->{S,{error,group_rejoin_intent_changed}}
+                            end;
+                        {ok,active,Next} when Next=:=V+1 ->
+                            case imboy_journal_parent_auth:check_write(T,G,E,U,Meta,S) of
+                                ok->workspace_rejoin_receipt(Meta,Binding,Event,S);
+                                Error->{S,Error}
+                            end;
+                        _->{S,{error,group_member_version_mismatch}}
+                    end;
+                Error->{S,Error}
+            end;
+        Error->{S,Error}
+    end.
+
+workspace_rejoin_authority(T,G,E,U,V,{workspace_inviter,I,IV,H,Rev,Token})
+  when is_integer(Rev),Rev>1 ->
+    case imboy_journal_group_auth:workspace_rejoin_token(T,G,E,U,V,I,IV,H,Rev-1) of
+        {ok,Token}->{ok,{I,IV,H},{initial,Rev,Token}};
+        _->{error,invalid_group_invitation}
+    end;
+workspace_rejoin_authority(T,G,E,U,V,{workspace_inviter_replay,I,IV,H}) ->
+    case imboy_journal_group_auth:workspace_rejoin_token(T,G,E,U,V,I,IV,H,1) of
+        {ok,_}->{ok,{I,IV,H},replay};
+        Error->Error
+    end;
+workspace_rejoin_authority(_,_,_,_,_,_)->{error,invalid_group_invitation}.
+
+workspace_rejoin_scope(T,G,E,I,IV,Meta,S) ->
+    Key={G,E},
+    Parent=maps:get(Key,maps:get(group_parent_authority,S,#{}),undefined),
+    Personal=maps:is_key(G,maps:get(personal_group_scopes,S,#{})),
+    Channel=maps:is_key(Key,maps:get(channel_discussion_role_scopes,S,#{})),
+    Pending=maps:get(Key,maps:get(enterprise_group_member_receipts,S,#{}),undefined),
+    case {Personal,Channel,Parent,Pending} of
+        {false,false,{T,Rev,{active,Token,_,Grants}},Settled}
+          when is_map(Grants),(Settled=:=undefined orelse
+            (is_map(Settled) andalso map_get(settled,Settled)=:=true))->
+            case {imboy_journal_group_auth:member_status(G,T,E,I,S),
+                  imboy_journal_parent_auth:check_write(T,G,E,I,Meta,S)} of
+                {{ok,active,IV},ok}->{ok,Rev,Token};
+                _->{error,invalid_group_invitation}
+            end;
+        _->{error,group_parent_authority_unavailable}
+    end.
+
+workspace_rejoin_receipt(#{machine_version:=V}=Meta,Binding,#{idempotency_key:=Key}=Event,S)->
+    case maps:get(Key,maps:get(idempotency,S),undefined) of
+        {Id,{workspace_rejoin_v68,Fingerprint,Binding},Partition,Seq}->
+            control_result(Meta,{S,check_tombstone(V,Event,{Id,Fingerprint,Partition,Seq},S)});
+        _->{S,{error,group_rejoin_receipt_unavailable}}
     end.
 
 group_replay_result(V, Meta, Group, Epoch, Event, Proof, State) ->
@@ -3132,10 +3287,15 @@ group_leave_audience(Meta, Group, Epoch, Version, #{actor := Actor} = Proof, Sta
     end;
 group_leave_audience(_, _, _, _, _, _) -> {error, invalid_group_leave}.
 
+removal_transition(G,E,R,P,#{workspace_human_removal:=true}=Meta,S) ->
+    imboy_journal_group_removal:workspace_transition(G,E,R,P,Meta,S);
+removal_transition(G,E,R,P,Meta,S) ->
+    imboy_journal_group_removal:transition(G,E,R,P,Meta,S).
+
 batch_audience([],G,E,_,_,S) ->
     {ok,imboy_journal_group_auth:active_recipients(G,E,S)};
 batch_audience([R|Rest],G,E,P,Meta,S) ->
-    case imboy_journal_group_removal:transition(G,E,R,P,Meta,S) of
+    case removal_transition(G,E,R,P,Meta,S) of
         {_,{ok,_,_}} -> batch_audience(Rest,G,E,P,Meta,S);
         {_,Error} -> Error
     end.
@@ -3162,7 +3322,7 @@ apply_removals([{#{target_version := TV} = R,Event,Index}|Rest],G,E,P,Meta,S,Kin
     end.
 
 remove_group_with_notices(Meta, G, E, R, P, Event, Index, State) ->
-    case imboy_journal_group_removal:transition(G, E, R, P, Meta, State) of
+    case removal_transition(G, E, R, P, Meta, State) of
         {Changed, {ok, revoked, _} = Reply} ->
             commit_leave_batch(Meta, G, E, maps:get(tenant, P), maps:get(target, R),
                                Event, Index, State, Changed, Reply);
@@ -3613,6 +3773,9 @@ compare_fingerprint(_V, Event, {canonical_etf_v1, Hash}, Match) ->
         true -> Match;
         false -> {error, idempotency_conflict}
     end;
+%% The typed receipt is intentionally not a legacy fingerprint. In particular,
+%% public append must not fall through to historical read-and-compare replay.
+compare_fingerprint(_,_,{workspace_rejoin_v68,_,_},_)->{error,authorization_required};
 compare_fingerprint(V, Event, LegacyHash, Match) ->
     case crypto:hash(sha256, term_to_binary(Event)) =:= LegacyHash of
         true -> Match;
@@ -4018,6 +4181,8 @@ stored_fingerprint(#{s2c_action := true}, Hash, _) -> {guarded_delete_v27, Hash}
 stored_fingerprint(#{c2c_receipt := true}, Hash, _) -> {guarded_c2c_ack_v29, Hash};
 stored_fingerprint(#{s2c_receipt := true}, Hash, _) -> {guarded_s2c_ack_v30, Hash};
 stored_fingerprint(#{recipient_event := _}, Hash, _) -> {guarded_recipient_v31, Hash};
+stored_fingerprint(#{machine_version:=68,workspace_rejoin_receipt:=Binding},_,Fingerprint)->
+    {workspace_rejoin_v68,Fingerprint,Binding};
 stored_fingerprint(_, _, Fingerprint) -> Fingerprint.
 
 %% Only the guarded C2C append can create a recipient index entry.
@@ -4568,6 +4733,8 @@ decode_append_commands(
             decode_append_commands(Commands, Positions, [unmarked_read_event(Event, Seq) | Acc]);
         _ -> {error, wal_log_entry_identity_mismatch}
     end;
+decode_append_commands([{rejoin_workspace_group,T,G,E,U,V,P,C,A,Event}|Commands],Positions,Acc)->
+    decode_append_commands([{rejoin_group,T,G,E,U,V,P,C,A,Event}|Commands],Positions,Acc);
 decode_append_commands(
     [{rejoin_group, Tenant, Group, Epoch, Actor, _, _, _, _, #{event_id := Source} = Event} | Commands],
     [{Seq, EventId} | Positions], Acc) ->
@@ -4580,6 +4747,8 @@ decode_append_commands(
                 _ -> {error, wal_log_entry_identity_mismatch}
             end
     end;
+decode_append_commands([{remove_workspace_group_batch,G,E,Items,P}|Commands],Positions,Acc) ->
+    decode_append_commands([{remove_group_batch,G,E,Items,P}|Commands],Positions,Acc);
 decode_append_commands([{remove_group_batch,G,E,Items,P}|Commands],
         [{_,EventId}|_] = Positions, Acc) ->
     case lists:search(fun({_,#{event_id := Id},Index}) ->
@@ -4593,7 +4762,8 @@ decode_append_commands([{remove_group_batch,G,E,Items,P}|Commands],
 decode_append_commands(
     [{Op, _, _, _, #{tenant := Tenant}, #{event_id := Source} = Control, Index} | Commands],
     [{Seq, EventId} | Positions], Acc)
-    when Op =:= leave_group_with_notices; Op =:= remove_group_with_notices ->
+    when Op =:= leave_group_with_notices; Op =:= remove_group_with_notices;
+         Op =:= remove_workspace_group_with_notices ->
     case Source =:= EventId of
         true -> decode_append_commands(Commands, Positions, [Control#{partition_seq => Seq} | Acc]);
         false ->
