@@ -410,6 +410,8 @@ apply(#{machine_version := V} = Meta, {hold_group_parent_authority, Tenant, Grou
     control_result(Meta, imboy_journal_parent_auth:hold(Tenant, Group, Epoch, Revision, Token, State));
 apply(#{machine_version := V} = Meta, supports_read_only_group_parent, State) when V >= 42 ->
     control_result(Meta, {State, ok});
+apply(#{machine_version := V} = Meta, supports_workspace_group_activation, State) when V >= 46 ->
+    control_result(Meta, {State, ok});
 apply(#{machine_version := V} = Meta, {publish_group_parent_authority, Tenant, Group, Epoch, Revision, Token, Grants}, State)
     when V >= 41 ->
     control_result(Meta, imboy_journal_parent_auth:publish(Tenant, Group, Epoch, Revision, Token, Grants, Meta, State));

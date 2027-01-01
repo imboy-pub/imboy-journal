@@ -316,6 +316,71 @@ remote_personal_role_binding_contract_test_() ->
         end
     end}.
 
+%% Real peer Ra store, JSON dispatch and ETF reply (TLS perimeter remains separate).
+remote_workspace_parent_role_binding_contract_test_() ->
+    {timeout, 60, fun() ->
+        Dir = filename:join("/tmp","workspace-role-bind-remote-" ++ os:getpid() ++ "-" ++
+                            integer_to_list(erlang:unique_integer([positive]))),
+        ok = file:make_dir(Dir),
+        try
+            with_store(Dir, fun(Peer) ->
+                Tenant = <<"workspace-remote-role">>, Group = 75, Epoch = 1,
+                Token = <<"workspace-remote-first-token">>,
+                Role = <<"backend">>, Supports = <<"supports_workspace_group_activation">>,
+                Bind = <<"bind_parent_group_moderation_roles">>,
+                Ready = <<"parent_group_moderation_roles_ready">>,
+                Member = #{version=>1,status=>active,muted_until_ms=>0},
+                Members = #{101=>Member,102=>Member},
+                Roles = [[101,1,5],[102,1,1]],
+                Args = #{<<"tenant">>=>Tenant,<<"group">>=>Group,<<"epoch">>=>Epoch,
+                         <<"roles">>=>Roles,<<"timeout_ms">>=>5000},
+                ReadyArgs = parent_role_etf_args([Tenant,Group,Epoch,workspace]),
+                ?assertEqual(ok, dispatch_reply(Peer, Supports, #{}, Role)),
+                ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>},
+                    dispatch_reply(Peer, Supports, #{}, <<"read_only">>)),
+                ?assertEqual({error,group_parent_authority_unavailable},
+                    dispatch_reply(Peer,Bind,Args,Role)),
+                ?assertMatch({ok,_}, dispatch_reply(Peer,<<"activate_parent_group_baseline">>,
+                    parent_role_etf_args([Group,Tenant,Epoch,0,Members,Token]),Role)),
+                ?assertEqual({error,group_parent_authority_unavailable},
+                    dispatch_reply(Peer,Bind,Args,Role)),
+                Now = erlang:system_time(millisecond),
+                Grants = #{101=>{1,Now+60000},102=>{1,Now+60000}},
+                ?assertEqual(ok,dispatch_reply(Peer,<<"publish_group_parent_authority">>,
+                    parent_role_etf_args([Tenant,Group,Epoch,1,Token,Grants]),Role)),
+                ?assertEqual({ok,false},dispatch_reply(Peer,Ready,ReadyArgs,Role)),
+                ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>},
+                    dispatch_reply(Peer,Bind,Args,<<"read_only">>)),
+                ?assertEqual({error,group_parent_authority_unavailable},
+                    dispatch_reply(Peer,Bind,Args#{<<"tenant">>:=<<"wrong">>},Role)),
+                ?assertEqual({error,group_parent_authority_unavailable},
+                    dispatch_reply(Peer,Bind,Args#{<<"epoch">>:=2},Role)),
+                ?assertEqual({error,group_moderation_authority_changed},
+                    dispatch_reply(Peer,Bind,Args#{<<"roles">>:=[[101,1,5]]},Role)),
+                ?assertEqual({ok,false},dispatch_reply(Peer,Ready,ReadyArgs,Role)),
+                ?assertEqual(ok,dispatch_reply(Peer,Bind,Args,Role)),
+                ?assertEqual(ok,dispatch_reply(Peer,Bind,Args,Role)),
+                ?assertEqual({ok,true},dispatch_reply(Peer,Ready,ReadyArgs,Role)),
+                ?assertEqual({ok,1,1},call(Peer,check_group_parent_authority,
+                    [Tenant,Group,Epoch,101])),
+                Id = #{tenant=>Tenant,actor=>101,device=><<"workspace-device">>,session=><<"workspace-session">>},
+                {ok,Versions} = call(Peer,ensure_lease_versions,[session,Id]),
+                Proof = Id#{aud=>session,issued_at_ms=>Now-1000,expires_at_ms=>Now+60000,
+                            versions=>Versions},
+                ?assertMatch({ok,#{member_version:=1}},
+                    call(Peer,group_send_context,[Group,Epoch,Proof]))
+            end)
+        after
+            _ = file:del_dir_r(Dir)
+        end
+    end}.
+
+parent_role_etf_args(Terms) ->
+    lists:foldl(fun({I,Term},Acc) ->
+        Key = list_to_binary(io_lib:format("arg~b_b64",[I])),
+        Acc#{Key=>base64:encode(term_to_binary(Term))}
+    end,#{<<"timeout_ms">>=>5000},lists:zip(lists:seq(1,length(Terms)),Terms)).
+
 dispatch_reply(Peer, Op, Args, Role) ->
     Line = iolist_to_binary(json:encode(#{v=>1,req=><<"role-bind-test">>,op=>Op,args=>Args})),
     case peer:call(Peer,imboy_journal_transport,dispatch,[Line,#{},Role],15000) of

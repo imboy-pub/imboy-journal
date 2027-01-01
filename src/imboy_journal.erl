@@ -9,7 +9,7 @@
 -export([rejoin_group/9, group_rejoin_context/5, check_group_replay_tenure/5]).
 -export([group_control_ready/1, append_group_alias/6, record_personal_group_scope/4, personal_group_scope_ready/4, check_group_alias_notice/8, group_alias_member_context/3]).
 -export([hold_group_parent_authority/6, publish_group_parent_authority/7, check_group_parent_authority/5, revoke_group_parent_member/8, group_parent_departure_snapshot/7, group_parent_departure_ready/5]).
--export([supports_personal_group_activation/1, supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
+-export([supports_personal_group_activation/1, supports_workspace_group_activation/1, supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
 -export([append_enterprise_channel/4, channel_audience/3]).
 -export([append_group_with_sequence/6, append_enterprise_group/7, enterprise_group_send_context/4]).
 -export([c2g_reader_floor_status/1, c2g_attachment_write_ready/1, c2g_attachment_reader_identity/1, ensure_embedded_reader_floor/2, install_c2g_reader_floor/5, append_group_with_reader_epoch/8]).
@@ -411,6 +411,12 @@ supports_read_only_group_parent(Timeout) ->
 -spec supports_personal_group_activation(timeout_ms()) -> term().
 supports_personal_group_activation(Timeout) ->
     supports_read_only_group_parent(Timeout).
+
+%% The committed Ra capability must cover the existing V46 parent-role binder.
+%% A pre-V46/old binary cannot advertise successful workspace activation.
+-spec supports_workspace_group_activation(timeout_ms()) -> term().
+supports_workspace_group_activation(Timeout) ->
+    wal_owner_command(supports_workspace_group_activation, Timeout).
 
 check_group_parent_authority(Tenant, Group, Epoch, Uid, Timeout) ->
     wal_owner_command({check_group_parent_authority, Tenant, Group, Epoch, Uid}, Timeout).

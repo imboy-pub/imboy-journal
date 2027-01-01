@@ -1099,6 +1099,16 @@ role_transfer_changes_authority_and_replays_both_notices_test() ->
         Apply({set_lease_fence, {device, Tenant, 101, <<"owner-device">>}, 2, revoked}, Left),
     {DeviceRevoked, {error, lease_fence_mismatch}} = Apply(Lookup, DeviceRevoked).
 
+workspace_activation_capability_version_boundary_test() ->
+    State = imboy_journal_wal_machine:init(#{name => workspace_activation_capability}),
+    Meta = #{machine_version => 45, index => 27, system_time => 1001},
+    ?assertEqual({State,{error,unsupported_command}},
+        imboy_journal_wal_machine:apply(Meta,supports_workspace_group_activation,State)),
+    ?assertEqual({State,ok},
+        imboy_journal_wal_machine:apply(Meta#{machine_version:=46},supports_workspace_group_activation,State)),
+    ?assertEqual({State,ok},
+        imboy_journal_wal_machine:apply(Meta#{machine_version:=67},supports_workspace_group_activation,State)).
+
 parent_role_scope_requires_writable_grants_and_defers_replay_during_hold_test() ->
     Group = 75, Tenant = <<"workspace-roles">>, Epoch = 1,
     Meta = #{machine_version => 46, index => 27, system_time => 1001},

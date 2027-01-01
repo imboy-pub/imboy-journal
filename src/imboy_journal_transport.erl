@@ -179,7 +179,9 @@ and source-position reads are all on the wire.
     <<"activate_group_baseline">>,
     <<"activate_parent_group_baseline">>,
     <<"bind_group_moderation_roles">>,
+    <<"bind_parent_group_moderation_roles">>,
     <<"supports_personal_group_activation">>,
+    <<"supports_workspace_group_activation">>,
     <<"admit_channel_group_member">>,
     <<"append">>,
     <<"append_authorized_group_mute">>,
@@ -268,7 +270,9 @@ and source-position reads are all on the wire.
     <<"activate_group_baseline">>,
     <<"activate_parent_group_baseline">>,
     <<"bind_group_moderation_roles">>,
+    <<"bind_parent_group_moderation_roles">>,
     <<"supports_personal_group_activation">>,
+    <<"supports_workspace_group_activation">>,
     <<"admit_channel_group_member">>,
     <<"append">>,
     <<"append_authorized_group_mute">>,
@@ -1039,6 +1043,17 @@ activation_prerequisites_allowed(Role, <<"supports_personal_group_activation">>,
         <<"activate_group_baseline">>, <<"record_personal_group_scope">>,
         <<"bind_group_moderation_roles">>
     ]);
+activation_prerequisites_allowed(Role, <<"supports_workspace_group_activation">>, Config) ->
+    lists:all(fun(Op) -> op_allowed(Role, Op, Config) end, [
+        <<"supports_read_only_group_parent">>,
+        <<"activate_parent_group_baseline">>,
+        <<"publish_group_parent_authority">>,
+        <<"partition_cutover">>,
+        <<"group_parent_departure_ready">>,
+        <<"check_group_parent_authority">>,
+        <<"parent_group_moderation_roles_ready">>,
+        <<"bind_parent_group_moderation_roles">>
+    ]);
 activation_prerequisites_allowed(_, _, _) ->
     true.
 
@@ -1641,7 +1656,14 @@ decode_op(<<"fenced_partition_progress">>, Args, DeadlineMax) ->
     end;
 decode_op(<<"supports_personal_group_activation">>, Args, DeadlineMax) ->
     {ok, {supports_personal_group_activation, deadline_arg(Args, DeadlineMax)}};
-decode_op(<<"bind_group_moderation_roles">>, Args, DeadlineMax) ->
+decode_op(<<"supports_workspace_group_activation">>, Args, DeadlineMax) ->
+    {ok, {supports_workspace_group_activation, deadline_arg(Args, DeadlineMax)}};
+decode_op(Op, Args, DeadlineMax) when
+    Op =:= <<"bind_group_moderation_roles">>; Op =:= <<"bind_parent_group_moderation_roles">> ->
+    BindOp = case Op of
+        <<"bind_group_moderation_roles">> -> bind_group_moderation_roles;
+        <<"bind_parent_group_moderation_roles">> -> bind_parent_group_moderation_roles
+    end,
     Tenant = maps:get(<<"tenant">>, Args, undefined),
     Group = maps:get(<<"group">>, Args, undefined),
     Epoch = maps:get(<<"epoch">>, Args, undefined),
@@ -1650,7 +1672,7 @@ decode_op(<<"bind_group_moderation_roles">>, Args, DeadlineMax) ->
         true ->
             case moderation_roles_arg(maps:get(<<"roles">>, Args, undefined)) of
                 {ok, Roles} ->
-                    {ok, {bind_group_moderation_roles, Tenant, Group, Epoch, Roles,
+                    {ok, {BindOp, Tenant, Group, Epoch, Roles,
                           deadline_arg(Args, DeadlineMax)}};
                 error -> {error, <<"bad_request">>}
             end;
@@ -3376,8 +3398,12 @@ execute({verify_recipient, Event, Timeout}) ->
     imboy_journal:verify_recipient(Event, Timeout);
 execute({supports_personal_group_activation, Timeout}) ->
     imboy_journal:supports_personal_group_activation(Timeout);
+execute({supports_workspace_group_activation, Timeout}) ->
+    imboy_journal:supports_workspace_group_activation(Timeout);
 execute({bind_group_moderation_roles, Tenant, Group, Epoch, Roles, Timeout}) ->
     imboy_journal:bind_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout);
+execute({bind_parent_group_moderation_roles, Tenant, Group, Epoch, Roles, Timeout}) ->
+    imboy_journal:bind_parent_group_moderation_roles(Tenant, Group, Epoch, Roles, Timeout);
 execute({activate_group_baseline, A1, A2, A3, A4, A5, Timeout}) ->
     imboy_journal:activate_group_baseline(A1, A2, A3, A4, A5, Timeout);
 execute({activate_parent_group_baseline, A1, A2, A3, A4, A5, A6, Timeout}) ->
