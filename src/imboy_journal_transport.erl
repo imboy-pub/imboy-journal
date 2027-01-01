@@ -84,7 +84,7 @@ and source-position reads are all on the wire.
 """.
 -behaviour(gen_server).
 
--export([start_link/0, install_reader_floor/4, reader_floor_inventory/0]).
+-export([start_link/0, install_reader_floor/4, install_system_reader_floor/4, reader_floor_inventory/0, active_reader/0, active_reader/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -export([
     parse_request/1,
@@ -190,6 +190,12 @@ and source-position reads are all on the wire.
     <<"append_enterprise_c2c">>,
     <<"append_enterprise_channel">>,
     <<"append_enterprise_group">>,
+    <<"append_enterprise_system_group">>,
+    <<"enterprise_system_group_member_context">>,
+    <<"mutate_enterprise_system_group_members">>,
+    <<"enterprise_system_group_member_receipt">>,
+    <<"enterprise_system_group_member_publication">>,
+    <<"settle_enterprise_system_group_member_receipt">>,
     <<"append_group_alias">>,
     <<"append_group_mute">>,
     <<"append_group_role_change">>,
@@ -216,6 +222,7 @@ and source-position reads are all on the wire.
     <<"dissolve_group">>,
     <<"enable_group_encryption">>,
     <<"enterprise_group_send_context">>,
+    <<"enterprise_system_group_send_context">>,
     <<"enterprise_nonce_cutover">>,
     <<"enterprise_receipt_cutover">>,
     <<"group_action_replay_ranges">>,
@@ -281,6 +288,12 @@ and source-position reads are all on the wire.
     <<"append_enterprise_c2c">>,
     <<"append_enterprise_channel">>,
     <<"append_enterprise_group">>,
+    <<"append_enterprise_system_group">>,
+    <<"enterprise_system_group_member_context">>,
+    <<"mutate_enterprise_system_group_members">>,
+    <<"enterprise_system_group_member_receipt">>,
+    <<"enterprise_system_group_member_publication">>,
+    <<"settle_enterprise_system_group_member_receipt">>,
     <<"append_group_alias">>,
     <<"append_group_mute">>,
     <<"append_group_role_change">>,
@@ -307,6 +320,7 @@ and source-position reads are all on the wire.
     <<"dissolve_group">>,
     <<"enable_group_encryption">>,
     <<"enterprise_group_send_context">>,
+    <<"enterprise_system_group_send_context">>,
     <<"enterprise_nonce_cutover">>,
     <<"enterprise_receipt_cutover">>,
     <<"group_action_replay_ranges">>,
@@ -417,9 +431,22 @@ install_reader_floor(Epoch, Cohort, Retiring, ReceiptDigest) ->
 
 %% Local trusted controller only, no web/mTLS op. Fingerprints are public
 %% identity hashes, never private keys or certificate contents.
+%% Local deployment controller only; never expose as transport op.
+-spec install_system_reader_floor(pos_integer(), [binary()], [binary()], binary()) -> term().
+install_system_reader_floor(Epoch, Cohort, Retiring, ReceiptDigest) ->
+    gen_server:call(?MODULE, {install_system_reader_floor, Epoch, Cohort, Retiring, ReceiptDigest}, 15000).
+
 -spec reader_floor_inventory() -> term().
 reader_floor_inventory() ->
     gen_server:call(?MODULE, reader_floor_inventory, 6000).
+
+%% Current caller must own a live mTLS reader ledger entry. Local Erlang
+%% code is trusted; this admission query is not a wire operation.
+active_reader() -> active_reader_check(any).
+active_reader(Fingerprint,Epoch) -> active_reader_check({Fingerprint,Epoch}).
+active_reader_check(Expected) ->
+    try gen_server:call(?MODULE,{active_reader,Expected},1000) =:= true
+    catch _:_ -> false end.
 
 handle_call(reader_floor_inventory, _From, #{config := Config, observed_readers := Observed} = State) ->
     RoleMap = maps:get(roles,Config,#{}),
@@ -449,6 +476,46 @@ handle_call({install_reader_floor, Epoch, Cohort, Retiring, ReceiptDigest}, _Fro
     %% A timeout is an unknown outcome. Drop the cached floor even on failure;
     %% subsequent requests must read the committed state again.
     {reply, Result, State#{reader_floor := unknown}};
+handle_call({install_system_reader_floor, Epoch, Cohort, Retiring, ReceiptDigest}, _From,
+            #{config := Config, inflight := Inflight} = State) ->
+    Result = case {map_size(Inflight), imboy_journal_reader_floor:valid_cohort(Cohort) andalso
+            imboy_journal_reader_floor:valid_retired(Retiring)} of
+        {0, true} ->
+            case {imboy_journal:health(), lists:all(fun(Fp) ->
+                       role_for_cert(Fp, Config) =:= {ok, <<"backend">>} andalso
+                       op_allowed(<<"backend">>, <<"enterprise_system_group_send_context">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"append_enterprise_system_group">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"enterprise_system_group_member_context">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"mutate_enterprise_system_group_members">>, Config) andalso
+                       op_allowed(<<"backend">>, <<"enterprise_system_group_member_receipt">>,Config) andalso
+                       op_allowed(<<"backend">>, <<"enterprise_system_group_member_publication">>,Config) andalso
+                       op_allowed(<<"backend">>, <<"settle_enterprise_system_group_member_receipt">>,Config) andalso
+                       op_allowed(<<"backend">>, <<"append_group_with_sequence">>, Config)
+                   end, Cohort)} of
+                {{ok, [Member], Member}, true} when element(2, Member) =:= node() ->
+                    case imboy_journal:install_c2g_system_reader_floor(Epoch,Cohort,Retiring,ReceiptDigest,5000) of
+                        {ok,ok,_}=Success ->
+                            case imboy_journal:install_enterprise_group_member_control_floor(Epoch,ReceiptDigest,5000) of
+                                {ok,ok,_}->Success;
+                                MarkerError->MarkerError
+                            end;
+                        FloorError->FloorError
+                    end;
+                _ -> {error, reader_floor_topology_or_cohort_unverified}
+            end;
+        {0, false} -> {error, invalid_reader_floor};
+        _ -> {error, readers_inflight}
+    end,
+    {reply, Result, State#{reader_floor := unknown}};
+handle_call({active_reader,Expected},{Pid,_},#{inflight:=Inflight}=State) ->
+    {Floor,Updated}=current_reader_floor(State),
+    Allowed = case {maps:get(Pid,Inflight,undefined),Floor} of
+        {{_,Fp,{active,Epoch}},#{schema:=5,epoch:=Epoch,cohort:=Cohort,retired:=Retired}} ->
+            lists:member(Fp,Cohort) andalso not lists:member(Fp,Retired) andalso
+            (Expected=:=any orelse Expected=:={Fp,Epoch});
+        _ -> false
+    end,
+    {reply,Allowed,Updated};
 handle_call({begin_reader, Fingerprint}, From, State) ->
     handle_call({begin_reader, Fingerprint, ordinary},From,State);
 handle_call({begin_reader, Fingerprint, Purpose}, {Pid, _}, #{inflight := Inflight} = State) ->
@@ -458,18 +525,18 @@ handle_call({begin_reader, Fingerprint, Purpose}, {Pid, _}, #{inflight := Inflig
     case {maps:is_key(Pid, Inflight), Floor} of
         {false, legacy} ->
             Ref = erlang:monitor(process, Pid),
-            {reply, {ok, legacy}, Updated#{inflight := Inflight#{Pid => Ref}}};
+            {reply, {ok, legacy}, Updated#{inflight := Inflight#{Pid => {Ref,Fingerprint,legacy}}}};
         {false, #{epoch := Epoch, cohort := Cohort, retired := Retired}} ->
             case {lists:member(Fingerprint, Cohort), Purpose,lists:member(Fingerprint,Retired)} of
                 {true,_,false} ->
                     Ref = erlang:monitor(process, Pid),
-                    {reply, {ok, {active, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                    {reply, {ok, {active, Epoch}}, Updated#{inflight := Inflight#{Pid => {Ref,Fingerprint,{active, Epoch}}}}};
                 {false,diagnostic,false} ->
                     Ref = erlang:monitor(process, Pid),
-                    {reply, {ok, {diagnostic, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                    {reply, {ok, {diagnostic, Epoch}}, Updated#{inflight := Inflight#{Pid => {Ref,Fingerprint,{diagnostic, Epoch}}}}};
                 {false,identity,false} ->
                     Ref = erlang:monitor(process, Pid),
-                    {reply, {ok, {inactive, Epoch}}, Updated#{inflight := Inflight#{Pid => Ref}}};
+                    {reply, {ok, {inactive, Epoch}}, Updated#{inflight := Inflight#{Pid => {Ref,Fingerprint,{inactive, Epoch}}}}};
                 _ -> {reply, {error, <<"reader_admission_required">>}, Updated}
             end;
         _ -> {reply, {error, <<"reader_admission_unavailable">>}, Updated}
@@ -499,7 +566,7 @@ current_reader_floor(#{reader_floor := Cached} = State) ->
 
 release_reader(Pid, #{inflight := Inflight} = State) ->
     case maps:take(Pid, Inflight) of
-        {Ref, Next} ->
+        {{Ref,_,_}, Next} ->
             erlang:demonitor(Ref, [flush]),
             State#{inflight := Next};
         error -> State
@@ -511,7 +578,7 @@ handle_info({'EXIT', Acceptor, Reason}, #{acceptor := Acceptor, listener := List
     {noreply, State#{acceptor => NewAcceptor}};
 handle_info({'DOWN', Ref, process, Pid, _}, #{inflight := Inflight} = State) ->
     case maps:get(Pid, Inflight, undefined) of
-        Ref -> {noreply, release_reader(Pid, State)};
+        {Ref,_,_} -> {noreply, release_reader(Pid, State)};
         _ -> {noreply, State}
     end;
 handle_info(_Info, State) ->
@@ -972,6 +1039,49 @@ dispatch_reader(Line, Config, Role, Fingerprint, Admission) ->
                 true -> etf_success(ReqId, case Admission of {active,_}->true; _->false end);
                 false -> failure(ReqId, <<"forbidden_for_role">>)
             end;
+        {ok, ReqId, <<"enterprise_system_group_member_context">> = Op, Args} ->
+            case {Role =:= <<"backend">> andalso op_allowed(Role,Op,Config),Admission,
+                  decode_op(Op,Args,maps:get(deadline_max_ms,Config,?DEFAULT_DEADLINE_MAX_MS))} of
+                {true,{active,ReaderEpoch},{ok,{enterprise_system_group_member_context,Command,Timeout}}}->
+                    run_op(ReqId,Op,{enterprise_system_group_member_context_with_reader_epoch,
+                        Command,Fingerprint,ReaderEpoch,Timeout});
+                {false,_,_}->failure(ReqId,<<"forbidden_for_role">>);
+                {true,_,{error,Code}}->failure(ReqId,Code);
+                _->failure(ReqId,<<"reader_admission_required">>)
+            end;
+        {ok, ReqId, <<"mutate_enterprise_system_group_members">> = Op, Args} ->
+            case {Role =:= <<"backend">> andalso op_allowed(Role,Op,Config),Admission,
+                  decode_op(Op,Args,maps:get(deadline_max_ms,Config,?DEFAULT_DEADLINE_MAX_MS))} of
+                {true,{active,ReaderEpoch},{ok,{mutate_enterprise_system_group_members,Command,Receipt,Events,Timeout}}}->
+                    run_op(ReqId,Op,{mutate_enterprise_system_group_members_with_reader_epoch,
+                        Command,Receipt,Events,Fingerprint,ReaderEpoch,Timeout});
+                {false,_,_}->failure(ReqId,<<"forbidden_for_role">>);
+                {true,_,{error,Code}}->failure(ReqId,Code);
+                _->failure(ReqId,<<"reader_admission_required">>)
+            end;
+        {ok, ReqId, <<"enterprise_system_group_send_context">> = Op, Args} ->
+            case {Role =:= <<"backend">> andalso op_allowed(Role, Op, Config), Admission} of
+                {true,{active,_}} ->
+                    case decode_op(Op, Args, maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS)) of
+                        {ok, Call} -> run_op(ReqId, Op, Call);
+                        {error, Code} -> failure(ReqId, Code)
+                    end;
+                {false,_} -> failure(ReqId, <<"forbidden_for_role">>);
+                _ -> failure(ReqId, <<"reader_admission_required">>)
+            end;
+        {ok, ReqId, <<"append_enterprise_system_group">> = Op, Args} ->
+            case {Role =:= <<"backend">> andalso op_allowed(Role, Op, Config),
+                  decode_op(Op, Args, maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS))} of
+                {true, {ok, {append_enterprise_system_group, Event, Group, Epoch, Proof, Authority, Timeout}}} ->
+                    case Admission of
+                        {active, ReaderEpoch} ->
+                            run_op(ReqId, Op, {append_enterprise_system_group_with_reader_epoch,
+                                Event, Group, Epoch, Proof, Authority, Fingerprint, ReaderEpoch, Timeout});
+                        _ -> failure(ReqId, <<"reader_admission_required">>)
+                    end;
+                {false,_} -> failure(ReqId, <<"forbidden_for_role">>);
+                {true,{error,Code}} -> failure(ReqId, Code)
+            end;
         {ok, ReqId, <<"append_group_with_sequence">> = Op, Args} ->
             case {op_allowed(Role, Op, Config),
                   decode_op(Op, Args, maps:get(deadline_max_ms, Config, ?DEFAULT_DEADLINE_MAX_MS))} of
@@ -1006,6 +1116,11 @@ valid_reader_probe(_) -> false.
 %%   read_only -> ?READ_ONLY_OPS
 %%   any other -> [] (fail-closed; cert role must be provisioned explicitly)
 -spec op_allowed(term(), term(), term()) -> boolean().
+op_allowed(Role,Op,_Config) when Role=/=<<"backend">>,
+    (Op=:=<<"enterprise_system_group_member_context">> orelse
+     Op=:=<<"mutate_enterprise_system_group_members">> orelse
+     Op=:=<<"enterprise_system_group_member_receipt">> orelse
+     Op=:=<<"enterprise_system_group_member_publication">> orelse Op=:=<<"settle_enterprise_system_group_member_receipt">>)->false;
 op_allowed(Role, Op, Config) when
     is_binary(Role), is_binary(Op), is_map(Config)
 ->
@@ -1778,6 +1893,49 @@ decode_op(<<"append_enterprise_channel">>, Args, DeadlineMax) ->
         _ ->
             {error, <<"bad_request">>}
     end;
+decode_op(<<"enterprise_system_group_member_context">>,Args,DeadlineMax) ->
+    case member_etf_arg(Args,<<"arg1_b64">>) of
+        {ok,Command} when is_map(Command),map_size(Args)=:=2->
+            {ok,{enterprise_system_group_member_context,Command,deadline_arg(Args,DeadlineMax)}};
+        _->{error,<<"bad_request">>}
+    end;
+decode_op(<<"mutate_enterprise_system_group_members">>,Args,DeadlineMax) ->
+    case [member_etf_arg(Args,K)||K<-[<<"arg1_b64">>,<<"arg2_b64">>,<<"arg3_b64">>]] of
+        [{ok,Command},{ok,Receipt},{ok,Events}]
+            when is_map(Command),(is_map(Receipt) orelse Receipt=:=undefined),is_list(Events),
+                 length(Events)=<200,map_size(Args)=:=4->
+            {ok,{mutate_enterprise_system_group_members,Command,Receipt,Events,deadline_arg(Args,DeadlineMax)}};
+        _->{error,<<"bad_request">>}
+    end;
+decode_op(<<"enterprise_system_group_member_receipt">>,Args,DeadlineMax) ->
+    case [member_etf_arg(Args,K)||K<-[<<"arg1_b64">>,<<"arg2_b64">>,<<"arg3_b64">>]] of
+        [{ok,Group},{ok,Epoch},{ok,Intent}]
+            when is_integer(Group),Group>0,is_integer(Epoch),Epoch>0,is_map(Intent),map_size(Args)=:=4->
+            {ok,{enterprise_system_group_member_receipt,Group,Epoch,Intent,deadline_arg(Args,DeadlineMax)}};
+        _->{error,<<"bad_request">>}
+    end;
+decode_op(<<"enterprise_system_group_member_publication">>,Args,DeadlineMax) ->
+    case [member_etf_arg(Args,K)||K<-[<<"arg1_b64">>,<<"arg2_b64">>]] of
+        [{ok,Intent},{ok,<<_:256>>=Digest}] when is_map(Intent),map_size(Args)=:=3->
+            {ok,{enterprise_system_group_member_publication,Intent,Digest,deadline_arg(Args,DeadlineMax)}};
+        _->{error,<<"bad_request">>}
+    end;
+decode_op(<<"settle_enterprise_system_group_member_receipt">>,Args,DeadlineMax) ->
+    case [member_etf_arg(Args,K)||K<-[<<"arg1_b64">>,<<"arg2_b64">>,<<"arg3_b64">>]] of
+        [{ok,Intent},{ok,<<_:256>>=Digest},{ok,Token}]
+            when is_map(Intent),is_binary(Token),byte_size(Token)>0,byte_size(Token)=<128,map_size(Args)=:=4->
+            {ok,{settle_enterprise_system_group_member_receipt,Intent,Digest,Token,deadline_arg(Args,DeadlineMax)}};
+        _->{error,<<"bad_request">>}
+    end;
+decode_op(<<"append_enterprise_system_group">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>,
+                                        <<"arg4_b64">>, <<"arg5_b64">>]] of
+        [{ok, #{schema_version := 5}=Event}, {ok, Group}, {ok, Epoch}, {ok, Proof}, {ok, Authority}]
+          when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0,
+               is_map(Proof), is_map(Authority), map_size(Args) =:= 6 ->
+            {ok, {append_enterprise_system_group, Event, Group, Epoch, Proof, Authority, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
+    end;
 decode_op(<<"append_enterprise_group">>, Args, DeadlineMax) ->
     case
         [
@@ -2039,6 +2197,17 @@ decode_op(<<"enable_group_encryption">>, Args, DeadlineMax) ->
             {ok, {enable_group_encryption, A1, A2, A3, A4, deadline_arg(Args, DeadlineMax)}};
         _ ->
             {error, <<"bad_request">>}
+    end;
+decode_op(<<"enterprise_system_group_send_context">>, Args, DeadlineMax) ->
+    case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>,
+                        <<"arg4_b64">>, <<"arg5_b64">>, <<"arg6_b64">>]] of
+        [{ok, Group}, {ok, Epoch}, {ok, Proof}, {ok, Source}, {ok, Display}, {ok, Authority}]
+          when is_integer(Group), Group > 0, is_integer(Epoch), Epoch > 0, is_map(Proof),
+               is_integer(Source), Source > 0, is_binary(Display), byte_size(Display) > 0,
+               byte_size(Display) =< 256, is_map(Authority), map_size(Args) =:= 7 ->
+            {ok, {enterprise_system_group_send_context, Group, Epoch, Proof, Source, Display,
+                Authority, deadline_arg(Args, DeadlineMax)}};
+        _ -> {error, <<"bad_request">>}
     end;
 decode_op(<<"enterprise_group_send_context">>, Args, DeadlineMax) ->
     case [etf_term_arg(Args, K) || K <- [<<"arg1_b64">>, <<"arg2_b64">>, <<"arg3_b64">>]] of
@@ -2375,6 +2544,27 @@ moderation_roles_arg(Roles) when is_list(Roles), length(Roles) > 0, length(Roles
     end;
 moderation_roles_arg(_) ->
     error.
+
+%% Bounded uncompressed ETF for the typed membership command. Arbitrary
+%% digest/revision bytes remain binary, never JSON UTF-8. Reject compressed
+%% external term bomb before binary_to_term and never create new atoms.
+member_etf_arg(Args,Key)->
+    case maps:get(Key,Args,undefined) of
+        B64 when is_binary(B64),byte_size(B64)>0,byte_size(B64)=<2097152->
+            try
+                Bin=base64:decode(B64),
+                <<131,Tag,_/binary>>=Bin,
+                true=Tag=/=80 andalso byte_size(Bin)=<1572864,
+                {module,imboy_journal_enterprise_group_member_authority}=
+                    code:ensure_loaded(imboy_journal_enterprise_group_member_authority),
+                {module,imboy_journal_enterprise_group_member_batch}=
+                    code:ensure_loaded(imboy_journal_enterprise_group_member_batch),
+                {module,imboy_journal_enterprise_group_member_event}=
+                    code:ensure_loaded(imboy_journal_enterprise_group_member_event),
+                {ok,binary_to_term(Bin,[safe])}
+            catch _:_ -> error end;
+        _->error
+    end.
 
 etf_term_arg(Args, Key) ->
     case maps:get(Key, Args, undefined) of
@@ -3442,6 +3632,12 @@ execute({append_enterprise_c2c, A1, A2, A3, A4, Timeout}) ->
     imboy_journal:append_enterprise_c2c(A1, A2, A3, A4, Timeout);
 execute({append_enterprise_channel, A1, A2, A3, Timeout}) ->
     imboy_journal:append_enterprise_channel(A1, A2, A3, Timeout);
+execute({append_enterprise_system_group_with_reader_epoch, Event, Group, Epoch,
+         Proof, Authority, Fingerprint, ReaderEpoch, Timeout}) ->
+    imboy_journal:append_enterprise_system_group_with_reader_epoch(Event, Group, Epoch,
+        Proof, Authority, Fingerprint, ReaderEpoch, Timeout);
+execute({append_enterprise_system_group, _, _, _, _, _, _}) ->
+    {error, reader_admission_required};
 execute({append_enterprise_group, A1, A2, A3, A4, A5, A6, Timeout}) ->
     imboy_journal:append_enterprise_group(A1, A2, A3, A4, A5, A6, Timeout);
 execute({append_group_alias, A1, A2, A3, A4, A5, Timeout}) ->
@@ -3494,6 +3690,20 @@ execute({dissolve_group, A1, A2, A3, A4, Timeout}) ->
     imboy_journal:dissolve_group(A1, A2, A3, A4, Timeout);
 execute({enable_group_encryption, A1, A2, A3, A4, Timeout}) ->
     imboy_journal:enable_group_encryption(A1, A2, A3, A4, Timeout);
+execute({enterprise_system_group_member_context,_,_})->{error,reader_admission_required};
+execute({mutate_enterprise_system_group_members,_,_,_,_})->{error,reader_admission_required};
+execute({enterprise_system_group_member_context_with_reader_epoch,Command,Fingerprint,Epoch,Timeout})->
+    imboy_journal:enterprise_system_group_member_context_with_reader_epoch(Command,Fingerprint,Epoch,Timeout);
+execute({mutate_enterprise_system_group_members_with_reader_epoch,Command,Receipt,Events,Fingerprint,Epoch,Timeout})->
+    imboy_journal:mutate_enterprise_system_group_members_with_reader_epoch(Command,Receipt,Events,Fingerprint,Epoch,Timeout);
+execute({enterprise_system_group_member_receipt,Group,Epoch,Intent,Timeout})->
+    imboy_journal:enterprise_system_group_member_receipt(Group,Epoch,Intent,Timeout);
+execute({enterprise_system_group_member_publication,Intent,Digest,Timeout})->
+    imboy_journal:enterprise_system_group_member_publication(Intent,Digest,Timeout);
+execute({settle_enterprise_system_group_member_receipt,Intent,Digest,Token,Timeout})->
+    imboy_journal:settle_enterprise_system_group_member_receipt(Intent,Digest,Token,Timeout);
+execute({enterprise_system_group_send_context, Group, Epoch, Proof, Source, Display, Authority, Timeout}) ->
+    imboy_journal:enterprise_system_group_send_context(Group, Epoch, Proof, Source, Display, Authority, Timeout);
 execute({enterprise_group_send_context, A1, A2, A3, Timeout}) ->
     imboy_journal:enterprise_group_send_context(A1, A2, A3, Timeout);
 execute({enterprise_nonce_cutover, A1, A2, Timeout}) ->

@@ -28,7 +28,7 @@
 -define(DEFAULT_MAX_PENDING_PAYLOAD_BYTES, 1073741824).
 
 %% Ra negotiates the effective version in its log before owner commands can run.
--define(MACHINE_VERSION, 67).
+-define(MACHINE_VERSION, 68).
 -define(C2C_REPLAY_WINDOW_MS, 3600000).
 -define(C2G_REPLAY_WINDOW_MS, 3600000).
 -define(FENCED_REPLAY_WINDOW_MS, 3600000).
@@ -600,6 +600,11 @@ apply(#{machine_version := V} = Meta, {enterprise_group_send_context, Group, Epo
     Result = imboy_journal_group_auth:send_context(Group, Epoch, Proof,
         Meta#{enterprise_bound_group_lease => true}, State),
     control_result(Meta, {State, Result});
+apply(#{machine_version := V} = Meta,
+      {enterprise_system_group_send_context, Group, Epoch, Proof, Source, Display, Authority}, State)
+    when V >= 68 ->
+    enterprise_system_group_context(Meta#{enterprise_bound_group_lease => true},
+        Group, Epoch, Proof, Source, Display, Authority, State);
 apply(#{machine_version := V} = Meta, {enable_group_encryption, Tenant, Group, Epoch, Actor}, State)
     when V >= 61, is_binary(Tenant), byte_size(Tenant) > 0,
          is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,
@@ -721,6 +726,45 @@ apply(#{machine_version := V} = Meta,
     when V >= 51 ->
     enterprise_group_apply(Meta#{enterprise_bound_group_lease => true},
         Group, Epoch, MemberVersion, Proof, Authority, Event, State);
+apply(#{machine_version := V} = Meta,
+      {append_enterprise_system_group, Group, Epoch, Proof, Authority,
+       Event, Fingerprint, ReaderEpoch}, State) when V >= 68 ->
+    case imboy_journal_reader_floor:admitted_system(Fingerprint, ReaderEpoch, State) of
+        true -> enterprise_system_group_apply(Meta#{enterprise_bound_group_lease => true},
+            Group, Epoch, Proof, Authority, Event, State);
+        false -> {State, {error, reader_admission_required}}
+    end;
+%% Typed enterprise membership has a distinct command and receipt. The
+%% shared schema-5 reader cohort also needs explicit member-control attestation.
+apply(#{machine_version := 68}=Meta,
+      {enterprise_system_group_member_context, Command, Fingerprint, ReaderEpoch}, State) ->
+    case imboy_journal_enterprise_group_member_authority:admitted_reader(Fingerprint,ReaderEpoch,State) of
+        true -> system_member_context(Meta,Command,State);
+        false -> {State,{error,reader_admission_required}}
+    end;
+apply(#{machine_version := 68}=Meta,
+      {mutate_enterprise_system_group_members, Command, Receipt, Events, Fingerprint, ReaderEpoch}, State) ->
+    case imboy_journal_enterprise_group_member_authority:admitted_reader(Fingerprint,ReaderEpoch,State) of
+        true -> system_member_apply(Meta,Command,Receipt,Events,State);
+        false -> {State,{error,reader_admission_required}}
+    end;
+apply(#{machine_version := 68}=Meta,
+      {enterprise_system_group_member_receipt,Group,Epoch,Intent},State) ->
+    control_result(Meta,{State,imboy_journal_enterprise_group_member_authority:receipt(Group,Epoch,Intent,State)});
+apply(#{machine_version := 68}=Meta,
+      {enterprise_system_group_member_publication,Intent,Digest},State) ->
+    control_result(Meta,{State,imboy_journal_enterprise_group_member_authority:published(Intent,Digest,State)});
+apply(#{machine_version := 68}=Meta,
+      {settle_enterprise_system_group_member_receipt,Intent,Digest,Token},State) ->
+    control_result(Meta,imboy_journal_enterprise_group_member_authority:settle(Intent,Digest,Token,State));
+%% Deployment controller only: do not expose installation over Backend wire.
+apply(#{machine_version := 68}=Meta,
+      {install_enterprise_group_member_control_floor,Epoch,Digest},State) ->
+    control_result(Meta,imboy_journal_enterprise_group_member_authority:install_reader_control(Epoch,Digest,State));
+apply(#{machine_version := V} = Meta,
+      {install_c2g_system_reader_floor, ReaderEpoch, Cohort, Retiring, ReceiptDigest}, State)
+    when V >= 68 ->
+    control_result(Meta, imboy_journal_reader_floor:install_system(ReaderEpoch, Cohort, Retiring, ReceiptDigest, State));
 %% Only the trusted deployment controller can commit the certificate cohort.
 %% Do not expose this command as a backend/read-only transport operation.
 apply(#{machine_version := V} = Meta,
@@ -736,6 +780,10 @@ apply(#{machine_version := V} = Meta,
         true -> group_append_sequence(append_group(Meta, Group, Epoch, MemberVersion, Proof, Event, State));
         false -> {State, {error, reader_admission_required}}
     end;
+%% System schema must never pass the human/member append API.
+apply(_, {C, _, _, _, _, #{schema_version := 5}}, State)
+  when C =:= append_group_with_sequence; C =:= append_group ->
+    {State, {error, reader_admission_required}};
 %% Legacy/stale callers cannot create a new schema event through the old
 %% group operation. The new transport derives the admission from mTLS.
 apply(_, {C, _, _, _, _, #{schema_version := 4}}, State)
@@ -1168,6 +1216,208 @@ valid_enterprise_group_payload(Payload, Org, Domain, Group, Actor, RowId, Id, Re
                 lists:any(fun({Key, _, <<1>>}) -> Key =:= SourceKey; (_) -> false end, Revisions);
         _ -> false
     catch error:_ -> false end.
+
+%% Initial context has no event yet; verify current signed credential and
+%% exact source/account/target rules before disclosing the canonical roster
+%% to the trusted producer. Append repeats the checks atomically below.
+enterprise_system_group_context(#{system_time := Now} = Meta, Group, Epoch,
+        #{tenant := Tenant, actor := Shadow} = Proof, Source, Display,
+        #{organization_id := Org, resource_revisions := Rules} = Authority, State) ->
+    Bound = imboy_journal_enterprise_system_group:identity_bound(Org, Source, Group, Shadow, Display, Authority)
+        andalso enterprise_identity_fences(Authority, max(Now, maps:get(expiring_grant_time, State, 0)))
+        andalso system_context_rules_current(Tenant, Rules, State),
+    case Bound of
+        true ->
+            case imboy_journal_expiring_grant:authorize_enterprise(Tenant, Authority, Now, State) of
+                {Observed, ok} ->
+                    control_result(Meta, {Observed,
+                        imboy_journal_group_auth:enterprise_system_send_context(Group, Epoch, Proof, Meta, Observed)});
+                {Observed, {error, _} = Error} -> control_result(Meta, {Observed, Error})
+            end;
+        false -> control_result(Meta, {State, {error, enterprise_resource_stale}})
+    end;
+enterprise_system_group_context(_, _, _, _, _, _, _, State) ->
+    {State, {error, invalid_enterprise_authority}}.
+
+system_context_rules_current(Tenant, Rules, State) ->
+    Expected = maps:from_list([{Key, {resolved, Version, Value}} ||
+        {Key, Version, Value} <- Rules, is_integer(Version), Version > 0, is_binary(Value)]),
+    map_size(Expected) =:= length(Rules) andalso
+        case imboy_journal_revision_fence:apply(Tenant, {read_many, maps:keys(Expected)}, State) of
+            {_, {ok, Expected}} -> true;
+            _ -> false
+        end.
+
+enterprise_system_group_apply(Meta, Group, Epoch, #{tenant := Tenant, actor := Shadow} = Proof,
+        Authority, Event, State) when is_integer(Group), Group > 0, is_integer(Shadow), Shadow > 0 ->
+    enterprise_apply(Meta, Tenant, Authority, Event, State, fun(Receipt, Current) ->
+        case {valid_enterprise_system_event(Event, Authority, Group, Shadow),
+              imboy_journal_group_auth:enterprise_system_send_context(Group, Epoch, Proof, Meta, Current),
+              group_body_allowed(Group, Epoch, Shadow, maps:get(device, Proof, undefined), Event, Current)} of
+            {true, {ok, _}, true} ->
+                Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
+                Append = fun(Staged) ->
+                    case validate_event(Event, Staged) of
+                        ok -> group_append_sequence(append_group_snapshot(
+                            Meta#{enterprise_group_admitted => true, delete_source => {Tenant,Epoch,Shadow,Group,c2g}},
+                            Group, Epoch, Event, Staged));
+                        Error -> {Staged, Error}
+                    end
+                end,
+                enterprise_receipt_commit(Meta, Tenant, Receipt, {Partition, Shadow, Group}, Current, Append);
+            {true, {error, _} = Error, _} -> control_result(Meta, {Current, Error});
+            {true, _, false} -> control_result(Meta, {Current, {error, encrypted_message_required}});
+            _ -> control_result(Meta, {Current, {error, invalid_enterprise_source}})
+        end
+    end);
+enterprise_system_group_apply(_, _, _, _, _, _, State) ->
+    {State, {error, invalid_enterprise_authority}}.
+
+valid_enterprise_system_event(#{payload := Payload, partition_key := Partition, event_id := Id,
+        idempotency_key := Id, schema_version := 5, accepted_at_ms := Accepted,
+        event_type := <<"message.c2g.accepted">>, producer_id := Producer},
+        #{organization_id := Org, credential_domain := integration_system,
+          receipt := #{key := ReceiptKey, response := #{resource_id := RowId}}} = Authority, Group, Shadow)
+    when is_binary(Payload), is_integer(Accepted), Accepted > 0, is_integer(RowId), RowId > 0 ->
+    Partition =:= <<"c2g:", (integer_to_binary(Group))/binary>> andalso
+        Producer =:= integer_to_binary(Shadow) andalso
+        try json:decode(Payload) of
+            #{<<"group_id">> := Group, <<"from_id">> := Shadow,
+              <<"sender_did">> := <<"enterprise-http:v1">>, <<"msg_id">> := MsgId,
+              <<"created_at">> := Created, <<"text">> := Text,
+              <<"enterprise_attribution">> := #{
+                <<"organization_id">> := Org, <<"source_kind">> := <<"integration_system">>,
+                <<"source_id">> := Source, <<"sender_kind">> := <<"system">>,
+                <<"row_id">> := RowId, <<"display_name">> := Display,
+                <<"correlation_id">> := Correlation} = Attribution} = Body
+              when map_size(Body) =:= 7, map_size(Attribution) =:= 7,
+                   is_binary(MsgId), byte_size(MsgId) > 0, byte_size(MsgId) =< 40,
+                   is_integer(Created), Created > 0, is_binary(Text), byte_size(Text) > 0, byte_size(Text) =< 4000,
+                   is_binary(Display), byte_size(Display) > 0, byte_size(Display) =< 256,
+                   is_binary(Correlation), byte_size(Correlation) > 0, byte_size(Correlation) =< 128 ->
+                Id =:= <<"c2g:", (binary:encode_hex(crypto:hash(sha256, MsgId)))/binary>> andalso
+                    system_correlation_matches(Org, Source, Correlation, ReceiptKey) andalso
+                    imboy_journal_enterprise_system_group:identity_bound(Org, Source, Group, Shadow, Display, Authority);
+            _ -> false
+        catch error:_ -> false end;
+valid_enterprise_system_event(_, _, _, _) -> false.
+
+%% Same signed idempotency scope as Backend. Audit correlation is not an
+%% arbitrary unsigned display label or a value borrowed from another request.
+system_correlation_matches(Org, Source, Correlation, ReceiptKey) ->
+    lists:all(fun(C)-> C >= 32 andalso C =< 126 end,binary_to_list(Correlation)) andalso
+        ReceiptKey =:= <<"enterprise-message-idempotency:v1:",
+            (crypto:hash(sha256,term_to_binary({Org,integration_system,Source,Correlation},[deterministic])))/binary>>.
+
+
+%% Read-only canonical context; exact bundle goes in Ra command for log
+%% decoding. Replan and compare against current state on actual apply.
+system_member_context(Meta,#{intent:=Intent}=Command,State) ->
+    Auth=imboy_journal_enterprise_group_member_authority,
+    case Auth:replay(Intent,State) of
+        {ok,Receipt}->control_result(Meta,{State,{ok,duplicate,Receipt}});
+        missing ->
+            case Auth:authorize_plan(Meta,Command,State) of
+                {ok,Plan}->
+                    control_result(Meta,{State,system_member_bundle(Intent,Plan,State)});
+                {rejected,Reason}->control_result(Meta,{State,{rejected,Reason}});
+                {error,_}=Error->control_result(Meta,{State,Error})
+            end;
+        {error,_}=Error->control_result(Meta,{State,Error})
+    end;
+system_member_context(Meta,_,State)->control_result(Meta,{State,{error,invalid_system_member_authority}}).
+
+system_member_bundle(#{identity:=#{group_id:=Group}=I},#{effects:=Effects},State)->
+    Seqs=maps:get(partition_seq,State,#{}),
+    Control = <<"c2gctl:",(integer_to_binary(Group))/binary>>,
+    Data = <<"c2g:",(integer_to_binary(Group))/binary>>,
+    First=maps:get(Control,Seqs,0)+1, Position=maps:get(Data,Seqs,0),
+    imboy_journal_enterprise_group_member_event:build(I,Effects,First,Position).
+
+system_member_apply(Meta,#{intent:=Intent}=Command,Receipt,Events,State)->
+    Auth=imboy_journal_enterprise_group_member_authority,
+    case Auth:replay(Intent,State) of
+        {ok,Existing}->control_result(Meta,{State,{ok,duplicate,Existing}});
+        missing->
+            case Auth:authorize_plan(Meta,Command,State) of
+                {ok,Plan}->
+                    case system_member_bundle(Intent,Plan,State) of
+                        {ok,Receipt,Events}->system_member_commit(Meta,Intent,Plan,Receipt,Events,State);
+                        {ok,_,_}->control_result(Meta,{State,{error,system_member_context_changed}});
+                        {error,_}=Error->control_result(Meta,{State,Error})
+                    end;
+                {rejected,Reason}->
+                    %% Conclusively rejected only after exact capability+held
+                    %% parent verified. Persist rejection, zero member events.
+                    Result0=#{decision=>rejected,identity=>maps:get(identity,Intent),reason=>Reason},
+                    Result=Result0#{receipt_digest=>crypto:hash(sha256,term_to_binary(Result0,[deterministic,{minor_version,2}]))},
+                    case Auth:record(Intent,Result,State) of
+                        {ok,Next}->control_result(Meta,{Next,{ok,rejected,Result}});
+                        {error,_}=Error->control_result(Meta,{State,Error})
+                    end;
+                {error,_}=Error->control_result(Meta,{State,Error})
+            end;
+        {error,_}=Error->control_result(Meta,{State,Error})
+    end;
+system_member_apply(Meta,_,_,_,State)->control_result(Meta,{State,{error,invalid_system_member_authority}}).
+
+system_member_commit(#{machine_version:=V}=Meta,
+        #{identity:=#{tenant:=Tenant,group_id:=Group,epoch:=Epoch}}=Intent,
+        #{effects:=Effects,members:=ExpectedMembers,roles:=ExpectedRoles}=Plan,Receipt,Events,State)->
+    K={Group,Epoch},
+    case lists:foldl(fun
+        (Effect,{ok,Current})->system_member_effect(V,Meta,Tenant,Group,Epoch,Effect,Current);
+        (_, {error,_}=Error)->Error
+    end,{ok,State},Effects) of
+        {ok,Tentative}->
+            %% Cross-check provisional pure planner vs existing member/generation
+            %% primitives before ANY control append; discard all intermediate
+            %% ownership/receipt/cursor effects if any mismatch or append fails.
+            case {maps:get(K,maps:get(group_members,Tentative,#{}),undefined),
+                  maps:get(K,maps:get(group_moderation_roles,Tentative,#{}),undefined),
+                  maps:get(group_member_count,Tentative,0)} of
+                {ExpectedMembers,ExpectedRoles,Count} when Count=:=map_get(global_retained,Plan)->
+                    case system_member_append_all(Meta,Events,Tentative) of
+                        {ok,Appended}->
+                            Result=#{decision=>committed,receipt=>Receipt,receipt_digest=>maps:get(receipt_digest,Receipt)},
+                            case imboy_journal_enterprise_group_member_authority:record(Intent,Result,Appended) of
+                                {ok,Final}->control_result(Meta,{Final,{ok,committed,Result}});
+                                {error,_}=Error->control_result(Meta,{State,Error})
+                            end;
+                        {error,_}=Error->control_result(Meta,{State,Error})
+                    end;
+                _->control_result(Meta,{State,{error,system_member_plan_mismatch}})
+            end;
+        {error,_}=Error->control_result(Meta,{State,Error})
+    end.
+
+system_member_effect(_,_,_,_,_,#{changed:=false},State)->{ok,State};
+system_member_effect(_,_,_,Group,Epoch,#{kind:=role_changed,uid:=Uid,'after':={active,V,Rank}},State)->
+    K={Group,Epoch}, Bindings=maps:get(group_moderation_roles,State), Roles=maps:get(K,Bindings),
+    {ok,State#{group_moderation_roles:=Bindings#{K:=Roles#{Uid:={V,Rank}}}}};
+system_member_effect(V,Meta,Tenant,Group,Epoch,#{kind:=Kind,uid:=Uid,'after':=After},State)
+    when Kind=:=admit;Kind=:=rejoin;Kind=:=revoke->
+    {Status,Version}=case After of {active,N,1}->{active,N};{revoked,N}->{revoked,N} end,
+    Member=#{version=>Version,status=>Status,muted_until_ms=>0},
+    Changed=record_group_generation(V,Group,Epoch,Uid,Member,State,
+        imboy_journal_group_auth:set_member(Group,Tenant,Epoch,Uid,Member,State)),
+    case imboy_journal_s2c_delete:member_transition(Meta,Group,Tenant,Epoch,Uid,Member,State,Changed) of
+        {Updated,ok}->
+            K={Group,Epoch}, Bindings=maps:get(group_moderation_roles,Updated), Roles=maps:get(K,Bindings),
+            NewRoles=case Status of active->Roles#{Uid=>{Version,1}};revoked->maps:remove(Uid,Roles) end,
+            {ok,Updated#{group_moderation_roles:=Bindings#{K:=NewRoles}}};
+        {_,{error,_}=Error}->Error
+    end;
+system_member_effect(_,_,_,_,_,_,_)->{error,system_member_plan_mismatch}.
+
+system_member_append_all(_,[],State)->{ok,State};
+system_member_append_all(Meta,[{Seq,#{event_id:=Id,partition_key:=P}=Event}|Rest],State)->
+    case append_leave_event(Meta,Event,State) of
+        {Next,{ok,committed,Id,P,Seq}}->system_member_append_all(Meta,Rest,Next);
+        {Next,{ok,committed,Id,P,Seq},_CursorEffects}->system_member_append_all(Meta,Rest,Next);
+        {_,{error,_}=Error}->Error;
+        _->{error,system_member_event_conflict}
+    end.
 
 enterprise_apply(#{system_time := Now} = Meta, Tenant,
         #{nonce_key := Nonce, signed_at_ms := SignedAt, receipt := Receipt, receipt_epoch := ReceiptEpoch} = Authority,
@@ -4180,6 +4430,18 @@ decode_append_commands(
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq} | Acc]);
 decode_append_commands(
     [{append_enterprise_group, _, _, _, _, _, #{event_id := EventId} = Event} | Commands],
+    [{Seq, EventId} | Positions], Acc) ->
+    decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq, enterprise_admitted => true} | Acc]);
+decode_append_commands(
+    [{mutate_enterprise_system_group_members,_,_,Events,_,_}|Commands],
+    [{Seq,EventId}|Positions],Acc) when is_list(Events) ->
+    case lists:keyfind(Seq,1,Events) of
+        {Seq,#{event_id:=EventId}=Event}->
+            decode_append_commands(Commands,Positions,[unmarked_read_event(Event,Seq)|Acc]);
+        _->{error,wal_log_entry_identity_mismatch}
+    end;
+decode_append_commands(
+    [{append_enterprise_system_group, _, _, _, _, #{event_id := EventId} = Event, _, _} | Commands],
     [{Seq, EventId} | Positions], Acc) ->
     decode_append_commands(Commands, Positions, [Event#{partition_seq => Seq, enterprise_admitted => true} | Acc]);
 decode_append_commands(

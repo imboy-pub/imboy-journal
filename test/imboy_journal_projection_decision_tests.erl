@@ -194,7 +194,7 @@ signed_deadline_test() ->
 %% This does not establish when a leader first applied the entry.
 historical_deadline_replay_test() ->
     ?assertEqual(66, imboy_journal_decision_v66:version()),
-    ?assertEqual(67, ?V63:version()),
+    ?assertEqual(68, ?V63:version()),
     lists:foreach(fun historical_deadline_replay/1, [63,65]).
 
 historical_deadline_replay(V) ->

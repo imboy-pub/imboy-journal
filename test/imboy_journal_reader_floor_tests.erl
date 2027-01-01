@@ -75,7 +75,8 @@ old_command_and_forced_encryption_fail_closed_test() ->
     Forced = F#{encrypted_groups=>#{{19,1}=>{<<"previous-encryption">>,1}}},
     ?assertEqual({Forced,{error,encrypted_message_required}},Run(New,Forced)),
     ?assertMatch({_,{ok,committed,_,_,1,1}},Run(setelement(6,Legacy,E#{schema_version:=1}),F)),
-    ?assertEqual(67,imboy_journal_decision_machine:version()),
+    ?assertEqual(68,imboy_journal_decision_machine:version()),
+    ?assertEqual(imboy_journal_decision_v68,imboy_journal_decision_machine:which_module(68)),
     ?assertEqual(imboy_journal_decision_v66,imboy_journal_decision_machine:which_module(66)),
     ?assertEqual(imboy_journal_decision_v67,imboy_journal_decision_machine:which_module(67)).
 

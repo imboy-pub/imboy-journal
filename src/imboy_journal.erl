@@ -12,6 +12,15 @@
 -export([supports_personal_group_activation/1, supports_workspace_group_activation/1, supports_read_only_group_parent/1, activate_parent_group_baseline/7, admit_channel_group_member/8, supports_channel_admission/1]).
 -export([append_enterprise_channel/4, channel_audience/3]).
 -export([append_group_with_sequence/6, append_enterprise_group/7, enterprise_group_send_context/4]).
+-export([enterprise_system_group_member_context/2,mutate_enterprise_system_group_members/4,
+    enterprise_system_group_member_context_with_reader_epoch/4,
+    mutate_enterprise_system_group_members_with_reader_epoch/6,
+    enterprise_system_group_member_receipt/4, enterprise_system_group_member_publication/3, settle_enterprise_system_group_member_receipt/4,
+    install_enterprise_group_member_control_floor/3]).
+-export([enterprise_system_group_send_context/7, append_enterprise_system_group/6,
+    append_enterprise_system_group_with_reader_epoch/8, install_c2g_system_reader_floor/5]).
+-export([register_embedded_system_reader/2, install_embedded_system_reader_floor/5,
+    embedded_system_reader_epoch/1]).
 -export([c2g_reader_floor_status/1, c2g_attachment_write_ready/1, c2g_attachment_reader_identity/1, ensure_embedded_reader_floor/2, install_c2g_reader_floor/5, append_group_with_reader_epoch/8]).
 -export([append_group_role_change/4, group_role_receipt/4, check_group_role_notice/5, bind_parent_group_moderation_roles/5, bind_channel_group_moderation_roles/5, parent_group_moderation_roles_ready/5]).
 -export([append_group_mute/5, append_authorized_group_mute/4, check_group_mute_notice/8, bind_group_moderation_roles/5]).
@@ -1155,8 +1164,50 @@ embedded_reader_identity() ->
     end.
 
 embedded_reader_epoch(Timeout) ->
-    case {embedded_reader_identity(), c2g_reader_floor_status(Timeout)} of
-        {{ok,Fp}, {ok,#{epoch := Epoch, cohort := [Fp]},_}} -> {ok,Fp,Epoch};
+    case c2g_reader_floor_status(Timeout) of
+        {ok,#{schema := 5},_} -> embedded_system_reader_epoch(Timeout);
+        {ok,#{schema := 4,epoch := Epoch,cohort := [Fp]},_} ->
+            case embedded_reader_identity() of
+                {ok,Fp} -> {ok,Fp,Epoch};
+                _ -> {error,reader_admission_required}
+            end;
+        _ -> {error,reader_admission_required}
+    end.
+
+%% Registration never installs/upgrades a floor. On restart the actual
+%% bundle must exactly match the existing committed v5 cohort.
+-spec register_embedded_system_reader([atom()], timeout_ms()) -> ok | {error, term()}.
+register_embedded_system_reader(Modules, Timeout) ->
+    case {embedded_reader_identity(), imboy_journal_embedded_reader:identity(Modules),
+          c2g_reader_floor_status(Timeout)} of
+        {{ok,_}, {ok,Fp,_}, {ok,#{schema:=5,epoch:=Epoch,cohort:=[Fp]},_}} ->
+            imboy_journal_embedded_reader:register(Modules,Fp,Epoch);
+        _ -> {error,reader_admission_required}
+    end.
+
+%% Explicit trusted local deployment-control action only. Backend checks
+%% drained/starting and actual bundle inventory before invoking. No normal
+%% send/read/bootstrap caller may automatically invoke this transition.
+-spec install_embedded_system_reader_floor(pos_integer(), [atom()], [binary()], binary(), timeout_ms()) -> term().
+install_embedded_system_reader_floor(Epoch, Modules, Retiring, Receipt, Timeout) ->
+    case {embedded_reader_identity(), imboy_journal_embedded_reader:identity(Modules)} of
+        {{ok,_},{ok,Fp,_}} ->
+            case wal_owner_command({install_c2g_system_reader_floor,Epoch,[Fp],Retiring,Receipt},Timeout) of
+                {ok,ok,_}=Success ->
+                    case register_embedded_system_reader(Modules,Timeout) of
+                        ok -> Success;
+                        {error,_}=Error -> Error
+                    end;
+                Other -> Other
+            end;
+        _ -> {error,reader_topology_or_bundle_unverified}
+    end.
+
+-spec embedded_system_reader_epoch(timeout_ms()) -> {ok,binary(),pos_integer()} | {error,term()}.
+embedded_system_reader_epoch(Timeout) ->
+    case {embedded_reader_identity(), imboy_journal_embedded_reader:registered(),
+          c2g_reader_floor_status(Timeout)} of
+        {{ok,_},{ok,Fp,Epoch},{ok,#{schema:=5,epoch:=Epoch,cohort:=[Fp]},_}} -> {ok,Fp,Epoch};
         _ -> {error,reader_admission_required}
     end.
 
@@ -1171,7 +1222,9 @@ ensure_embedded_reader_floor(Receipt, Timeout) when is_binary(Receipt), byte_siz
                 {ok,ok,_} -> c2g_attachment_write_ready(Timeout);
                 _ -> false
             end;
-        {{ok,Fp}, {ok,#{cohort := [Fp]},_}} -> true;
+        {{ok,Fp}, {ok,#{schema:=4,cohort := [Fp]},_}} -> true;
+        {{ok,_}, {ok,#{schema:=5},_}} ->
+            case embedded_system_reader_epoch(Timeout) of {ok,_,_}->true; _->false end;
         _ -> false
     end;
 ensure_embedded_reader_floor(_,_) -> false.
@@ -1208,6 +1261,122 @@ append_group_with_reader_epoch(#{schema_version := 4} = Event, Group, Epoch, Mem
         _ -> {error,invalid_lease_proof}
     end;
 append_group_with_reader_epoch(_,_,_,_,_,_,_,_) -> {error,invalid_event}.
+
+%% System-origin typed route. Embedded send requires explicit compatible
+%% reader cohort and current actual loaded bundle registration; no inferred
+%% schema-5 proof from the existing schema-4 identity.
+%% These typed membership entry points receive mTLS-derived reader identity
+%% from transport or exact current registered embedded bundle, never wire identity.
+enterprise_system_group_member_context(Command,Timeout) ->
+    case embedded_system_reader_epoch(Timeout) of
+        {ok,Fp,Epoch}->enterprise_system_group_member_context_with_reader_epoch(Command,Fp,Epoch,Timeout);
+        {error,_}=Error->Error
+    end.
+mutate_enterprise_system_group_members(Command,Receipt,Events,Timeout) ->
+    case embedded_system_reader_epoch(Timeout) of
+        {ok,Fp,Epoch}->mutate_enterprise_system_group_members_with_reader_epoch(Command,Receipt,Events,Fp,Epoch,Timeout);
+        {error,_}=Error->Error
+    end.
+
+-spec enterprise_system_group_member_context_with_reader_epoch(map(),binary(),pos_integer(),timeout_ms())->term().
+enterprise_system_group_member_context_with_reader_epoch(Command,Fingerprint,ReaderEpoch,Timeout)
+    when is_map(Command),is_binary(Fingerprint),is_integer(ReaderEpoch),ReaderEpoch>0->
+    case local_or_transport_reader_admitted(Fingerprint,ReaderEpoch,Timeout) of
+        true -> wal_owner_command({enterprise_system_group_member_context,Command,Fingerprint,ReaderEpoch},Timeout);
+        false -> {error,reader_admission_required}
+    end;
+enterprise_system_group_member_context_with_reader_epoch(_,_,_,_)->{error,invalid_enterprise_authority}.
+
+-spec mutate_enterprise_system_group_members_with_reader_epoch(map(),map()|undefined,list(),
+    binary(),pos_integer(),timeout_ms())->term().
+mutate_enterprise_system_group_members_with_reader_epoch(Command,Receipt,Events,Fingerprint,ReaderEpoch,Timeout)
+    when is_map(Command),(is_map(Receipt) orelse Receipt=:=undefined),is_list(Events),length(Events)=<200,
+         is_binary(Fingerprint),is_integer(ReaderEpoch),ReaderEpoch>0->
+    case local_or_transport_reader_admitted(Fingerprint,ReaderEpoch,Timeout) of
+        true -> wal_owner_command({mutate_enterprise_system_group_members,Command,Receipt,Events,Fingerprint,ReaderEpoch},Timeout);
+        false -> {error,reader_admission_required}
+    end;
+mutate_enterprise_system_group_members_with_reader_epoch(_,_,_,_,_,_)->{error,invalid_enterprise_authority}.
+
+-spec enterprise_system_group_member_receipt(pos_integer(),pos_integer(),map(),timeout_ms())->term().
+enterprise_system_group_member_receipt(Group,Epoch,Intent,Timeout)
+    when is_integer(Group),Group>0,is_integer(Epoch),Epoch>0,is_map(Intent)->
+    wal_owner_command({enterprise_system_group_member_receipt,Group,Epoch,Intent},Timeout);
+enterprise_system_group_member_receipt(_,_,_,_)->{error,invalid_enterprise_authority}.
+
+-spec enterprise_system_group_member_publication(map(),binary(),timeout_ms())->term().
+enterprise_system_group_member_publication(Intent,<<_:256>>=Digest,Timeout) when is_map(Intent)->
+    wal_owner_command({enterprise_system_group_member_publication,Intent,Digest},Timeout);
+enterprise_system_group_member_publication(_,_,_)->{error,invalid_enterprise_authority}.
+
+-spec settle_enterprise_system_group_member_receipt(map(),binary(),binary(),timeout_ms())->term().
+settle_enterprise_system_group_member_receipt(Intent,<<_:256>>=Digest,Token,Timeout)
+    when is_map(Intent),is_binary(Token),byte_size(Token)>0,byte_size(Token)=<128->
+    wal_owner_command({settle_enterprise_system_group_member_receipt,Intent,Digest,Token},Timeout);
+settle_enterprise_system_group_member_receipt(_,_,_,_)->{error,invalid_enterprise_authority}.
+
+%% Trusted deployment coordinator only, not an advertised Backend op.
+-spec install_enterprise_group_member_control_floor(pos_integer(),binary(),timeout_ms())->term().
+install_enterprise_group_member_control_floor(Epoch,<<_:256>>=Digest,Timeout)
+    when is_integer(Epoch),Epoch>0->
+    case self() =:= whereis(imboy_journal_transport) orelse
+        case embedded_system_reader_epoch(Timeout) of {ok,_,Epoch}->true; _->false end of
+        true -> wal_owner_command({install_enterprise_group_member_control_floor,Epoch,Digest},Timeout);
+        false -> {error,reader_floor_controller_required}
+    end;
+install_enterprise_group_member_control_floor(_,_,_)->{error,reader_admission_required}.
+
+-spec enterprise_system_group_send_context(pos_integer(), pos_integer(), map(), pos_integer(), binary(), map(), timeout_ms()) -> term().
+enterprise_system_group_send_context(Group, Epoch, Proof, Source, Display, Authority, Timeout)
+    when is_map(Authority), is_integer(Source), Source > 0, is_binary(Display),
+         byte_size(Display) > 0, byte_size(Display) =< 256 ->
+    case imboy_journal_lease:valid_enterprise_group_proof(Proof) of
+        true -> wal_owner_command({enterprise_system_group_send_context, Group, Epoch, Proof,
+            Source, Display, Authority}, Timeout);
+        false -> {error, invalid_lease_proof}
+    end;
+enterprise_system_group_send_context(_,_,_,_,_,_,_) -> {error, invalid_enterprise_authority}.
+
+-spec append_enterprise_system_group(event(), pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
+append_enterprise_system_group(Event,Group,Epoch,Proof,Authority,Timeout) ->
+    case embedded_system_reader_epoch(Timeout) of
+        {ok,Fp,ReaderEpoch} -> append_enterprise_system_group_with_reader_epoch(
+            Event,Group,Epoch,Proof,Authority,Fp,ReaderEpoch,Timeout);
+        {error,_}=Error -> Error
+    end.
+
+-spec install_c2g_system_reader_floor(pos_integer(), [binary()], [binary()], binary(), timeout_ms()) -> term().
+install_c2g_system_reader_floor(Epoch, Cohort, Retiring, Receipt, Timeout) ->
+    case self() =:= whereis(imboy_journal_transport) of
+        true -> wal_owner_command({install_c2g_system_reader_floor, Epoch, Cohort, Retiring, Receipt}, Timeout);
+        false -> {error, reader_floor_controller_required}
+    end.
+
+%% The fingerprint/reader epoch come only from trusted transport admission,
+%% never from wire arguments. Committed machine also checks schema-5 floor.
+-spec append_enterprise_system_group_with_reader_epoch(event(), pos_integer(), pos_integer(),
+        map(), map(), binary(), pos_integer(), timeout_ms()) -> term().
+append_enterprise_system_group_with_reader_epoch(#{schema_version := 5} = Event, Group, Epoch,
+        Proof, Authority, Fingerprint, ReaderEpoch, Timeout) when is_map(Authority) ->
+    case {validate(Event), imboy_journal_lease:valid_enterprise_group_proof(Proof),
+          local_or_transport_reader_admitted(Fingerprint,ReaderEpoch,Timeout)} of
+        {ok,true,true} ->
+            Command = {append_enterprise_system_group, Group, Epoch, Proof, Authority, Event,
+                Fingerprint, ReaderEpoch},
+            append_command_for_server(Command, Event, Timeout);
+        {{error,_}=Error,_,_} -> Error;
+        {ok,true,false} -> {error,reader_admission_required};
+        _ -> {error, invalid_lease_proof}
+    end;
+append_enterprise_system_group_with_reader_epoch(_,_,_,_,_,_,_,_) -> {error, invalid_enterprise_authority}.
+
+%% Dedicated callers are admitted by their actual transport certificate.
+%% Embedded caller may not fabricate the committed fingerprint/epoch.
+local_or_transport_reader_admitted(Fingerprint,ReaderEpoch,Timeout) ->
+    case is_pid(whereis(imboy_journal_transport)) of
+        true -> imboy_journal_transport:active_reader(Fingerprint,ReaderEpoch);
+        false -> embedded_system_reader_epoch(Timeout) =:= {ok,Fingerprint,ReaderEpoch}
+    end.
 
 -spec append_enterprise_group(event(), pos_integer(), pos_integer(), pos_integer(), map(), map(), timeout_ms()) -> term().
 append_enterprise_group(Event, Group, Epoch, MemberVersion, Proof, Authority, Timeout) when is_map(Authority) ->
@@ -1769,7 +1938,10 @@ wal_read_command(ServerId, CommandFun, Timeout)
         {ok, {ok, read_accepted}, _Leader} ->
             receive
                 {imboy_journal_wal_reply, Ref, Result} ->
-                    {ok, Result, ServerId}
+                    case guarded_new_reader_result(Result, remaining(Deadline)) of
+                        ok -> {ok, Result, ServerId};
+                        {error,_}=Error -> Error
+                    end
             after remaining(Deadline) ->
                 {timeout, ServerId}
             end;
@@ -1778,6 +1950,25 @@ wal_read_command(ServerId, CommandFun, Timeout)
     end;
 wal_read_command(_ServerId, _CommandFun, _Timeout) ->
     {error, invalid_timeout}.
+
+%% Dedicated remote reads have already entered the transport's mTLS
+%% certificate cohort drain ledger. Embedded reads of new event families
+%% need independently verified local registration. Old formats unaffected.
+guarded_new_reader_result(Result, Timeout) ->
+    case imboy_journal_embedded_reader:restricted_result(Result) of
+        false -> ok;
+        true ->
+            case is_pid(whereis(imboy_journal_transport)) of
+                true -> case imboy_journal_transport:active_reader() of
+                    true -> ok; false -> {error,reader_admission_required}
+                end;
+                false ->
+                    case embedded_system_reader_epoch(Timeout) of
+                        {ok,_,_}->ok;
+                        _->{error,reader_admission_required}
+                    end
+            end
+    end.
 
 max_read_page_size() ->
     application:get_env(imboy_journal, max_read_page_size, 1000).

@@ -6,17 +6,17 @@ The controller supplies a receipt digest and exact authorized certificate cohort
 this module does not accept a client-supplied statement of code compatibility.
 """.
 
--export([install/4, install/5, status/1, admitted/3, valid_cohort/1, valid_retired/1]).
+-export([install/4, install/5, install_system/5, status/1, admitted/3, admitted_system/3, valid_cohort/1, valid_retired/1]).
 
 -type fingerprint() :: binary().
--type floor() :: #{epoch := pos_integer(), schema := 4, cohort := [fingerprint()], receipt := binary(), retired := [fingerprint()]}.
+-type floor() :: #{epoch := pos_integer(), schema := 4 | 5, cohort := [fingerprint()], receipt := binary(), retired := [fingerprint()]}.
 
 -spec status(map()) -> legacy | floor() | unknown.
 status(State) ->
     case maps:get(c2g_reader_floor, State, legacy) of
         legacy -> legacy;
-        #{epoch := Epoch, schema := 4, cohort := Cohort, receipt := Receipt, retired := Retired} = Floor
-          when map_size(Floor) =:= 5 ->
+        #{epoch := Epoch, schema := Schema, cohort := Cohort, receipt := Receipt, retired := Retired} = Floor
+          when map_size(Floor) =:= 5, (Schema =:= 4 orelse Schema =:= 5) ->
             case valid(Epoch, Cohort, Receipt) andalso valid_retired(Retired) andalso
                 intersection_empty(Cohort,Retired) of
                 true -> Floor;
@@ -37,6 +37,7 @@ install(Epoch, Cohort, Retiring, Receipt, State) ->
         false -> {State, {error, invalid_reader_floor}};
         true ->
             case status(State) of
+                #{schema := 5} -> {State, {error, stale_reader_floor}};
                 legacy when Epoch =:= 1 ->
                     store(Epoch,Cohort,Retiring,Receipt,State);
                 #{epoch:=Epoch,cohort:=Cohort,receipt:=Receipt,retired:=Known} ->
@@ -48,6 +49,39 @@ install(Epoch, Cohort, Retiring, Receipt, State) ->
                     store(Epoch,Cohort,lists:usort(Retiring ++ Retired ++ (Old -- Cohort)),Receipt,State);
                 _ -> {State, {error, stale_reader_floor}}
             end
+    end.
+
+%% New cohort attests both schema 4 and system-origin schema 5. A v4
+%% peer identity cannot be reused for this incompatible transition.
+%% Only the existing local trusted deployment controller may invoke it.
+install_system(Epoch, Cohort, Retiring, Receipt, State) ->
+    case valid(Epoch, Cohort, Receipt) andalso valid_retired(Retiring) of
+        false -> {State, {error, invalid_reader_floor}};
+        true ->
+            case status(State) of
+                legacy when Epoch =:= 1 ->
+                    store_system(Epoch,Cohort,Retiring,Receipt,State);
+                #{schema := 4, epoch := Prior, cohort := Old, retired := Retired}
+                    when Epoch =:= Prior + 1 ->
+                    store_system(Epoch,Cohort,lists:usort(Retiring ++ Retired ++ Old),Receipt,State);
+                #{schema := 5, epoch := Epoch, cohort := Cohort, receipt := Receipt, retired := Known} ->
+                    case lists:all(fun(Fp)->lists:member(Fp,Known) end,Retiring) of
+                        true -> {State,ok};
+                        false -> {State,{error,stale_reader_floor}}
+                    end;
+                #{schema := 5, epoch := Prior, cohort := Old, retired := Retired}
+                    when Epoch =:= Prior + 1 ->
+                    store_system(Epoch,Cohort,lists:usort(Retiring ++ Retired ++ (Old -- Cohort)),Receipt,State);
+                _ -> {State,{error,stale_reader_floor}}
+            end
+    end.
+
+store_system(Epoch,Cohort,Retired,Receipt,State) ->
+    case valid_retired(Retired) andalso intersection_empty(Cohort,Retired) of
+        true ->
+            Floor=#{epoch=>Epoch,schema=>5,cohort=>Cohort,receipt=>Receipt,retired=>Retired},
+            {State#{c2g_reader_floor=>Floor},ok};
+        false -> {State,{error,retired_reader_identity}}
     end.
 
 store(Epoch,Cohort,Retired,Receipt,State) ->
@@ -64,6 +98,13 @@ intersection_empty(A,B) -> not lists:any(fun(Fp)->lists:member(Fp,B) end,A).
 admitted(Fingerprint, Epoch, State) ->
     case status(State) of
         #{epoch := Epoch, cohort := Cohort} -> lists:member(Fingerprint, Cohort);
+        _ -> false
+    end.
+
+-spec admitted_system(term(), term(), map()) -> boolean().
+admitted_system(Fingerprint, Epoch, State) ->
+    case status(State) of
+        #{schema := 5, epoch := Epoch, cohort := Cohort} -> lists:member(Fingerprint, Cohort);
         _ -> false
     end.
 

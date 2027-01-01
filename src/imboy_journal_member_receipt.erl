@@ -42,7 +42,7 @@ capability(Server) ->
     try
         {Root,Pub,[_|_],Sign,Inventory,Members}=provider(Server),
         Version = ?M:version(),
-        true = (Version =:= 66 orelse Version =:= 67),
+        true = (Version =:= 66 orelse Version =:= 67 orelse Version =:= 68),
         imboy_journal_decision_v66=?M:which_module(66),
         Digests = case ra:aux_command(Server,{member_statement,Server,Root,Members,capability},750) of
             ready ->
@@ -54,6 +54,17 @@ capability(Server) ->
                  imboy_journal_projection_decision:module_info(md5),
                  imboy_journal_decision_v67:module_info(md5),imboy_journal_reader_floor:module_info(md5),
                  imboy_journal_wal_machine:module_info(md5)};
+            {ready,68} when Version =:= 68 ->
+                imboy_journal_decision_v67 = ?M:which_module(67),
+                imboy_journal_decision_v68 = ?M:which_module(68),
+                {?M:module_info(md5),imboy_journal_decision_v66:module_info(md5),
+                 imboy_journal_projection_decision:module_info(md5),
+                 imboy_journal_decision_v67:module_info(md5),imboy_journal_reader_floor:module_info(md5),
+                 imboy_journal_wal_machine:module_info(md5),imboy_journal_decision_v68:module_info(md5),
+                 imboy_journal_enterprise_system_group:module_info(md5),imboy_journal_group_auth:module_info(md5),
+                 imboy_journal_enterprise_group_member_batch:module_info(md5),
+                 imboy_journal_enterprise_group_member_event:module_info(md5),
+                 imboy_journal_enterprise_group_member_authority:module_info(md5)};
             _ -> error(unconfirmed_machine_version)
         end,
         ok=challenge(Pub,Sign),

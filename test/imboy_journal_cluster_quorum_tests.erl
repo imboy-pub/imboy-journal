@@ -298,7 +298,7 @@ await_decision_version(Server, Deadline) ->
         false -> error(decision_version_not_ready);
         true ->
             case ra:member_overview(Server,1000) of
-                {ok,#{effective_machine_version := V},_} when V =:= 67 -> ok;
+                {ok,#{effective_machine_version := V},_} when V =:= 68 -> ok;
                 _ -> timer:sleep(20), await_decision_version(Server,Deadline)
             end
     end.

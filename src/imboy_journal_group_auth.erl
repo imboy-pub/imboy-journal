@@ -2,7 +2,7 @@
 
 -export([bootstrap/4, set_member/6, leave/6, leave_event/4, dissolve_event/4, dissolve_notices/6, dissolve_notice/6, group_notice_index/1, leave_notices/3, leave_notice/3, active_recipients/3, receipt_event/4, action_event/4, action_recipients/4, member_status/5, check_send/6, check_receive/6, send_context/5, recipients_match/4]).
 
--export([admission_event/5, admit/6]).
+-export([admission_event/5, admit/6, enterprise_system_send_context/5]).
 -export([rejoin_event/6, rejoin_notice/5, rejoin/8]).
 -export([alias_event/6, alias_notice/5, alias_index/3, alias_audience/6]).
 -export([bind_moderation_roles/5, bind_parent_moderation_roles/5, bind_channel_moderation_roles/5, parent_moderation_roles_ready/4, check_moderation_roles/6, rejoin_moderation_role/4]).
@@ -723,6 +723,36 @@ send_context(Group, Epoch, #{actor := Actor} = Proof, Meta, State) ->
     end;
 send_context(_, _, _, _, _) ->
     {error, invalid_lease_proof}.
+
+%% Explicit enterprise system principal: no fabricated member or rank.
+%% Its source/target grant is independently checked by the committed command.
+enterprise_system_send_context(Group, Epoch,
+        #{tenant := Tenant, actor := Shadow, device := <<"enterprise-http:v1">>} = Proof,
+        Meta, State) ->
+    Parent = maps:get({Group, Epoch}, maps:get(group_parent_authority, State, #{}), undefined),
+    case {owned_group(Group, Tenant, Epoch, State), Parent,
+          imboy_journal_lease:check(session, Proof, Meta, State)} of
+        {true, {Tenant, _, {active, _, _, _}}, ok} ->
+            Uids = active_recipients(Group, Epoch, State),
+            %% Recipients need current read authority; an entirely read-only
+            %% parent cannot accept a new announcement. Shadow is never a
+            %% recipient/member, even if corrupt data would list it.
+            Valid = Uids =/= [] andalso member_status(Group, Tenant, Epoch, Shadow, State) =:= {ok, absent} andalso
+                lists:all(fun(Uid) ->
+                    imboy_journal_parent_auth:check_read(Tenant, Group, Epoch, Uid, Meta, State) =:= ok
+                end, Uids) andalso
+                lists:any(fun(Uid) ->
+                    imboy_journal_parent_auth:check_write(Tenant, Group, Epoch, Uid, Meta, State) =:= ok
+                end, Uids),
+            case Valid of
+                true -> {ok, #{recipient_uids => Uids}};
+                false -> {error, group_parent_authority_unavailable}
+            end;
+        {false, _, _} -> {error, group_owner_mismatch};
+        {true, _, {error, _} = Error} -> Error;
+        _ -> {error, group_parent_authority_unavailable}
+    end;
+enterprise_system_send_context(_, _, _, _, _) -> {error, invalid_lease_proof}.
 
 owned_group(Group, Tenant, Epoch, State) when is_integer(Group), Group > 0, Group =< ?MAX_INT ->
     Partition = <<"c2g:", (integer_to_binary(Group))/binary>>,
