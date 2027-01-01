@@ -1224,7 +1224,7 @@ enterprise_system_group_context(#{system_time := Now} = Meta, Group, Epoch,
         #{tenant := Tenant, actor := Shadow} = Proof, Source, Display,
         #{organization_id := Org, resource_revisions := Rules} = Authority, State) ->
     Bound = imboy_journal_enterprise_system_group:identity_bound(Org, Source, Group, Shadow, Display, Authority)
-        andalso enterprise_identity_fences(Authority, max(Now, maps:get(expiring_grant_time, State, 0)))
+        andalso enterprise_identity_fences(Authority, max(Now, maps:get(expiring_grant_time, State, 0)), Meta)
         andalso system_context_rules_current(Tenant, Rules, State),
     case Bound of
         true ->
@@ -1428,7 +1428,7 @@ system_member_append_all(Meta,[{Seq,#{event_id:=Id,partition_key:=P}=Event}|Rest
 enterprise_apply(#{system_time := Now} = Meta, Tenant,
         #{nonce_key := Nonce, signed_at_ms := SignedAt, receipt := Receipt, receipt_epoch := ReceiptEpoch} = Authority,
         Event, State, Apply) when is_map(Event) ->
-    case {enterprise_identity_fences(Authority, max(Now, maps:get(expiring_grant_time, State, 0))),
+    case {enterprise_identity_fences(Authority, max(Now, maps:get(expiring_grant_time, State, 0)), Meta),
           imboy_journal_enterprise_receipt_cutover:ready(Tenant, ReceiptEpoch, State)} of
         {true, true} ->
             case imboy_journal_expiring_grant:authorize_enterprise(Tenant, Authority, Now, State) of
@@ -1520,27 +1520,27 @@ enterprise_receipt_commit(#{system_time := Now} = Meta, Tenant, Receipt, Convers
 enterprise_receipt_commit(Meta, _, _, _, State, _) ->
     control_result(Meta, {State, {error, invalid_enterprise_receipt}}).
 
-enterprise_identity_fences(#{organization_id := Org, authority_revisions := Revisions} = Authority, Now)
+enterprise_identity_fences(#{organization_id := Org, authority_revisions := Revisions} = Authority, Now, Meta)
     when is_integer(Org), Org > 0, Org =< ?MAX_EPOCH, is_list(Revisions), length(Revisions) =< 16 ->
     OrgKey = <<"organization-lifecycle:", (integer_to_binary(Org))/binary>>,
     lists:any(fun
         ({Key, _, <<"active">>}) -> Key =:= OrgKey;
         (_) -> false
-    end, Revisions) andalso enterprise_domain_fences(Authority, Now);
-enterprise_identity_fences(_, _) ->
+    end, Revisions) andalso enterprise_domain_fences(Authority, Now, Meta);
+enterprise_identity_fences(_, _, _) ->
     false.
 
 enterprise_domain_fences(#{credential_domain := application, organization_selection := Selection,
-    authority_revisions := Revisions}, _)
+    authority_revisions := Revisions}, _, _)
     when is_list(Revisions), length(Revisions) >= 2, length(Revisions) =< 16 ->
     has_active_fence(<<"enterprise-credential-authority:application:">>, Revisions) andalso
         has_application_directory(Revisions) andalso application_selection(Selection, Revisions);
 enterprise_domain_fences(#{credential_domain := integration_system, organization_id := Org,
-    authority_revisions := Revisions}, Now)
+    authority_revisions := Revisions}, Now, Meta)
     when is_list(Revisions), length(Revisions) >= 3, length(Revisions) =< 16 ->
     has_active_fence(<<"enterprise-credential-authority:integration_system:">>, Revisions) andalso
-        has_integration_binding(Revisions, Org, Now);
-enterprise_domain_fences(_, _) ->
+        has_integration_binding(Revisions, Org, Now, binding_key_version(Meta));
+enterprise_domain_fences(_, _, _) ->
     false.
 
 application_selection(explicit, _) -> true;
@@ -1562,19 +1562,34 @@ has_application_directory(Revisions) ->
         (_) -> false
     end, Revisions).
 
-has_integration_binding(Revisions, Org, Now) ->
+%% V68 is the first unpublished decision version using the Backend's canonical
+%% lowercase hex key namespace. Retain raw32 exactly for historical replay;
+%% admitting raw and hex together would let an old grant evade hex revocation.
+%% The wrapper marks only existing delegated enterprise append shapes because
+%% the V67/V66 delegation intentionally lowers machine_version for old behavior.
+binding_key_version(#{enterprise_binding_key_version := 68}) -> 68;
+binding_key_version(#{machine_version := V}) -> V.
+
+has_integration_binding(Revisions, Org, Now, Version) ->
     lists:any(fun
         ({<<"enterprise-source-authority:integration_system:", System/binary>>, _, <<1>>})
             when byte_size(System) > 0 ->
             Prefix = <<"enterprise-organization-binding:", System/binary, $:>>,
             Size = byte_size(Prefix),
             lists:any(fun
-                ({<<This:Size/binary, _:32/binary>>, _, <<1, BoundOrg:64, Expires:64>>}) ->
-                    This =:= Prefix andalso BoundOrg =:= Org andalso (Expires =:= 0 orelse Now < Expires);
+                ({<<This:Size/binary, Suffix/binary>>, _, <<1, BoundOrg:64, Expires:64>>}) ->
+                    This =:= Prefix andalso integration_binding_digest(Version, Suffix) andalso
+                        BoundOrg =:= Org andalso (Expires =:= 0 orelse Now < Expires);
                 (_) -> false
             end, Revisions);
         (_) -> false
     end, Revisions).
+
+integration_binding_digest(V, <<_:32/binary>>) when V < 68 -> true;
+integration_binding_digest(V, <<Hex:64/binary>>) when V >= 68 ->
+    lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
+        binary_to_list(Hex));
+integration_binding_digest(_, _) -> false.
 
 has_active_fence(Prefix, Revisions) ->
     Size = byte_size(Prefix),

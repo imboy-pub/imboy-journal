@@ -54,9 +54,21 @@ apply(#{machine_version := 68}=M,C,S) ->
     %% generic callers cannot forge typed member control event identities.
     case reserved_system_member_command(C) of
         true->{S,{error,authorization_required}};
-        false->?V67:apply(M#{machine_version := 67},C,S)
+        false->?V67:apply(enterprise_binding_meta(C,M#{machine_version := 67}),C,S)
     end.
 
 reserved_system_member_command(C) when is_tuple(C)->
     lists:any(fun(X)->is_map(X) andalso imboy_journal_enterprise_group_member_event:reserved(X) end,tuple_to_list(C));
 reserved_system_member_command(_)->false.
+
+%% This marker is generated from the replicated Ra version, not supplied by
+%% a business command. Only the three previously supported delegated append
+%% operations receive the new binding namespace; all other decisions keep
+%% the historical V67/V66 delegation and machine_version unchanged.
+enterprise_binding_meta({append_enterprise_group,_,_,_,_,_,_},M) ->
+    M#{enterprise_binding_key_version => 68};
+enterprise_binding_meta({append_enterprise_c2c_bound,_,_,_,_},M) ->
+    M#{enterprise_binding_key_version => 68};
+enterprise_binding_meta({append_enterprise_channel,_,_,_,_},M) ->
+    M#{enterprise_binding_key_version => 68};
+enterprise_binding_meta(_,M) -> M.
