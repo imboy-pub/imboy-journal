@@ -17,6 +17,12 @@ initial_hold(Tenant, Group, Epoch, Token, State) ->
 %% A trusted caller holds the next revision before changing parent authority.
 %% The previous grant cannot be used while the PostgreSQL outcome is unresolved.
 hold(Tenant, Group, Epoch, Revision, Token, State) ->
+    case pending_typed_receipt_allows(Tenant,Group,Epoch,Revision,Token,State) of
+        true->hold_unblocked(Tenant,Group,Epoch,Revision,Token,State);
+        false->{State,{error,system_member_receipt_pending}}
+    end.
+
+hold_unblocked(Tenant, Group, Epoch, Revision, Token, State) ->
     Parents = maps:get(group_parent_authority, State, #{}),
     Key = {Group, Epoch},
     case {valid_revision(Revision) andalso valid_token(Token), imboy_journal_group_auth:mute_audience(Tenant, Group, Epoch, State),
@@ -33,6 +39,14 @@ hold(Tenant, Group, Epoch, Revision, Token, State) ->
 %% Missing users remain denied. A retry must use the exact same snapshot.
 publish(Tenant, Group, Epoch, Revision, Token, Grants, #{system_time := Now, machine_version := Machine}, State)
     when is_map(Grants), map_size(Grants) =< ?MAX_GRANTS, is_integer(Now), Now > 0 ->
+    case pending_typed_receipt_allows(Tenant,Group,Epoch,Revision,Token,State) of
+        true->publish_unblocked(Tenant,Group,Epoch,Revision,Token,Grants,Machine,State);
+        false->{State,{error,system_member_receipt_pending}}
+    end;
+publish(_, _, _, _, _, _, _, State) ->
+    {State, {error, invalid_group_parent_grants}}.
+
+publish_unblocked(Tenant,Group,Epoch,Revision,Token,Grants,Machine,State)->
     Parents = maps:get(group_parent_authority, State, #{}),
     Key = {Group, Epoch},
     Digest = crypto:hash(sha256, term_to_binary(Grants, [deterministic, {minor_version, 2}])),
@@ -48,9 +62,19 @@ publish(Tenant, Group, Epoch, Revision, Token, Grants, #{system_time := Now, mac
                 _ -> {State, {error, group_parent_revision_mismatch}}
             end;
         _ -> {State, {error, group_parent_revision_mismatch}}
-    end;
-publish(_, _, _, _, _, _, _, State) ->
-    {State, {error, invalid_group_parent_grants}}.
+    end.
+
+%% An unsettled typed receipt owns precisely its parent revision/token.
+%% Central hold/publish gate covers ordinary mutation and workspace refresh,
+%% even if no Backend PG candidate is available/current. Legacy snapshots
+%% have no such receipt map and continue unchanged. Same-token retry allowed.
+pending_typed_receipt_allows(Tenant,Group,Epoch,Revision,Token,State) ->
+    case maps:get({Group,Epoch},maps:get(enterprise_group_member_receipts,State,#{}),undefined) of
+        #{settled:=false,identity:=#{tenant:=Tenant,parent_revision:=Revision,parent_token_digest:=Digest}} when is_binary(Token) ->
+            crypto:hash(sha256,Token)=:=Digest;
+        #{settled:=false}->false;
+        _->true
+    end.
 
 publish_grants({Group, Epoch} = Key, Tenant, Revision, Token, Digest, Grants, Machine, Parents, State) ->
     case lists:all(fun(Entry) -> valid_versioned_grant(Entry, Machine, Group, Tenant, Epoch, State) end,

@@ -236,6 +236,9 @@ published(#{identity:=#{tenant:=Tenant,group_id:=Group,epoch:=Epoch,parent_revis
     K={Group,Epoch},
     case {maps:get(K,maps:get(enterprise_group_member_receipts,State,#{}),undefined),
           maps:get(K,maps:get(group_parent_authority,State,#{}),undefined)} of
+        %% Durable settled witness includes exact original successful
+        %% publication, so later legitimate R+1 refresh cannot erase it.
+        {#{identity:=I,receipt:=#{receipt_digest:=Digest},settled:=true},_}->true;
         {#{identity:=I,receipt:=#{receipt_digest:=Digest}},{Tenant,Revision,{active,Token,_,_}}} ->
             crypto:hash(sha256,Token)=:=TokenDigest;
         _ -> false
@@ -252,6 +255,9 @@ settle(#{identity:=#{tenant:=Tenant,group_id:=Group,epoch:=Epoch,parent_revision
     K={Group,Epoch}, Receipts=maps:get(enterprise_group_member_receipts,State,#{}),
     case {maps:get(K,Receipts,undefined),maps:get(K,maps:get(group_parent_authority,State,#{}),undefined),
             crypto:hash(sha256,Token)=:=TokenDigest} of
+        %% PG may crash after Ra settle and before marking settled_at. This
+        %% exact replay is idempotent regardless of later parent advancement.
+        {#{identity:=I,receipt:=#{receipt_digest:=Digest},settled:=true},_,true}->{State,ok};
         {#{identity:=I,receipt:=#{receipt_digest:=Digest}}=Stored,{Tenant,Revision,{active,Token,_,_}},true}->
             {State#{enterprise_group_member_receipts=>Receipts#{K:=Stored#{settled:=true}}},ok};
         _->{State,{error,system_member_receipt_settlement_unavailable}}
