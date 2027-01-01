@@ -2424,7 +2424,7 @@ lease_key_arg(M) when is_map(M) ->
         <<"user">> ->
             {ok, {user, Tenant, User}};
         Kind when Kind =:= <<"session">>; Kind =:= <<"device">> ->
-            Id = maps:get(<<"id">>, M, undefined),
+            Id = opaque_bin_arg(M, <<"id">>, 256),
             KindAtom =
                 case Kind of
                     <<"session">> -> session;
@@ -2443,13 +2443,13 @@ lease_key_arg(_) ->
 expiring_operation_arg(M) when is_map(M) ->
     case maps:get(<<"op">>, M, undefined) of
         <<"read">> ->
-            Key = maps:get(<<"key">>, M, undefined),
+            Key = opaque_bin_arg(M, <<"key">>, 256),
             case valid_grant_bin(Key) of
                 true -> {ok, {read, Key}};
                 false -> error
             end;
         <<"put">> ->
-            Key = maps:get(<<"key">>, M, undefined),
+            Key = opaque_bin_arg(M, <<"key">>, 256),
             Expires = maps:get(<<"expires_at">>, M, undefined),
             ExpiresOk = is_integer(Expires) andalso Expires > 0 andalso Expires < (1 bsl 63),
             case
@@ -2496,6 +2496,26 @@ grant_expected_arg(_) ->
 
 expected_within_limit(missing, _Limit) -> true;
 expected_within_limit({grant, _E, V}, Limit) -> byte_size(V) > 0 andalso byte_size(V) =< Limit.
+
+%% Exact one-key tagged binary, canonical padded base64 and existing
+%% decoded identifier bounds. Valid UTF8 remains the legacy string shape.
+%% Reject alternatives rather than derive a different Ra key.
+opaque_bin_arg(M, Key, Max) ->
+    case maps:get(Key, M, undefined) of
+        B when is_binary(B), byte_size(B) > 0, byte_size(B) =< Max ->
+            case is_utf8_binary(B) of true -> B; false -> <<>> end;
+        #{<<"$et_b64">> := Encoded} = Tag when map_size(Tag) =:= 1, is_binary(Encoded),
+                byte_size(Encoded) > 0, byte_size(Encoded) =< ((Max + 2) div 3) * 4 ->
+            case b64_decode_arg(Encoded) of
+                {ok, B} when byte_size(B) > 0, byte_size(B) =< Max ->
+                    case base64:encode(B) =:= Encoded andalso not is_utf8_binary(B) of
+                        true -> B;
+                        false -> <<>>
+                    end;
+                _ -> <<>>
+            end;
+        _ -> <<>>
+    end.
 
 valid_grant_bin(B) ->
     is_binary(B) andalso byte_size(B) > 0 andalso byte_size(B) =< 256.
@@ -3105,8 +3125,8 @@ aud_arg(_) -> <<>>.
 identity_keys(P) ->
     Tenant = bin_arg(P, <<"tenant">>),
     Actor = non_neg_int_arg(P, <<"actor">>),
-    Device = bin_arg(P, <<"device">>),
-    Session = bin_arg(P, <<"session">>),
+    Device = opaque_bin_arg(P, <<"device">>, 256),
+    Session = opaque_bin_arg(P, <<"session">>, 256),
     case {Tenant, Actor, Device, Session} of
         {T, A, D, S} when
             byte_size(T) > 0,
