@@ -73,6 +73,7 @@ parse_request_accepts_every_whitelisted_op_test_() ->
         <<"check_session_lease">>,
         <<"current_lease_versions">>,
         <<"ensure_lease_versions">>,
+        <<"ensure_enterprise_lease_versions_at">>,
         <<"append_owned_c2c">>,
         <<"activate_partition_cutover">>,
         <<"partition_cutover">>,
@@ -2433,3 +2434,27 @@ organization_revision_append_wire_test() ->
     ?assertNot(op_allowed(<<"read_only">>,Op,#{})),
     ?assertNot(op_allowed(<<"backend">>,Op,#{role_deny_ops=>#{<<"backend">>=>[<<"append_owned_c2c">>]}})),
     ?assertMatch({ok,_,Op,_},parse_request(iolist_to_binary(json:encode(#{v=>1,req=><<"r">>,op=>Op,args=>Args})))).
+
+enterprise_lease_time_transport_contract_test() ->
+    Seed= <<159,0:248>>,Tag=#{<<"$et_b64">>=>base64:encode(Seed)},
+    Wire=#{<<"tenant">>=><<"tn">>,<<"actor">>=>101,<<"device">>=><<"enterprise-http:v1">>,<<"session">>=>Tag},
+    Args=#{<<"aud">>=><<"session">>,<<"identity">>=>Wire,<<"timeout_ms">>=>100},
+    I=#{tenant=><<"tn">>,actor=>101,device=><<"enterprise-http:v1">>,session=>Seed},
+    Op= <<"ensure_enterprise_lease_versions_at">>,
+    ?assertEqual({ok,{ensure_enterprise_lease_versions_at,session,I,100}},decode_op(Op,Args,5000)),
+    ?assertEqual({ok,{ensure_enterprise_lease_versions_at,c2c_send,I#{subject=>102},100}},decode_op(Op,Args#{<<"aud">>:=<<"c2c_send">>,<<"identity">>:=Wire#{<<"subject">>=>102}},5000)),
+    ?assertEqual({ok,{ensure_lease_versions,session,I,100}},decode_op(<<"ensure_lease_versions">>,Args,5000)),
+    lists:foreach(fun(Bad)->?assertEqual({error,<<"bad_request">>},decode_op(Op,Bad,5000)) end,[
+        Args#{<<"issued_at_ms">>=>1000},Args#{<<"identity">>:=Wire#{<<"system_time">>=>1000}},
+        Args#{<<"identity">>:=Wire#{<<"device">>:=<<"ordinary-phone">>}},
+        Args#{<<"identity">>:=Wire#{<<"session">>:=Tag#{<<"extra">>=>1}}},
+        Args#{<<"aud">>:=<<"c2c_send">>,<<"identity">>:=Wire#{<<"subject">>=>101}},
+        Args#{<<"aud">>:=<<"unknown">>}]),
+    ?assert(op_allowed(<<"backend">>,Op,#{})),
+    ?assertNot(op_allowed(<<"read_only">>,Op,#{})),
+    ?assertNot(op_allowed(<<"read_only">>,Op,#{role_ops=>#{<<"read_only">>=>[Op]}})),
+    ?assertNot(op_allowed(<<"backend">>,Op,#{role_deny_ops=>#{<<"backend">>=>[<<"ensure_lease_versions">>]}})),
+    ?assertNot(op_allowed(<<"backend">>,Op,#{role_deny_ops=>#{<<"backend">>=>[Op]}})),
+    Line=iolist_to_binary(json:encode(#{<<"v">>=>1,<<"req">>=><<"new-lease">>,<<"op">>=>Op,<<"args">>=>Args})),
+    ?assertEqual({ok,<<"new-lease">>,Op,Args},parse_request(Line)),
+    ?assertMatch(#{ok:=false,error:=<<"forbidden_for_role">>},dispatch(Line,#{},<<"read_only">>)).

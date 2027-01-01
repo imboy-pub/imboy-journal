@@ -39,6 +39,7 @@ handle_aux(leader,cast,{sync_committed_tail,Term,Last},A,I) ->
     end;
 handle_aux(R,T,C,A,I) -> ?V67:handle_aux(R,T,C,A,I).
 
+apply(#{machine_version := 68}=M, {ensure_enterprise_lease_versions_at,_,_}=C, S) -> ?W:apply(M,C,S);
 apply(#{machine_version := 68}=M, {install_c2g_system_reader_floor,_,_,_,_}=C, S) -> ?W:apply(M,C,S);
 apply(#{machine_version := 68}=M, {enterprise_system_group_send_context,_,_,_,_,_,_}=C, S) -> ?W:apply(M,C,S);
 apply(#{machine_version := 68}=M, {append_enterprise_system_group,_,_,_,_,_,_,_}=C, S) -> ?W:apply(M,C,S);

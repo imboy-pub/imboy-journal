@@ -303,6 +303,21 @@ apply(#{machine_version := V} = Meta, {check_rtc_sender_at_head, Proof, Sequence
     control_result(Meta, {State, check_rtc_sender_at_head(Proof, Sequence, Meta, State)});
 apply(#{machine_version := V} = Meta, {ensure_lease_versions, Aud, Identity}, State) when V >= 7 ->
     control_result(Meta, imboy_journal_lease:ensure_versions(Aud, Identity, State));
+%% Only the replicated successful V68 decision returns its own authoritative
+%% timestamp. No caller timestamp, backdating or tolerance is accepted.
+apply(#{machine_version := 68, system_time := Issued} = Meta,
+      {ensure_enterprise_lease_versions_at, Aud, #{device := <<"enterprise-http:v1">>} = Identity}, State)
+    when is_integer(Issued), Issued > 0, Issued =< ?MAX_EPOCH ->
+    case imboy_journal_lease:ensure_versions(Aud, Identity, State) of
+        {Next, {ok, Versions}} -> control_result(Meta, {Next, {ok, Versions, Issued}});
+        {_, {error, _} = Error} -> control_result(Meta, {State, Error})
+    end;
+apply(#{machine_version := 68, system_time := Issued},
+      {ensure_enterprise_lease_versions_at, _, _}, State)
+    when is_integer(Issued), Issued > 0, Issued =< ?MAX_EPOCH ->
+    {State, {error, invalid_lease_identity}};
+apply(#{machine_version := 68}, {ensure_enterprise_lease_versions_at, _, _}, State) ->
+    {State, {error, lease_time_unavailable}};
 apply(#{machine_version := V} = Meta,
       {activate_group_cutover, Group, Tenant, Epoch, HighWater}, State)
     when V >= 8, is_integer(Group), Group > 0, Group =< ?MAX_EPOCH,

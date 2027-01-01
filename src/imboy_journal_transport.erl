@@ -44,7 +44,7 @@ Disabled by default; refuses to start without certs and a role map (fail-closed)
 
 A1 白名单 / A1 whitelist (ordinary native C2C chain + projector surface):
   health, check_c2c_lease, check_session_lease, current_lease_versions,
-  ensure_lease_versions, append_owned_c2c, activate_partition_cutover,
+  ensure_lease_versions, ensure_enterprise_lease_versions_at, append_owned_c2c, activate_partition_cutover,
   partition_cutover, c2c_replay_refs, confirmed_c2c_devices,
   append_c2c_message_ack, append_device_ack, append_recipient,
   append_c2c_action, append_c2c_mutation, c2c_mutation_accepted_at,
@@ -128,6 +128,7 @@ and source-position reads are all on the wire.
     <<"check_session_lease">>,
     <<"current_lease_versions">>,
     <<"ensure_lease_versions">>,
+    <<"ensure_enterprise_lease_versions_at">>,
     <<"append_owned_c2c">>,
     <<"append_owned_c2c_with_revisions">>,
     <<"activate_partition_cutover">>,
@@ -1117,7 +1118,8 @@ valid_reader_probe(_) -> false.
 %%   any other -> [] (fail-closed; cert role must be provisioned explicitly)
 -spec op_allowed(term(), term(), term()) -> boolean().
 op_allowed(Role,Op,_Config) when Role=/=<<"backend">>,
-    (Op=:=<<"enterprise_system_group_member_context">> orelse
+    (Op=:=<<"ensure_enterprise_lease_versions_at">> orelse
+     Op=:=<<"enterprise_system_group_member_context">> orelse
      Op=:=<<"mutate_enterprise_system_group_members">> orelse
      Op=:=<<"enterprise_system_group_member_receipt">> orelse
      Op=:=<<"enterprise_system_group_member_publication">> orelse Op=:=<<"settle_enterprise_system_group_member_receipt">>)->false;
@@ -1151,6 +1153,9 @@ op_allowed(_, _, _) ->
 
 %% Advertising a capability must not conceal a per-certificate/config denial
 %% of any operation in the actual strict activation sequence.
+%% The typed issuance operation may not bypass an existing lease-control deny.
+activation_prerequisites_allowed(Role, <<"ensure_enterprise_lease_versions_at">>, Config) ->
+    op_allowed(Role, <<"ensure_lease_versions">>, Config);
 activation_prerequisites_allowed(Role, <<"append_owned_c2c_with_revisions">>, Config) ->
     op_allowed(Role,<<"append_owned_c2c">>,Config);
 activation_prerequisites_allowed(Role, <<"supports_personal_group_activation">>, Config) ->
@@ -1217,6 +1222,16 @@ decode_op(<<"ensure_lease_versions">>, Args, DeadlineMax) ->
             {ok, {ensure_lease_versions, Aud, Identity, deadline_arg(Args, DeadlineMax)}};
         {error, _} = E ->
             E
+    end;
+decode_op(<<"ensure_enterprise_lease_versions_at">>, Args, DeadlineMax) ->
+    case {maps:keys(Args) -- [<<"aud">>, <<"identity">>, <<"timeout_ms">>], identity_arg(Args)} of
+        {[], {ok, {Aud, #{device := <<"enterprise-http:v1">>} = Identity}}} ->
+            Wire = maps:get(<<"identity">>, Args),
+            case map_size(Wire) =:= map_size(Identity) andalso imboy_journal_lease:valid_identity(Aud, Identity) of
+                true -> {ok, {ensure_enterprise_lease_versions_at, Aud, Identity, deadline_arg(Args, DeadlineMax)}};
+                false -> {error, <<"bad_request">>}
+            end;
+        _ -> {error, <<"bad_request">>}
     end;
 decode_op(<<"activate_partition_cutover">>, Args, DeadlineMax) ->
     Key = bin_arg(Args, <<"partition_key">>),
@@ -3503,6 +3518,8 @@ execute({current_lease_versions, Aud, Identity, Timeout}) ->
     imboy_journal:current_lease_versions(Aud, Identity, Timeout);
 execute({ensure_lease_versions, Aud, Identity, Timeout}) ->
     imboy_journal:ensure_lease_versions(Aud, Identity, Timeout);
+execute({ensure_enterprise_lease_versions_at, Aud, Identity, Timeout}) ->
+    imboy_journal:ensure_enterprise_lease_versions_at(Aud, Identity, Timeout);
 execute(
     {activate_partition_cutover, Key, Tenant, Epoch, JournalStart, ConvStart, HighWater, Timeout}
 ) ->

@@ -51,7 +51,7 @@
     partition_owner/2,
     activate_partition_cutover/7,
     partition_cutover/2,
-    current_lease_versions/3, ensure_lease_versions/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
+    current_lease_versions/3, ensure_lease_versions/3, ensure_enterprise_lease_versions_at/3, set_lease_fence/4, protect_partition/3, check_session_lease/2, check_c2c_lease/2,
     check_rtc_delivery_leases/4,
     check_rtc_sibling_leases/4,
     check_rtc_sender_at_head/3,
@@ -1639,6 +1639,17 @@ current_lease_versions(Audience, Identity, Timeout) ->
 -spec ensure_lease_versions(session | c2c_send, map(), timeout_ms()) -> term().
 ensure_lease_versions(Audience, Identity, Timeout) ->
     wal_owner_command({ensure_lease_versions, Audience, Identity}, Timeout).
+
+%% The timestamp and fence versions are one replicated decision, not the
+%% Backend's wall clock or an earlier read. V68 only; do not fall back to
+%% the legacy reply if this command is unsupported.
+-spec ensure_enterprise_lease_versions_at(session | c2c_send, map(), timeout_ms()) -> term().
+ensure_enterprise_lease_versions_at(Audience, #{device := <<"enterprise-http:v1">>} = Identity, Timeout) ->
+    case imboy_journal_lease:valid_identity(Audience, Identity) of
+        true -> wal_owner_command({ensure_enterprise_lease_versions_at, Audience, Identity}, Timeout);
+        false -> {error, invalid_lease_identity}
+    end;
+ensure_enterprise_lease_versions_at(_, _, _) -> {error, invalid_lease_identity}.
 
 %% The machine answers {check_lease, ...} with `ok | {error, atom()}` and ra
 %% wraps it as {ok, Reply, Leader}; transport failures can also time out.
